@@ -1,7 +1,8 @@
 use autofactum_domain::{BlueprintVersionId, RunId, RunStatus};
 use serde_json::Value;
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
 use thiserror::Error;
+use uuid::Uuid;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -40,6 +41,39 @@ pub struct RunEventRecord {
     pub payload: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeExecutionStatus {
+    Pending,
+    Running,
+    AwaitingApproval,
+    Succeeded,
+    Failed,
+}
+
+impl TryFrom<&str> for NodeExecutionStatus {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "running" => Ok(Self::Running),
+            "awaiting_approval" => Ok(Self::AwaitingApproval),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            _ => Err(value.to_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeExecutionRecord {
+    pub run_id: RunId,
+    pub node_id: String,
+    pub status: NodeExecutionStatus,
+    pub attempt: i32,
+    pub output: Option<Value>,
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("database operation failed")]
@@ -54,6 +88,15 @@ pub enum StoreError {
     InvalidStatus(String),
     #[error("database contained an invalid sha256 digest")]
     InvalidDigest,
+    #[error("node execution not found: {node_id}")]
+    NodeNotFound { node_id: String },
+    #[error("node execution has unexpected state for {node_id}: {status:?}")]
+    NodeStateConflict {
+        node_id: String,
+        status: NodeExecutionStatus,
+    },
+    #[error("database contained invalid node execution status: {0}")]
+    InvalidNodeStatus(String),
 }
 
 #[derive(Debug, Clone)]
@@ -179,9 +222,13 @@ impl PgRunRepository {
         let mut transaction = self.pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE workflow_runs
-             SET status = $1, revision = revision + 1, updated_at = now()
+             SET status = $1,
+                 revision = revision + 1,
+                 next_event_sequence = next_event_sequence + 1,
+                 updated_at = now()
              WHERE id = $2 AND revision = $3 AND status = $4
-             RETURNING id, blueprint_version_id, status, input, input_sha256, revision",
+             RETURNING id, blueprint_version_id, status, input, input_sha256, revision,
+                       next_event_sequence - 1 AS event_sequence",
         )
         .bind(to.as_str())
         .bind(run_id.into_uuid())
@@ -205,13 +252,14 @@ impl PgRunRepository {
             };
         };
 
+        let event_sequence: i64 = updated.try_get("event_sequence")?;
         let record = decode_run(updated)?;
         sqlx::query(
             "INSERT INTO run_events (run_id, sequence, kind, payload)
              VALUES ($1, $2, $3, $4)",
         )
         .bind(run_id.into_uuid())
-        .bind(record.revision)
+        .bind(event_sequence)
         .bind(event_kind)
         .bind(event_payload)
         .execute(&mut *transaction)
@@ -219,6 +267,253 @@ impl PgRunRepository {
 
         transaction.commit().await?;
         Ok(record)
+    }
+
+    pub async fn initialize_nodes(
+        &self,
+        run_id: RunId,
+        node_ids: &[String],
+    ) -> Result<(), StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        for node_id in node_ids {
+            sqlx::query(
+                "INSERT INTO node_executions (run_id, node_id)
+                 VALUES ($1, $2)
+                 ON CONFLICT (run_id, node_id) DO NOTHING",
+            )
+            .bind(run_id.into_uuid())
+            .bind(node_id)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub async fn load_node_executions(
+        &self,
+        run_id: RunId,
+    ) -> Result<Vec<NodeExecutionRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT run_id, node_id, status, attempt, output
+             FROM node_executions
+             WHERE run_id = $1
+             ORDER BY node_id",
+        )
+        .bind(run_id.into_uuid())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(decode_node).collect()
+    }
+
+    pub async fn claim_node(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+    ) -> Result<NodeExecutionRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE node_executions
+             SET status = 'running', attempt = attempt + 1, updated_at = now()
+             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'
+             RETURNING run_id, node_id, status, attempt, output",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        let Some(updated) = updated else {
+            let existing = load_node_in_transaction(&mut transaction, run_id, node_id).await?;
+            if existing.status == NodeExecutionStatus::Running {
+                transaction.commit().await?;
+                return Ok(existing);
+            }
+            return Err(StoreError::NodeStateConflict {
+                node_id: node_id.to_owned(),
+                status: existing.status,
+            });
+        };
+
+        let record = decode_node(updated)?;
+        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        insert_event(
+            &mut transaction,
+            run_id,
+            sequence,
+            "node.started",
+            &serde_json::json!({"node_id": node_id, "attempt": record.attempt}),
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    pub async fn complete_node(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        output: &Value,
+    ) -> Result<NodeExecutionRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE node_executions
+             SET status = 'succeeded', output = $3, updated_at = now()
+             WHERE run_id = $1 AND node_id = $2 AND status = 'running'
+             RETURNING run_id, node_id, status, attempt, output",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(output)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        let Some(updated) = updated else {
+            let existing = load_node_in_transaction(&mut transaction, run_id, node_id).await?;
+            if existing.status == NodeExecutionStatus::Succeeded {
+                transaction.commit().await?;
+                return Ok(existing);
+            }
+            return Err(StoreError::NodeStateConflict {
+                node_id: node_id.to_owned(),
+                status: existing.status,
+            });
+        };
+
+        let record = decode_node(updated)?;
+        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        insert_event(
+            &mut transaction,
+            run_id,
+            sequence,
+            "node.succeeded",
+            &serde_json::json!({"node_id": node_id, "output": output}),
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    pub async fn request_node_approval(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        policy: &str,
+        action_sha256: &[u8; 32],
+    ) -> Result<RunRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+
+        sqlx::query(
+            "UPDATE node_executions
+             SET status = 'awaiting_approval', updated_at = now()
+             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .execute(&mut *transaction)
+        .await?;
+
+        sqlx::query(
+            "UPDATE workflow_runs
+             SET status = 'awaiting_approval', revision = revision + 1, updated_at = now()
+             WHERE id = $1 AND status = 'running'",
+        )
+        .bind(run_id.into_uuid())
+        .execute(&mut *transaction)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO approval_requests
+                (id, run_id, node_id, policy, action_sha256, expires_at)
+             VALUES ($1, $2, $3, $4, $5, now() + interval '24 hours')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(policy)
+        .bind(action_sha256.as_slice())
+        .execute(&mut *transaction)
+        .await?;
+
+        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        insert_event(
+            &mut transaction,
+            run_id,
+            sequence,
+            "approval.requested",
+            &serde_json::json!({
+                "node_id": node_id,
+                "policy": policy,
+                "action_sha256": hex_digest(action_sha256),
+            }),
+        )
+        .await?;
+
+        transaction.commit().await?;
+        self.load_run(run_id).await
+    }
+
+    pub async fn approve_node(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        decided_by: &str,
+    ) -> Result<RunRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+
+        sqlx::query(
+            "UPDATE approval_requests
+             SET status = 'approved', decided_at = now(), decided_by = $3
+             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(decided_by)
+        .execute(&mut *transaction)
+        .await?;
+
+        sqlx::query(
+            "UPDATE node_executions
+             SET status = 'running', attempt = attempt + 1, updated_at = now()
+             WHERE run_id = $1 AND node_id = $2 AND status = 'awaiting_approval'",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .execute(&mut *transaction)
+        .await?;
+
+        sqlx::query(
+            "UPDATE workflow_runs
+             SET status = 'running', revision = revision + 1, updated_at = now()
+             WHERE id = $1 AND status = 'awaiting_approval'",
+        )
+        .bind(run_id.into_uuid())
+        .execute(&mut *transaction)
+        .await?;
+
+        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        insert_event(
+            &mut transaction,
+            run_id,
+            sequence,
+            "approval.approved",
+            &serde_json::json!({"node_id": node_id, "decided_by": decided_by}),
+        )
+        .await?;
+
+        let started_sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        insert_event(
+            &mut transaction,
+            run_id,
+            started_sequence,
+            "node.started",
+            &serde_json::json!({"node_id": node_id, "attempt": 1}),
+        )
+        .await?;
+
+        transaction.commit().await?;
+        self.load_run(run_id).await
     }
 }
 
@@ -230,6 +525,77 @@ pub async fn connect_and_migrate(database_url: &str) -> Result<PgPool, sqlx::Err
 
     MIGRATOR.run(&pool).await?;
     Ok(pool)
+}
+
+async fn load_node_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    run_id: RunId,
+    node_id: &str,
+) -> Result<NodeExecutionRecord, StoreError> {
+    let row = sqlx::query(
+        "SELECT run_id, node_id, status, attempt, output
+         FROM node_executions
+         WHERE run_id = $1 AND node_id = $2",
+    )
+    .bind(run_id.into_uuid())
+    .bind(node_id)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or_else(|| StoreError::NodeNotFound {
+        node_id: node_id.to_owned(),
+    })?;
+
+    decode_node(row)
+}
+
+async fn allocate_event_sequence(
+    transaction: &mut Transaction<'_, Postgres>,
+    run_id: RunId,
+) -> Result<i64, StoreError> {
+    let row = sqlx::query(
+        "UPDATE workflow_runs
+         SET next_event_sequence = next_event_sequence + 1
+         WHERE id = $1
+         RETURNING next_event_sequence - 1 AS sequence",
+    )
+    .bind(run_id.into_uuid())
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or(StoreError::RunNotFound(run_id))?;
+
+    Ok(row.try_get("sequence")?)
+}
+
+async fn insert_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    run_id: RunId,
+    sequence: i64,
+    kind: &str,
+    payload: &Value,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO run_events (run_id, sequence, kind, payload)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(run_id.into_uuid())
+    .bind(sequence)
+    .bind(kind)
+    .bind(payload)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+fn decode_node(row: sqlx::postgres::PgRow) -> Result<NodeExecutionRecord, StoreError> {
+    let status: String = row.try_get("status")?;
+    Ok(NodeExecutionRecord {
+        run_id: RunId::from_uuid(row.try_get("run_id")?),
+        node_id: row.try_get("node_id")?,
+        status: NodeExecutionStatus::try_from(status.as_str())
+            .map_err(StoreError::InvalidNodeStatus)?,
+        attempt: row.try_get("attempt")?,
+        output: row.try_get("output")?,
+    })
 }
 
 fn decode_run(row: sqlx::postgres::PgRow) -> Result<RunRecord, StoreError> {
@@ -262,7 +628,7 @@ mod tests {
     #[test]
     fn embeds_all_migrations() {
         let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
-        assert_eq!(versions, [1, 2]);
+        assert_eq!(versions, [1, 2, 3]);
     }
 
     #[sqlx::test(migrations = "./migrations")]

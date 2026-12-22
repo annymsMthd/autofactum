@@ -59,8 +59,11 @@ name = "autofactum-runtime"
 version = "0.1.0"
 dependencies = [
  "autofactum-domain",
+ "autofactum-storage",
  "autofactum-workflow-schema",
  "serde_json",
+ "sha2",
+ "sqlx",
  "thiserror",
 ]
 
