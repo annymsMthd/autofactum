@@ -1,3 +1,7 @@
+mod output;
+
+pub use output::*;
+
 use std::sync::Arc;
 
 use autofactum_domain::RunId;

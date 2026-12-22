@@ -70,6 +70,19 @@ pub struct ExternalWorkItemRecord {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ProviderOperationRecord {
+    pub id: Uuid,
+    pub run_id: RunId,
+    pub node_id: String,
+    pub provider: String,
+    pub idempotency_key: String,
+    pub action_sha256: [u8; 32],
+    pub status: String,
+    pub request: Value,
+    pub response: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunRecord {
     pub id: RunId,
     pub blueprint_version_id: BlueprintVersionId,
@@ -160,6 +173,8 @@ pub enum StoreError {
     ApprovalMismatch,
     #[error("external work item is already mapped to another run")]
     ExternalWorkItemConflict,
+    #[error("provider operation conflicts with an existing action digest")]
+    ProviderOperationConflict,
 }
 
 #[derive(Debug, Clone)]
@@ -328,6 +343,80 @@ impl PgRunRepository {
         .await?;
 
         decode_external_work_item(row)
+    }
+
+    pub async fn plan_provider_operation(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        provider: &str,
+        idempotency_key: &str,
+        action_sha256: &[u8; 32],
+        request: &Value,
+    ) -> Result<ProviderOperationRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO provider_operations
+                (id, run_id, node_id, provider, idempotency_key, action_sha256, request)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (provider, idempotency_key) DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(provider)
+        .bind(idempotency_key)
+        .bind(action_sha256.as_slice())
+        .bind(request)
+        .execute(&mut *transaction)
+        .await?;
+
+        let row = sqlx::query(
+            "SELECT id, run_id, node_id, provider, idempotency_key, action_sha256,
+                    status, request, response
+             FROM provider_operations
+             WHERE provider = $1 AND idempotency_key = $2",
+        )
+        .bind(provider)
+        .bind(idempotency_key)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let operation = decode_provider_operation(row)?;
+        if operation.run_id != run_id
+            || operation.node_id != node_id
+            || operation.action_sha256 != *action_sha256
+        {
+            return Err(StoreError::ProviderOperationConflict);
+        }
+
+        transaction.commit().await?;
+        Ok(operation)
+    }
+
+    pub async fn complete_provider_operation(
+        &self,
+        provider: &str,
+        idempotency_key: &str,
+        action_sha256: &[u8; 32],
+        response: &Value,
+    ) -> Result<ProviderOperationRecord, StoreError> {
+        let row = sqlx::query(
+            "UPDATE provider_operations
+             SET status = 'succeeded', response = $4, updated_at = now()
+             WHERE provider = $1 AND idempotency_key = $2
+               AND action_sha256 = $3
+             RETURNING id, run_id, node_id, provider, idempotency_key, action_sha256,
+                       status, request, response",
+        )
+        .bind(provider)
+        .bind(idempotency_key)
+        .bind(action_sha256.as_slice())
+        .bind(response)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::ProviderOperationConflict)?;
+
+        decode_provider_operation(row)
     }
 
     pub async fn create_run(&self, run: &NewRun) -> Result<RunRecord, StoreError> {
@@ -866,6 +955,23 @@ async fn insert_event(
     Ok(())
 }
 
+fn decode_provider_operation(
+    row: sqlx::postgres::PgRow,
+) -> Result<ProviderOperationRecord, StoreError> {
+    let digest: Vec<u8> = row.try_get("action_sha256")?;
+    Ok(ProviderOperationRecord {
+        id: row.try_get("id")?,
+        run_id: RunId::from_uuid(row.try_get("run_id")?),
+        node_id: row.try_get("node_id")?,
+        provider: row.try_get("provider")?,
+        idempotency_key: row.try_get("idempotency_key")?,
+        action_sha256: digest.try_into().map_err(|_| StoreError::InvalidDigest)?,
+        status: row.try_get("status")?,
+        request: row.try_get("request")?,
+        response: row.try_get("response")?,
+    })
+}
+
 fn decode_external_work_item(
     row: sqlx::postgres::PgRow,
 ) -> Result<ExternalWorkItemRecord, StoreError> {
@@ -926,7 +1032,7 @@ mod tests {
     #[test]
     fn embeds_all_migrations() {
         let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
-        assert_eq!(versions, [1, 2, 3, 4]);
+        assert_eq!(versions, [1, 2, 3, 4, 5]);
     }
 
     #[sqlx::test(migrations = "./migrations")]
