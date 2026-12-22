@@ -133,9 +133,19 @@ impl FixtureScheduler {
                 });
             }
 
+            let approval_node = blueprint
+                .nodes
+                .iter()
+                .find(|node| node.id == awaiting.node_id)
+                .ok_or(SchedulerError::Deadlocked)?;
             run = self
                 .repository
-                .approve_node(run_id, &awaiting.node_id, "fixture-operator")
+                .approve_node(
+                    run_id,
+                    &awaiting.node_id,
+                    &action_digest(approval_node),
+                    "fixture-operator",
+                )
                 .await?;
         }
 

@@ -24,6 +24,23 @@ pub struct NewRun {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct BlueprintVersionRecord {
+    pub id: BlueprintVersionId,
+    pub name: String,
+    pub version: String,
+    pub definition: Value,
+    pub content_sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingApprovalRecord {
+    pub run_id: RunId,
+    pub node_id: String,
+    pub policy: String,
+    pub action_sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunRecord {
     pub id: RunId,
     pub blueprint_version_id: BlueprintVersionId,
@@ -48,6 +65,19 @@ pub enum NodeExecutionStatus {
     AwaitingApproval,
     Succeeded,
     Failed,
+}
+
+impl NodeExecutionStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 impl TryFrom<&str> for NodeExecutionStatus {
@@ -97,6 +127,8 @@ pub enum StoreError {
     },
     #[error("database contained invalid node execution status: {0}")]
     InvalidNodeStatus(String),
+    #[error("pending approval not found or action digest did not match")]
+    ApprovalMismatch,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +160,52 @@ impl PgRunRepository {
         .await?;
 
         Ok(())
+    }
+
+    pub async fn load_blueprint_version(
+        &self,
+        blueprint_id: BlueprintVersionId,
+    ) -> Result<BlueprintVersionRecord, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, name, version, definition, content_sha256
+             FROM blueprint_versions
+             WHERE id = $1",
+        )
+        .bind(blueprint_id.into_uuid())
+        .fetch_one(&self.pool)
+        .await?;
+        let digest: Vec<u8> = row.try_get("content_sha256")?;
+
+        Ok(BlueprintVersionRecord {
+            id: BlueprintVersionId::from_uuid(row.try_get("id")?),
+            name: row.try_get("name")?,
+            version: row.try_get("version")?,
+            definition: row.try_get("definition")?,
+            content_sha256: digest.try_into().map_err(|_| StoreError::InvalidDigest)?,
+        })
+    }
+
+    pub async fn list_pending_approvals(&self) -> Result<Vec<PendingApprovalRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT run_id, node_id, policy, action_sha256
+             FROM approval_requests
+             WHERE status = 'pending' AND expires_at > now()
+             ORDER BY requested_at, id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(|row| {
+                let digest: Vec<u8> = row.try_get("action_sha256")?;
+                Ok(PendingApprovalRecord {
+                    run_id: RunId::from_uuid(row.try_get("run_id")?),
+                    node_id: row.try_get("node_id")?,
+                    policy: row.try_get("policy")?,
+                    action_sha256: digest.try_into().map_err(|_| StoreError::InvalidDigest)?,
+                })
+            })
+            .collect()
     }
 
     pub async fn create_run(&self, run: &NewRun) -> Result<RunRecord, StoreError> {
@@ -458,20 +536,27 @@ impl PgRunRepository {
         &self,
         run_id: RunId,
         node_id: &str,
+        expected_action_sha256: &[u8; 32],
         decided_by: &str,
     ) -> Result<RunRecord, StoreError> {
         let mut transaction = self.pool.begin().await?;
 
-        sqlx::query(
+        let approval = sqlx::query(
             "UPDATE approval_requests
-             SET status = 'approved', decided_at = now(), decided_by = $3
-             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'",
+             SET status = 'approved', decided_at = now(), decided_by = $4
+             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'
+               AND action_sha256 = $3
+             RETURNING id",
         )
         .bind(run_id.into_uuid())
         .bind(node_id)
+        .bind(expected_action_sha256.as_slice())
         .bind(decided_by)
-        .execute(&mut *transaction)
+        .fetch_optional(&mut *transaction)
         .await?;
+        if approval.is_none() {
+            return Err(StoreError::ApprovalMismatch);
+        }
 
         sqlx::query(
             "UPDATE node_executions
@@ -509,6 +594,65 @@ impl PgRunRepository {
             started_sequence,
             "node.started",
             &serde_json::json!({"node_id": node_id, "attempt": 1}),
+        )
+        .await?;
+
+        transaction.commit().await?;
+        self.load_run(run_id).await
+    }
+
+    pub async fn reject_node(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        expected_action_sha256: &[u8; 32],
+        decided_by: &str,
+    ) -> Result<RunRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+
+        let approval = sqlx::query(
+            "UPDATE approval_requests
+             SET status = 'rejected', decided_at = now(), decided_by = $4
+             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'
+               AND action_sha256 = $3
+             RETURNING id",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(expected_action_sha256.as_slice())
+        .bind(decided_by)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if approval.is_none() {
+            return Err(StoreError::ApprovalMismatch);
+        }
+
+        sqlx::query(
+            "UPDATE node_executions
+             SET status = 'failed', updated_at = now()
+             WHERE run_id = $1 AND node_id = $2 AND status = 'awaiting_approval'",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .execute(&mut *transaction)
+        .await?;
+
+        sqlx::query(
+            "UPDATE workflow_runs
+             SET status = 'failed', revision = revision + 1, updated_at = now()
+             WHERE id = $1 AND status = 'awaiting_approval'",
+        )
+        .bind(run_id.into_uuid())
+        .execute(&mut *transaction)
+        .await?;
+
+        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        insert_event(
+            &mut transaction,
+            run_id,
+            sequence,
+            "approval.rejected",
+            &serde_json::json!({"node_id": node_id, "decided_by": decided_by}),
         )
         .await?;
 
