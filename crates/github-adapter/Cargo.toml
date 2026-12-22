@@ -9,14 +9,20 @@ rust-version.workspace = true
 autofactum-domain = { path = "../domain" }
 autofactum-storage = { path = "../storage" }
 base64.workspace = true
+jsonwebtoken.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+rand = "0.8"
+rsa = { version = "0.9", features = ["pem"] }
 sqlx.workspace = true
+tempfile = "3"
 tokio.workspace = true

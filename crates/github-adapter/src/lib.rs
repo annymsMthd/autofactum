@@ -1,5 +1,7 @@
+mod github_app;
 mod output;
 
+pub use github_app::*;
 pub use output::*;
 
 use std::sync::Arc;
