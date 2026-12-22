@@ -1,0 +1,6 @@
+.git
+.github
+.env
+target
+backups
+.DS_Store

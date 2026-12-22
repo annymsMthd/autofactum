@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+PROJECT=${COMPOSE_PROJECT_NAME:-autofactum-smoke}
+PORT=${AUTOFACUM_SMOKE_PORT:-18081}
+TMP=$(mktemp -d)
+ENV_FILE="$TMP/smoke.env"
+BACKUP="$TMP/smoke.dump"
+
+cleanup() {
+  docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" -p "$PROJECT" down --volumes --remove-orphans >/dev/null 2>&1 || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+cat >"$ENV_FILE" <<EOF
+POSTGRES_PASSWORD=smoke-only-password
+AUTOFACUM_BIND=127.0.0.1:$PORT
+AUTOFACUM_IMAGE_TAG=smoke-candidate
+EOF
+
+export COMPOSE_PROJECT_NAME="$PROJECT"
+export AUTOFACUM_ENV_FILE="$ENV_FILE"
+
+docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" build
+docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --wait --wait-timeout 120
+
+test "$(curl --fail --silent "http://127.0.0.1:$PORT/ready")" = '{"status":"ready"}'
+
+POSTGRES_CONTAINER=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" ps --quiet postgres)
+PORT_BINDINGS=$(docker inspect "$POSTGRES_CONTAINER" --format '{{json .HostConfig.PortBindings}}')
+if [[ $PORT_BINDINGS != "{}" && $PORT_BINDINGS != "null" ]]; then
+  echo "PostgreSQL unexpectedly has a published host port: $PORT_BINDINGS" >&2
+  exit 1
+fi
+
+MIGRATIONS=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
+  psql --username autofactum --dbname autofactum --tuples-only --no-align \
+  --command 'SELECT count(*) FROM _sqlx_migrations WHERE success')
+test "$MIGRATIONS" -ge 1
+
+docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
+  psql --username autofactum --dbname autofactum --command \
+  "CREATE TABLE deployment_smoke (value text NOT NULL); INSERT INTO deployment_smoke VALUES ('preserved');"
+
+"$ROOT/scripts/backup.sh" "$BACKUP"
+docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
+  psql --username autofactum --dbname autofactum --command 'DROP TABLE deployment_smoke;'
+"$ROOT/scripts/restore.sh" "$BACKUP" --force
+
+RESTORED=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
+  psql --username autofactum --dbname autofactum --tuples-only --no-align \
+  --command 'SELECT value FROM deployment_smoke')
+test "$RESTORED" = "preserved"
+
+docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" restart api worker
+docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --wait --wait-timeout 120
+test "$(curl --fail --silent "http://127.0.0.1:$PORT/ready")" = '{"status":"ready"}'
+
+# Exercise the documented image-tag rollback mechanism without changing data.
+sed -i 's/AUTOFACUM_IMAGE_TAG=smoke-candidate/AUTOFACUM_IMAGE_TAG=smoke-known-good/' "$ENV_FILE"
+docker tag autofactum-api:smoke-candidate autofactum-api:smoke-known-good
+docker tag autofactum-worker:smoke-candidate autofactum-worker:smoke-known-good
+docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --no-build --wait --wait-timeout 120
+test "$(curl --fail --silent "http://127.0.0.1:$PORT/ready")" = '{"status":"ready"}'
+
+echo "deployment smoke test passed"

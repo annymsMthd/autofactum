@@ -1,0 +1,118 @@
+# Self-hosted deployment
+
+The supported bootstrap deployment is Docker Compose with PostgreSQL 17. The
+API serves both the JSON API and Factory Floor UI. By default, only the API/UI
+is published, and it binds to the host loopback interface. PostgreSQL is never
+published to the host.
+
+## First deployment
+
+1. Copy the environment template and generate a database password:
+
+   ```bash
+   cp .env.example .env
+   password=$(openssl rand -base64 36)
+   sed -i "s|replace-with-a-long-random-secret|$password|" .env
+   unset password
+   chmod 600 .env
+   ```
+
+2. Build and start the stack:
+
+   ```bash
+   docker compose build
+   docker compose up -d --wait
+   curl --fail http://127.0.0.1:8081/ready
+   ```
+
+3. Open <http://127.0.0.1:8081/> on the host. Use an SSH tunnel if access is
+   needed from an administrator workstation:
+
+   ```bash
+   ssh -L 8081:127.0.0.1:8081 your-server
+   ```
+
+The API runs embedded SQLx migrations before its readiness check can succeed.
+The worker waits for the ready API. All services use `restart: unless-stopped`,
+so Docker restores them after a host reboot.
+
+## Network policy
+
+`AUTOFACUM_BIND` defaults to `127.0.0.1:8081`. PostgreSQL has no
+host port.
+
+For access from a trusted local network, bind the API to the server's specific
+LAN address rather than every interface, for example:
+
+```dotenv
+AUTOFACUM_BIND=192.168.1.20:8081
+```
+
+Autofactum does not yet include an authentication layer. Any client that can
+reach this address can inspect runs and operate approval controls. Restrict
+access with the host firewall and trusted-LAN policy. Do not use `0.0.0.0` or
+publicly expose the service without an authenticated reverse proxy and an
+explicit network-access review.
+
+## Backup and restore
+
+Create a PostgreSQL custom-format backup:
+
+```bash
+./scripts/backup.sh
+```
+
+The command prints the backup path. Files are created with owner-only
+permissions under `backups/` by default. Copy backups to separate durable
+storage and test restores regularly.
+
+A restore replaces the current database contents. Take a fresh backup first,
+then run:
+
+```bash
+./scripts/restore.sh backups/autofactum-YYYYMMDDTHHMMSSZ.dump --force
+```
+
+The script stops the API and worker, restores PostgreSQL with errors treated as
+fatal, and restarts the application only after a successful restore.
+
+## Upgrade
+
+Use an immutable commit or release value for `AUTOFACUM_IMAGE_TAG`:
+
+```bash
+git fetch origin
+git checkout <release-or-commit>
+# Set AUTOFACUM_IMAGE_TAG to the same immutable identifier in .env.
+docker compose build
+./scripts/backup.sh
+docker compose up -d --wait
+curl --fail http://127.0.0.1:8081/ready
+```
+
+Migrations follow expand/contract compatibility: a release must remain
+compatible with the prior application version until rollback is no longer
+needed.
+
+## Rollback
+
+1. Preserve the failed deployment logs and take a backup.
+2. Check out the last known-good release or commit.
+3. Restore its previous `AUTOFACUM_IMAGE_TAG` in `.env`.
+4. Run:
+
+   ```bash
+   docker compose up -d --no-build --wait
+   curl --fail http://127.0.0.1:8081/ready
+   ```
+
+If the failed release included a migration that is not backward-compatible, do
+not start the old application against the new schema. Restore the pre-upgrade
+backup first. Destructive schema rollback is never automatic.
+
+## Verification
+
+`scripts/smoke-deployment.sh` creates an isolated project and volume, builds
+the images, applies migrations, confirms PostgreSQL is not published, checks
+restart behavior, performs a backup/restore round trip, exercises image-tag
+rollback, and removes the test environment.

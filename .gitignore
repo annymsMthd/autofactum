@@ -1,4 +1,5 @@
 /target/
+/backups/
 .env
 .DS_Store
 .idea/

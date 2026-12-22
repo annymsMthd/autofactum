@@ -16,12 +16,20 @@ Prerequisites: Rust 1.92+ and Docker Compose.
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
-docker compose up -d postgres
-export DATABASE_URL=postgres://autofactum:autofactum-development-only@127.0.0.1:5432/autofactum
-cargo run -p autofactum-api
 ```
 
-See [VISION.md](VISION.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [THREAT-MODEL.md](THREAT-MODEL.md).
+For the complete local stack:
+
+```bash
+cp .env.example .env
+# Replace the placeholder POSTGRES_PASSWORD in .env.
+docker compose up -d --build --wait
+curl --fail http://127.0.0.1:8081/ready
+```
+
+See [VISION.md](VISION.md), [ARCHITECTURE.md](ARCHITECTURE.md),
+[THREAT-MODEL.md](THREAT-MODEL.md), and the
+[self-hosted deployment guide](docs/DEPLOYMENT.md).
 
 ## Database migrations
 
