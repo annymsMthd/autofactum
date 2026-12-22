@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -35,9 +35,10 @@ impl ApiState {
 
 pub fn router(state: ApiState) -> Router {
     Router::new()
+        .route("/", get(factory_floor))
         .route("/health", get(health))
         .route("/ready", get(readiness))
-        .route("/v1/runs", post(create_run))
+        .route("/v1/runs", get(list_runs).post(create_run))
         .route("/v1/runs/{run_id}", get(get_run))
         .route("/v1/approvals", get(list_approvals))
         .route(
@@ -51,6 +52,10 @@ pub async fn serve(state: ApiState, address: SocketAddr) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     axum::serve(listener, router(state)).await?;
     Ok(())
+}
+
+async fn factory_floor() -> Html<&'static str> {
+    Html(include_str!("../assets/factory-floor.html"))
 }
 
 async fn health() -> Json<Value> {
@@ -124,6 +129,18 @@ async fn create_run(
         StatusCode::CREATED,
         Json(CreateRunResponse { run_id, status }),
     ))
+}
+
+async fn list_runs(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    let runs = state.repository.list_runs(50).await?;
+    Ok(Json(json!({
+        "runs": runs.into_iter().map(|run| json!({
+            "id": run.id,
+            "status": run.status,
+            "revision": run.revision,
+            "blueprint_version_id": run.blueprint_version_id,
+        })).collect::<Vec<_>>()
+    })))
 }
 
 async fn get_run(
@@ -317,6 +334,24 @@ mod tests {
     async fn run_lifecycle_is_available_through_http(pool: PgPool) {
         let app = router(ApiState::new(pool));
 
+        let factory_floor = app
+            .clone()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(factory_floor.status(), StatusCode::OK);
+        let factory_floor_body = factory_floor
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(
+            std::str::from_utf8(&factory_floor_body)
+                .unwrap()
+                .contains("Factory Floor")
+        );
+
         let health = app
             .clone()
             .oneshot(Request::get("/health").body(Body::empty()).unwrap())
@@ -344,6 +379,15 @@ mod tests {
         assert_eq!(created.status(), StatusCode::CREATED);
         let created = response_json(created).await;
         let run_id = created["run_id"].as_str().unwrap();
+
+        let recent_runs = app
+            .clone()
+            .oneshot(Request::get("/v1/runs").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(recent_runs.status(), StatusCode::OK);
+        let recent_runs = response_json(recent_runs).await;
+        assert_eq!(recent_runs["runs"][0]["id"], run_id);
 
         let approvals = app
             .clone()

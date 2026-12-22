@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Autofactum Factory Floor</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+      --bg: #0b0f14;
+      --panel: #121923;
+      --panel-2: #17212d;
+      --text: #edf3f8;
+      --muted: #91a0af;
+      --line: #283544;
+      --accent: #f0a34a;
+      --ok: #5dd39e;
+      --warn: #ffd166;
+      --bad: #ff6b6b;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: radial-gradient(circle at top, #182534 0, var(--bg) 38rem); color: var(--text); }
+    header { padding: 2rem clamp(1rem, 4vw, 4rem) 1rem; display: flex; justify-content: space-between; gap: 2rem; align-items: end; }
+    h1 { margin: 0; font-size: clamp(2rem, 5vw, 4rem); letter-spacing: -0.055em; }
+    .eyebrow { color: var(--accent); text-transform: uppercase; letter-spacing: .18em; font-size: .72rem; font-weight: 800; }
+    .fixture { max-width: 34rem; padding: .9rem 1rem; border: 1px solid #6f552f; background: #2a2117; color: #ffd9a0; border-radius: .8rem; }
+    main { padding: 1rem clamp(1rem, 4vw, 4rem) 4rem; display: grid; grid-template-columns: minmax(15rem, .75fr) minmax(22rem, 1.5fr) minmax(17rem, .85fr); gap: 1rem; }
+    section { min-width: 0; background: color-mix(in srgb, var(--panel) 94%, transparent); border: 1px solid var(--line); border-radius: 1rem; overflow: hidden; box-shadow: 0 1rem 3rem #0005; }
+    section > h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .14em; color: var(--muted); margin: 0; padding: 1rem; border-bottom: 1px solid var(--line); }
+    .content { padding: .7rem; max-height: 68vh; overflow: auto; }
+    button { width: 100%; text-align: left; color: inherit; background: var(--panel-2); border: 1px solid var(--line); border-radius: .7rem; padding: .8rem; cursor: pointer; }
+    button:hover, button.active { border-color: var(--accent); }
+    .run, .approval { margin-bottom: .55rem; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+    .id { font-family: ui-monospace, monospace; font-size: .72rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+    .badge { font-size: .68rem; border-radius: 999px; padding: .22rem .5rem; background: #233241; white-space: nowrap; }
+    .succeeded { color: var(--ok); }
+    .awaiting_approval { color: var(--warn); }
+    .failed { color: var(--bad); }
+    .event { border-left: 2px solid var(--line); padding: .15rem 0 1rem 1rem; margin-left: .4rem; }
+    .event strong { font-size: .83rem; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; color: #b9c6d2; font-size: .72rem; margin: .45rem 0 0; }
+    input { width: 100%; background: #0c1219; border: 1px solid var(--line); border-radius: .55rem; color: var(--text); padding: .65rem; margin: .5rem 0; }
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
+    .actions button { text-align: center; }
+    .approve { border-color: #2d7559; }
+    .reject { border-color: #863e47; }
+    .empty { color: var(--muted); padding: 1rem; }
+    @media (max-width: 1000px) { main { grid-template-columns: 1fr; } .content { max-height: none; } header { align-items: start; flex-direction: column; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="eyebrow">Autofactum / Operations</div>
+      <h1>Factory Floor</h1>
+    </div>
+    <div class="fixture"><strong>Bootstrap fixture mode.</strong> Repository investigations and pull requests shown here are deterministic simulations, not live provider actions.</div>
+  </header>
+  <main>
+    <section>
+      <h2>Recent runs</h2>
+      <div id="runs" class="content"><div class="empty">Loading runs…</div></div>
+    </section>
+    <section>
+      <h2>Inspection lineage</h2>
+      <div id="inspection" class="content"><div class="empty">Select a run to inspect its ordered events and node artifacts.</div></div>
+    </section>
+    <section>
+      <h2>Pending approvals</h2>
+      <div class="content">
+        <label class="id" for="actor">Decision actor</label>
+        <input id="actor" value="factory-floor-operator" autocomplete="off">
+        <div id="approvals"><div class="empty">Loading approvals…</div></div>
+      </div>
+    </section>
+  </main>
+  <script>
+    const runs = document.querySelector('#runs');
+    const inspection = document.querySelector('#inspection');
+    const approvals = document.querySelector('#approvals');
+    let selectedRun;
+
+    const el = (name, className, text) => {
+      const node = document.createElement(name);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    };
+
+    async function api(path, options) {
+      const response = await fetch(path, options);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || response.statusText);
+      return data;
+    }
+
+    async function loadRuns() {
+      const data = await api('/v1/runs');
+      runs.replaceChildren();
+      if (!data.runs.length) {
+        runs.append(el('div', 'empty', 'No runs yet.'));
+        return;
+      }
+      data.runs.forEach(run => {
+        const button = el('button', 'run');
+        button.dataset.runId = run.id;
+        const row = el('div', 'row');
+        row.append(el('span', 'id', run.id), el('span', 'badge ' + run.status, run.status));
+        button.append(row);
+        button.addEventListener('click', () => inspectRun(run.id));
+        runs.append(button);
+      });
+    }
+
+    async function inspectRun(runId) {
+      selectedRun = runId;
+      document.querySelectorAll('.run').forEach(button => button.classList.toggle('active', button.dataset.runId === runId));
+      const run = await api('/v1/runs/' + encodeURIComponent(runId));
+      inspection.replaceChildren();
+      const summary = el('div', 'row');
+      summary.append(el('span', 'id', run.id), el('span', 'badge ' + run.status, run.status));
+      inspection.append(summary, el('h3', '', 'Events'));
+      run.events.forEach(event => {
+        const item = el('div', 'event');
+        item.append(el('strong', '', event.sequence + ' · ' + event.kind));
+        item.append(el('pre', '', JSON.stringify(event.payload, null, 2)));
+        inspection.append(item);
+      });
+      inspection.append(el('h3', '', 'Node artifacts'));
+      run.nodes.forEach(node => {
+        const item = el('div', 'event');
+        item.append(el('strong', node.status, node.id + ' · ' + node.status));
+        item.append(el('pre', '', node.output ? JSON.stringify(node.output, null, 2) : 'No output'));
+        inspection.append(item);
+      });
+    }
+
+    async function decide(approval, decision) {
+      const actor = document.querySelector('#actor').value.trim();
+      if (!actor) throw new Error('Decision actor is required.');
+      await api('/v1/runs/' + encodeURIComponent(approval.run_id) + '/approvals/' + encodeURIComponent(approval.node_id), {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({
+          decision,
+          action_sha256: approval.action_sha256,
+          decided_by: actor
+        })
+      });
+      await Promise.all([loadRuns(), loadApprovals()]);
+      await inspectRun(approval.run_id);
+    }
+
+    async function loadApprovals() {
+      const data = await api('/v1/approvals');
+      approvals.replaceChildren();
+      if (!data.approvals.length) {
+        approvals.append(el('div', 'empty', 'No pending approvals.'));
+        return;
+      }
+      data.approvals.forEach(approval => {
+        const card = el('div', 'approval');
+        card.append(el('div', 'row'));
+        card.firstChild.append(el('strong', '', approval.node_id), el('span', 'badge awaiting_approval', approval.policy));
+        card.append(el('pre', '', 'Run: ' + approval.run_id + '\nAction SHA-256: ' + approval.action_sha256));
+        const actions = el('div', 'actions');
+        const approve = el('button', 'approve', 'Approve exact action');
+        const reject = el('button', 'reject', 'Reject');
+        approve.addEventListener('click', () => decide(approval, 'approve').catch(showError));
+        reject.addEventListener('click', () => decide(approval, 'reject').catch(showError));
+        actions.append(approve, reject);
+        card.append(actions);
+        approvals.append(card);
+      });
+    }
+
+    function showError(error) {
+      window.alert(error.message);
+    }
+
+    Promise.all([loadRuns(), loadApprovals()]).catch(showError);
+    setInterval(() => Promise.all([loadRuns(), loadApprovals()]).catch(showError), 10000);
+  </script>
+</body>
+</html>

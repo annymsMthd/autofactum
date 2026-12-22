@@ -247,6 +247,20 @@ impl PgRunRepository {
         })
     }
 
+    pub async fn list_runs(&self, limit: i64) -> Result<Vec<RunRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, blueprint_version_id, status, input, input_sha256, revision
+             FROM workflow_runs
+             ORDER BY created_at DESC, id DESC
+             LIMIT $1",
+        )
+        .bind(limit.clamp(1, 100))
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(decode_run).collect()
+    }
+
     pub async fn load_run(&self, run_id: RunId) -> Result<RunRecord, StoreError> {
         let row = sqlx::query(
             "SELECT id, blueprint_version_id, status, input, input_sha256, revision
