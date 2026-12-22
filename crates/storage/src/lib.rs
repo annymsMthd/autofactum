@@ -40,6 +40,35 @@ pub struct PendingApprovalRecord {
     pub action_sha256: [u8; 32],
 }
 
+#[derive(Debug, Clone)]
+pub struct NewExternalWorkItem {
+    pub id: Uuid,
+    pub provider: String,
+    pub repository: String,
+    pub external_id: String,
+    pub issue_number: i64,
+    pub title: String,
+    pub body: String,
+    pub labels: Value,
+    pub source: Value,
+    pub run_id: RunId,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalWorkItemRecord {
+    pub id: Uuid,
+    pub provider: String,
+    pub repository: String,
+    pub external_id: String,
+    pub issue_number: i64,
+    pub title: String,
+    pub body: String,
+    pub labels: Value,
+    pub source: Value,
+    pub run_id: RunId,
+    pub status_comment_sent: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunRecord {
     pub id: RunId,
@@ -129,6 +158,8 @@ pub enum StoreError {
     InvalidNodeStatus(String),
     #[error("pending approval not found or action digest did not match")]
     ApprovalMismatch,
+    #[error("external work item is already mapped to another run")]
+    ExternalWorkItemConflict,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +237,97 @@ impl PgRunRepository {
                 })
             })
             .collect()
+    }
+
+    pub async fn import_external_work_item(
+        &self,
+        item: &NewExternalWorkItem,
+    ) -> Result<ExternalWorkItemRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO external_work_items
+                (id, provider, repository, external_id, issue_number, title, body,
+                 labels, source, run_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (provider, repository, external_id) DO NOTHING",
+        )
+        .bind(item.id)
+        .bind(&item.provider)
+        .bind(&item.repository)
+        .bind(&item.external_id)
+        .bind(item.issue_number)
+        .bind(&item.title)
+        .bind(&item.body)
+        .bind(&item.labels)
+        .bind(&item.source)
+        .bind(item.run_id.into_uuid())
+        .execute(&mut *transaction)
+        .await?;
+
+        let row = sqlx::query(
+            "SELECT id, provider, repository, external_id, issue_number, title, body,
+                    labels, source, run_id, status_comment_sent
+             FROM external_work_items
+             WHERE provider = $1 AND repository = $2 AND external_id = $3",
+        )
+        .bind(&item.provider)
+        .bind(&item.repository)
+        .bind(&item.external_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let record = decode_external_work_item(row)?;
+        if record.run_id != item.run_id {
+            return Err(StoreError::ExternalWorkItemConflict);
+        }
+
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    pub async fn mark_external_comment_sent(
+        &self,
+        provider: &str,
+        repository: &str,
+        external_id: &str,
+        run_id: RunId,
+    ) -> Result<(), StoreError> {
+        let result = sqlx::query(
+            "UPDATE external_work_items
+             SET status_comment_sent = true
+             WHERE provider = $1 AND repository = $2 AND external_id = $3 AND run_id = $4",
+        )
+        .bind(provider)
+        .bind(repository)
+        .bind(external_id)
+        .bind(run_id.into_uuid())
+        .execute(&self.pool)
+        .await?;
+
+        if result.rows_affected() != 1 {
+            return Err(StoreError::ExternalWorkItemConflict);
+        }
+        Ok(())
+    }
+
+    pub async fn load_external_work_item(
+        &self,
+        provider: &str,
+        repository: &str,
+        external_id: &str,
+    ) -> Result<ExternalWorkItemRecord, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, provider, repository, external_id, issue_number, title, body,
+                    labels, source, run_id, status_comment_sent
+             FROM external_work_items
+             WHERE provider = $1 AND repository = $2 AND external_id = $3",
+        )
+        .bind(provider)
+        .bind(repository)
+        .bind(external_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        decode_external_work_item(row)
     }
 
     pub async fn create_run(&self, run: &NewRun) -> Result<RunRecord, StoreError> {
@@ -744,6 +866,24 @@ async fn insert_event(
     Ok(())
 }
 
+fn decode_external_work_item(
+    row: sqlx::postgres::PgRow,
+) -> Result<ExternalWorkItemRecord, StoreError> {
+    Ok(ExternalWorkItemRecord {
+        id: row.try_get("id")?,
+        provider: row.try_get("provider")?,
+        repository: row.try_get("repository")?,
+        external_id: row.try_get("external_id")?,
+        issue_number: row.try_get("issue_number")?,
+        title: row.try_get("title")?,
+        body: row.try_get("body")?,
+        labels: row.try_get("labels")?,
+        source: row.try_get("source")?,
+        run_id: RunId::from_uuid(row.try_get("run_id")?),
+        status_comment_sent: row.try_get("status_comment_sent")?,
+    })
+}
+
 fn decode_node(row: sqlx::postgres::PgRow) -> Result<NodeExecutionRecord, StoreError> {
     let status: String = row.try_get("status")?;
     Ok(NodeExecutionRecord {
@@ -786,7 +926,7 @@ mod tests {
     #[test]
     fn embeds_all_migrations() {
         let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
-        assert_eq!(versions, [1, 2, 3]);
+        assert_eq!(versions, [1, 2, 3, 4]);
     }
 
     #[sqlx::test(migrations = "./migrations")]

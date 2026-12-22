@@ -1,0 +1,18 @@
+[package]
+name = "autofactum-github-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+autofactum-domain = { path = "../domain" }
+autofactum-storage = { path = "../storage" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+sqlx.workspace = true
