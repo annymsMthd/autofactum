@@ -1,0 +1,44 @@
+{
+  "api_version": "autofactum.dev/v1alpha1",
+  "name": "investigation-to-spec",
+  "nodes": [
+    {
+      "id": "proposal",
+      "machine": "fixture.manual-proposal",
+      "with": {"title": "Add durable audit lineage"}
+    },
+    {
+      "id": "investigate-repository-a",
+      "machine": "fixture.investigate",
+      "needs": ["proposal"],
+      "with": {"repository": "fixture/repository-a"}
+    },
+    {
+      "id": "investigate-repository-b",
+      "machine": "fixture.investigate",
+      "needs": ["proposal"],
+      "with": {"repository": "fixture/repository-b"}
+    },
+    {
+      "id": "join-findings",
+      "machine": "fixture.join",
+      "needs": ["investigate-repository-a", "investigate-repository-b"]
+    },
+    {
+      "id": "generate-specification",
+      "machine": "fixture.generate-specification",
+      "needs": ["join-findings"]
+    },
+    {
+      "id": "propose-pull-request",
+      "machine": "fixture.propose-pull-request",
+      "needs": ["generate-specification"],
+      "approval": {"policy": "fixture.pull-request"}
+    },
+    {
+      "id": "inspect-lineage",
+      "machine": "fixture.inspect",
+      "needs": ["propose-pull-request"]
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+[package]
+name = "autofactum-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+autofactum-runtime = { path = "../runtime" }

@@ -1,0 +1,54 @@
+# Threat Model
+
+## Assets
+
+Source code, issue data, credentials, workflow definitions, approvals, audit history, artifacts, and the integrity/availability of the controller.
+
+## Trust boundaries
+
+- Human/operator to API
+- Controller to PostgreSQL
+- Controller/worker to provider APIs
+- Worker to sandbox
+- Sandbox to repositories and model endpoints
+- Browser to Factory Floor/API
+
+Repository content, issue text, chat messages, model output, and generated artifacts are untrusted input.
+
+## Principal threats and controls
+
+### Credential theft or misuse
+
+Use a secret broker, short-lived scoped credentials, execution-time resolution, redaction, and per-provider egress policy. Never place secret values in prompts, blueprint files, events, or artifacts.
+
+### Prompt injection and workflow confusion
+
+Treat external text as data, not authority. Machines declare capabilities; policy evaluates capability requests independently of model output. Generated instructions cannot widen permissions or bypass approval.
+
+### Unauthorized side effects
+
+Bind approvals to an exact action digest, actor, scope, and expiry. Re-evaluate policy immediately before execution. Use idempotency keys and provider-side preconditions.
+
+### Sandbox escape or data exfiltration
+
+Run untrusted tools in isolated, disposable sandboxes with minimal mounts, no ambient host credentials, bounded CPU/memory/time, and deny-by-default network egress.
+
+### Blueprint or supply-chain tampering
+
+Store immutable blueprint versions, review changes through source control, pin dependencies and action versions, verify artifact digests, and record provenance.
+
+### Audit deletion or forgery
+
+Append events transactionally, restrict mutation, hash immutable artifacts, back up PostgreSQL, and export signed checkpoints in a later milestone.
+
+### Replay, duplicate work, and stale approval
+
+Use monotonic run state, leases, idempotency keys, action digests, expirations, and optimistic concurrency checks.
+
+### Denial of service and runaway cost
+
+Apply quotas, concurrency limits, timeouts, retry budgets, token/cost budgets, artifact limits, and Stop the Line controls.
+
+## Explicit first-milestone restrictions
+
+Fixture adapters only; no production credentials; no arbitrary network egress; no real pull-request creation; approval gates are simulated and visibly labeled.
