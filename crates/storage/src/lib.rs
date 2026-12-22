@@ -82,6 +82,15 @@ pub struct ProviderOperationRecord {
     pub response: Option<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubAppConnectionRecord {
+    pub app_id: i64,
+    pub app_slug: String,
+    pub installation_id: Option<i64>,
+    pub repositories: Vec<String>,
+    pub pem_sha256: [u8; 32],
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunRecord {
     pub id: RunId,
@@ -175,6 +184,8 @@ pub enum StoreError {
     ExternalWorkItemConflict,
     #[error("provider operation conflicts with an existing action digest")]
     ProviderOperationConflict,
+    #[error("database contained invalid GitHub connection data")]
+    InvalidGithubConnection,
 }
 
 #[derive(Debug, Clone)]
@@ -884,6 +895,122 @@ impl PgRunRepository {
         transaction.commit().await?;
         self.load_run(run_id).await
     }
+
+    pub async fn create_github_setup_state(
+        &self,
+        state_sha256: &[u8; 32],
+        origin: &str,
+        lifetime_seconds: i32,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO github_app_setup_states (state_sha256, origin, expires_at)
+             VALUES ($1, $2, now() + make_interval(secs => $3))",
+        )
+        .bind(state_sha256.as_slice())
+        .bind(origin)
+        .bind(lifetime_seconds)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn consume_github_setup_state(
+        &self,
+        state_sha256: &[u8; 32],
+    ) -> Result<Option<String>, StoreError> {
+        let row = sqlx::query(
+            "UPDATE github_app_setup_states
+             SET consumed_at = now()
+             WHERE state_sha256 = $1 AND consumed_at IS NULL AND expires_at > now()
+             RETURNING origin",
+        )
+        .bind(state_sha256.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| row.get("origin")))
+    }
+
+    pub async fn save_github_app_connection(
+        &self,
+        app_id: i64,
+        app_slug: &str,
+        pem_sha256: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO github_app_connections
+                (singleton, app_id, app_slug, installation_id, repositories, pem_sha256)
+             VALUES (true, $1, $2, NULL, '[]'::jsonb, $3)
+             ON CONFLICT (singleton) DO UPDATE SET
+                app_id = EXCLUDED.app_id,
+                app_slug = EXCLUDED.app_slug,
+                installation_id = NULL,
+                repositories = '[]'::jsonb,
+                pem_sha256 = EXCLUDED.pem_sha256,
+                updated_at = now()",
+        )
+        .bind(app_id)
+        .bind(app_slug)
+        .bind(pem_sha256.as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_github_app_connection(
+        &self,
+    ) -> Result<Option<GithubAppConnectionRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT app_id, app_slug, installation_id, repositories, pem_sha256
+             FROM github_app_connections WHERE singleton = true",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            let repositories: Value = row.try_get("repositories")?;
+            let repositories = serde_json::from_value(repositories)
+                .map_err(|_| StoreError::InvalidGithubConnection)?;
+            let digest: Vec<u8> = row.try_get("pem_sha256")?;
+            Ok(GithubAppConnectionRecord {
+                app_id: row.try_get("app_id")?,
+                app_slug: row.try_get("app_slug")?,
+                installation_id: row.try_get("installation_id")?,
+                repositories,
+                pem_sha256: digest.try_into().map_err(|_| StoreError::InvalidDigest)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn set_github_installation(&self, installation_id: i64) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE github_app_connections
+             SET installation_id = $1, repositories = '[]'::jsonb, updated_at = now()
+             WHERE singleton = true",
+        )
+        .bind(installation_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_github_repositories(&self, repositories: &[String]) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE github_app_connections
+             SET repositories = $1, updated_at = now()
+             WHERE singleton = true",
+        )
+        .bind(serde_json::to_value(repositories).map_err(|_| StoreError::InvalidGithubConnection)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_github_app_connection(&self) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM github_app_connections WHERE singleton = true")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 pub async fn connect_and_migrate(database_url: &str) -> Result<PgPool, sqlx::Error> {
@@ -1032,7 +1159,7 @@ mod tests {
     #[test]
     fn embeds_all_migrations() {
         let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
-        assert_eq!(versions, [1, 2, 3, 4, 5]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
     }
 
     #[sqlx::test(migrations = "./migrations")]

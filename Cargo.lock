@@ -41,6 +41,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "autofactum-domain",
+ "autofactum-github-adapter",
  "autofactum-runtime",
  "autofactum-storage",
  "autofactum-workflow-schema",

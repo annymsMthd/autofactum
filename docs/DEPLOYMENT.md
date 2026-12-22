@@ -36,6 +36,22 @@ The API runs embedded SQLx migrations before its readiness check can succeed.
 The worker waits for the ready API. All services use `restart: unless-stopped`,
 so Docker restores them after a host reboot.
 
+## GitHub connection
+
+Configure GitHub from the **GitHub connection** panel in Factory Floor. The
+browser starts GitHub's App Manifest flow, returns to Autofactum, then prompts
+for an installation and repository allowlist. No repository list, app ID, or
+private-key path is supplied through startup arguments.
+
+GitHub creates the App private key during setup. Autofactum stores it with mode
+`0600` in the service-owned `autofactum-state` volume and stores only its
+SHA-256 fingerprint in PostgreSQL. The key is never committed to the repository
+or returned by the API. Tests generate ephemeral RSA keys at runtime.
+
+Disconnecting removes the local key and connection record. Complete the
+uninstall in GitHub using the link shown by Factory Floor if the App should also
+lose its GitHub-side installation grant.
+
 ## Network policy
 
 `AUTOFACUM_BIND` defaults to `127.0.0.1:8081`. PostgreSQL has no

@@ -16,6 +16,16 @@ services:
     networks:
       - backend
 
+  state-init:
+    image: debian:bookworm-slim
+    user: "0:0"
+    command: ["sh", "-c", "mkdir -p /state/secrets && chown -R 10001:10001 /state && chmod 0700 /state/secrets"]
+    restart: "no"
+    volumes:
+      - autofactum-state:/state
+    networks:
+      - backend
+
   api:
     image: autofactum-api:${AUTOFACUM_IMAGE_TAG:-local}
     build:
@@ -28,8 +38,12 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      state-init:
+        condition: service_completed_successfully
     ports:
       - "${AUTOFACUM_BIND:-127.0.0.1:8081}:3000"
+    volumes:
+      - autofactum-state:/var/lib/autofactum
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:3000/ready"]
       interval: 3s
@@ -53,11 +67,14 @@ services:
         condition: service_healthy
       api:
         condition: service_healthy
+    volumes:
+      - autofactum-state:/var/lib/autofactum:ro
     networks:
       - backend
 
 volumes:
   postgres-data:
+  autofactum-state:
 
 networks:
   frontend:

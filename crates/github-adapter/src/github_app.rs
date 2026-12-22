@@ -161,15 +161,7 @@ impl GithubAppCredentialProvider {
     ) -> Result<CachedToken, GithubAppCredentialError> {
         let private_key = std::fs::read(&self.config.private_key_path)
             .map_err(|_| GithubAppCredentialError::PrivateKey)?;
-        let key = EncodingKey::from_rsa_pem(&private_key)
-            .map_err(|_| GithubAppCredentialError::PrivateKey)?;
-        let claims = AppClaims {
-            iat: now - 60,
-            exp: now + JWT_LIFETIME_SECONDS,
-            iss: self.config.app_id.to_string(),
-        };
-        let jwt = encode(&Header::new(Algorithm::RS256), &claims, &key)
-            .map_err(|_| GithubAppCredentialError::Jwt)?;
+        let jwt = sign_app_jwt(self.config.app_id, &private_key, now)?;
 
         let repository_name = repository
             .split_once('/')
@@ -302,7 +294,22 @@ fn validate_permissions(actual: &BTreeMap<String, String>) -> Result<(), GithubA
     Ok(())
 }
 
-fn unix_timestamp() -> Result<i64, GithubAppCredentialError> {
+pub(crate) fn sign_app_jwt(
+    app_id: u64,
+    private_key: &[u8],
+    now: i64,
+) -> Result<String, GithubAppCredentialError> {
+    let key =
+        EncodingKey::from_rsa_pem(private_key).map_err(|_| GithubAppCredentialError::PrivateKey)?;
+    let claims = AppClaims {
+        iat: now - 60,
+        exp: now + JWT_LIFETIME_SECONDS,
+        iss: app_id.to_string(),
+    };
+    encode(&Header::new(Algorithm::RS256), &claims, &key).map_err(|_| GithubAppCredentialError::Jwt)
+}
+
+pub(crate) fn unix_timestamp() -> Result<i64, GithubAppCredentialError> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| GithubAppCredentialError::SystemClock)?

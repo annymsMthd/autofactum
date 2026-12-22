@@ -44,6 +44,12 @@
     input { width: 100%; background: #0c1219; border: 1px solid var(--line); border-radius: .55rem; color: var(--text); padding: .65rem; margin: .5rem 0; }
     .actions { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
     .actions button { text-align: center; }
+    .github-settings { grid-column: 1 / -1; }
+    .github-grid { display: grid; grid-template-columns: minmax(14rem, .7fr) minmax(20rem, 1.3fr); gap: 1rem; }
+    .repository-option { display: flex; align-items: center; gap: .55rem; padding: .45rem 0; color: var(--text); }
+    .repository-option input { width: auto; margin: 0; }
+    .github-actions { display: flex; gap: .5rem; margin-top: .8rem; }
+    .github-actions button { width: auto; text-align: center; }
     .approve { border-color: #2d7559; }
     .reject { border-color: #863e47; }
     .empty { color: var(--muted); padding: 1rem; }
@@ -75,11 +81,16 @@
         <div id="approvals"><div class="empty">Loading approvals…</div></div>
       </div>
     </section>
+    <section id="github-settings" class="github-settings">
+      <h2>GitHub connection</h2>
+      <div id="github" class="content"><div class="empty">Loading GitHub connection…</div></div>
+    </section>
   </main>
   <script>
     const runs = document.querySelector('#runs');
     const inspection = document.querySelector('#inspection');
     const approvals = document.querySelector('#approvals');
+    const github = document.querySelector('#github');
     let selectedRun;
 
     const el = (name, className, text) => {
@@ -176,11 +187,96 @@
       });
     }
 
+    async function startGithubSetup() {
+      const setup = await api('/v1/github/setup/start', {method: 'POST'});
+      const form = document.createElement('form');
+      form.method = 'POST';
+      form.action = setup.action_url;
+      const manifest = document.createElement('input');
+      manifest.type = 'hidden';
+      manifest.name = 'manifest';
+      manifest.value = setup.manifest;
+      form.append(manifest);
+      document.body.append(form);
+      form.submit();
+    }
+
+    async function saveGithubRepositories() {
+      const repositories = [...github.querySelectorAll('input[type="checkbox"]:checked')]
+        .map(input => input.value);
+      await api('/v1/github/repositories', {
+        method: 'PUT',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({repositories})
+      });
+      await loadGithubSettings();
+    }
+
+    async function disconnectGithub() {
+      if (!window.confirm('Disconnect Autofactum from this GitHub App?')) return;
+      const result = await api('/v1/github/settings', {method: 'DELETE'});
+      await loadGithubSettings();
+      if (result.uninstall_url && window.confirm('Open GitHub to uninstall the App installation too?')) {
+        window.open(result.uninstall_url, '_blank', 'noopener');
+      }
+    }
+
+    function githubButton(text, handler, className = '') {
+      const button = el('button', className, text);
+      button.addEventListener('click', () => Promise.resolve(handler()).catch(showError));
+      return button;
+    }
+
+    async function loadGithubSettings() {
+      const settings = await api('/v1/github/settings');
+      github.replaceChildren();
+      const grid = el('div', 'github-grid');
+      const summary = el('div');
+      summary.append(el('div', 'row'));
+      summary.firstChild.append(
+        el('strong', '', settings.app_slug || 'No GitHub App connected'),
+        el('span', 'badge ' + (settings.status === 'ready' ? 'succeeded' : 'awaiting_approval'), settings.status)
+      );
+      if (settings.installation_id) summary.append(el('p', 'id', 'Installation ' + settings.installation_id));
+      const actions = el('div', 'github-actions');
+
+      const repositories = el('div');
+      if (settings.status === 'not_configured') {
+        summary.append(el('p', 'empty', 'Create a private GitHub App and connect it without copying credentials into Autofactum.'));
+        actions.append(githubButton('Create GitHub App', startGithubSetup, 'approve'));
+      } else if (settings.status === 'installation_required') {
+        summary.append(el('p', 'empty', 'The App was created. Install it on the GitHub account or organization that owns your repositories.'));
+        actions.append(githubButton('Continue installation', () => {
+          window.location.href = 'https://github.com/apps/' + encodeURIComponent(settings.app_slug) + '/installations/new';
+        }, 'approve'));
+        actions.append(githubButton('Start over', startGithubSetup));
+      } else {
+        repositories.append(el('strong', '', 'Repository access'));
+        const selected = new Set(settings.repositories);
+        settings.available_repositories.forEach(name => {
+          const label = el('label', 'repository-option');
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.value = name;
+          checkbox.checked = selected.has(name);
+          label.append(checkbox, el('span', 'id', name));
+          repositories.append(label);
+        });
+        if (!settings.available_repositories.length) repositories.append(el('div', 'empty', 'No installed repositories found.'));
+        actions.append(githubButton('Save repository access', saveGithubRepositories, 'approve'));
+        actions.append(githubButton('Rotate / reconnect', startGithubSetup));
+        actions.append(githubButton('Disconnect', disconnectGithub, 'reject'));
+      }
+      summary.append(actions);
+      grid.append(summary, repositories);
+      github.append(grid);
+    }
+
     function showError(error) {
       window.alert(error.message);
     }
 
-    Promise.all([loadRuns(), loadApprovals()]).catch(showError);
+    Promise.all([loadRuns(), loadApprovals(), loadGithubSettings()]).catch(showError);
     setInterval(() => Promise.all([loadRuns(), loadApprovals()]).catch(showError), 10000);
   </script>
 </body>

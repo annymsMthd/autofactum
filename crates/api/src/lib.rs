@@ -1,15 +1,18 @@
-use std::{net::SocketAddr, str::FromStr};
+use std::{net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc};
 
 use autofactum_domain::{BlueprintVersionId, RunId};
+use autofactum_github_adapter::{
+    GithubOutputError, GithubSetupError, GithubSetupService, StoredGithubCredentialProvider,
+};
 use autofactum_runtime::{FixtureScheduler, SchedulerError};
 use autofactum_storage::{NewBlueprintVersion, NewRun, PgRunRepository, StoreError};
 use autofactum_workflow_schema::Blueprint;
 use axum::{
     Json, Router,
-    extract::{Path, State},
-    http::StatusCode,
-    response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode, header::HOST},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,15 +24,36 @@ use uuid::Uuid;
 pub struct ApiState {
     repository: PgRunRepository,
     pool: PgPool,
+    github_setup: Arc<GithubSetupService>,
+    github_credentials: Arc<StoredGithubCredentialProvider>,
 }
 
 impl ApiState {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
+        let repository = PgRunRepository::new(pool.clone());
+        let secret_path = PathBuf::from("/var/lib/autofactum/secrets/github-app.pem");
+        let github_setup = GithubSetupService::new(repository.clone(), secret_path.clone())
+            .expect("GitHub setup HTTP client must initialize");
+        let github_credentials =
+            StoredGithubCredentialProvider::new(repository.clone(), secret_path);
         Self {
-            repository: PgRunRepository::new(pool.clone()),
+            repository,
             pool,
+            github_setup: Arc::new(github_setup),
+            github_credentials: Arc::new(github_credentials),
         }
+    }
+
+    #[must_use]
+    pub fn with_github_services(
+        mut self,
+        setup: GithubSetupService,
+        credentials: StoredGithubCredentialProvider,
+    ) -> Self {
+        self.github_setup = Arc::new(setup);
+        self.github_credentials = Arc::new(credentials);
+        self
     }
 }
 
@@ -41,6 +65,17 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/runs", get(list_runs).post(create_run))
         .route("/v1/runs/{run_id}", get(get_run))
         .route("/v1/approvals", get(list_approvals))
+        .route(
+            "/v1/github/settings",
+            get(github_settings).delete(disconnect_github),
+        )
+        .route("/v1/github/repositories", put(set_github_repositories))
+        .route("/v1/github/setup/start", post(start_github_setup))
+        .route("/v1/github/setup/callback", get(complete_github_manifest))
+        .route(
+            "/v1/github/setup/install",
+            get(complete_github_installation),
+        )
         .route(
             "/v1/runs/{run_id}/approvals/{node_id}",
             post(decide_approval),
@@ -64,7 +99,95 @@ async fn health() -> Json<Value> {
 
 async fn readiness(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
     sqlx::query("SELECT 1").execute(&state.pool).await?;
-    Ok(Json(json!({"status": "ready"})))
+    let settings = state.github_setup.local_settings().await?;
+    let github = if settings.status == "ready" {
+        serde_json::to_value(state.github_credentials.health().await?)?
+    } else {
+        json!({"status": settings.status})
+    };
+    Ok(Json(json!({"status": "ready", "github": github})))
+}
+
+async fn github_settings(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(serde_json::to_value(
+        state.github_setup.settings().await?,
+    )?))
+}
+
+async fn start_github_setup(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let host = headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::BadRequest("Host header is required".into()))?;
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("http");
+    let start = state
+        .github_setup
+        .begin(&format!("{scheme}://{host}"))
+        .await?;
+    Ok(Json(serde_json::to_value(start)?))
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubManifestCallback {
+    state: String,
+    code: String,
+}
+
+async fn complete_github_manifest(
+    State(state): State<ApiState>,
+    Query(callback): Query<GithubManifestCallback>,
+) -> Result<Redirect, ApiError> {
+    let completion = state
+        .github_setup
+        .complete_manifest(&callback.state, &callback.code)
+        .await?;
+    Ok(Redirect::temporary(&completion.install_url))
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubInstallationCallback {
+    installation_id: u64,
+}
+
+async fn complete_github_installation(
+    State(state): State<ApiState>,
+    Query(callback): Query<GithubInstallationCallback>,
+) -> Result<Redirect, ApiError> {
+    state
+        .github_setup
+        .verify_installation(callback.installation_id)
+        .await?;
+    Ok(Redirect::temporary("/#github-settings"))
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRepositoriesRequest {
+    repositories: Vec<String>,
+}
+
+async fn set_github_repositories(
+    State(state): State<ApiState>,
+    Json(request): Json<GithubRepositoriesRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .github_setup
+        .set_repositories(request.repositories)
+        .await?;
+    github_settings(State(state)).await
+}
+
+async fn disconnect_github(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    let uninstall_url = state.github_setup.disconnect().await?;
+    Ok(Json(json!({
+        "status": "not_configured",
+        "uninstall_url": uninstall_url
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -247,6 +370,10 @@ enum ApiError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    GithubSetup(#[from] GithubSetupError),
+    #[error(transparent)]
+    GithubOutput(#[from] GithubOutputError),
 }
 
 impl From<autofactum_workflow_schema::ValidationError> for ApiError {
@@ -261,6 +388,15 @@ impl IntoResponse for ApiError {
             Self::BadRequest(_) | Self::Json(_) => StatusCode::BAD_REQUEST,
             Self::Store(StoreError::RunNotFound(_)) => StatusCode::NOT_FOUND,
             Self::Store(StoreError::ApprovalMismatch) => StatusCode::CONFLICT,
+            Self::GithubSetup(
+                GithubSetupError::InvalidOrigin
+                | GithubSetupError::InvalidSetupState
+                | GithubSetupError::RepositorySelectionRequired
+                | GithubSetupError::RepositoryNotInstalled,
+            ) => StatusCode::BAD_REQUEST,
+            Self::GithubSetup(GithubSetupError::NotConfigured) => StatusCode::NOT_FOUND,
+            Self::GithubSetup(GithubSetupError::InstallationRequired) => StatusCode::CONFLICT,
+            Self::GithubSetup(_) | Self::GithubOutput(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Store(_) | Self::Scheduler(_) | Self::Database(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -351,6 +487,11 @@ mod tests {
                 .unwrap()
                 .contains("Factory Floor")
         );
+        assert!(
+            std::str::from_utf8(&factory_floor_body)
+                .unwrap()
+                .contains("GitHub connection")
+        );
 
         let health = app
             .clone()
@@ -365,6 +506,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ready.status(), StatusCode::OK);
+        let ready = response_json(ready).await;
+        assert_eq!(ready["github"]["status"], "not_configured");
+
+        let github_settings = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/github/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(github_settings.status(), StatusCode::OK);
+        let github_settings = response_json(github_settings).await;
+        assert_eq!(github_settings["status"], "not_configured");
+
+        let github_start = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/github/setup/start")
+                    .header("host", "factory.local:8081")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(github_start.status(), StatusCode::OK);
+        let github_start = response_json(github_start).await;
+        assert!(
+            github_start["action_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://github.com/settings/apps/new?state=")
+        );
+        assert!(
+            github_start["manifest"]
+                .as_str()
+                .unwrap()
+                .contains("http://factory.local:8081/v1/github/setup/callback")
+        );
 
         let created = app
             .clone()
