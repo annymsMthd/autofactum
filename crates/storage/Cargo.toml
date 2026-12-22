@@ -6,4 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+autofactum-domain = { path = "../domain" }
+serde_json.workspace = true
 sqlx.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

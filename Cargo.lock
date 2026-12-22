@@ -68,7 +68,11 @@ dependencies = [
 name = "autofactum-storage"
 version = "0.1.0"
 dependencies = [
+ "autofactum-domain",
+ "serde_json",
  "sqlx",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]
