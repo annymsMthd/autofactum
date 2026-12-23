@@ -109,13 +109,8 @@ impl GithubMergeSetupService {
         self.repository
             .create_github_merge_setup_state(&digest, &origin, SETUP_STATE_LIFETIME_SECONDS)
             .await?;
-        let host = Url::parse(&origin)
-            .map_err(|_| GithubMergeSetupError::InvalidOrigin)?
-            .host_str()
-            .ok_or(GithubMergeSetupError::InvalidOrigin)?
-            .replace(['.', ':'], "-");
         let manifest = json!({
-            "name": format!("Autofactum merge {host} {}", &state[..8]),
+            "name": format!("Autofactum merge {}", &state[..8]),
             "url": origin,
             "redirect_url": format!("{origin}/v1/github/merge-setup/callback"),
             "setup_url": format!("{origin}/v1/github/merge-setup/install"),
@@ -1127,6 +1122,8 @@ mod tests {
             .with_base_urls(base_url.clone(), base_url);
 
         let start = service.begin("http://factory.local:8081").await.unwrap();
+        let manifest: Value = serde_json::from_str(&start.manifest).unwrap();
+        assert!(manifest["name"].as_str().unwrap().chars().count() <= 34);
         assert!(start.manifest.contains("pull_requests"));
         assert!(!start.manifest.contains("PRIVATE KEY"));
         let state = reqwest::Url::parse(&start.action_url)
