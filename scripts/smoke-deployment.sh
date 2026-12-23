@@ -26,7 +26,7 @@ export AUTOFACUM_ENV_FILE="$ENV_FILE"
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" build
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --wait --wait-timeout 120
 
-curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_configured") and (.discord.status == "not_configured")' >/dev/null
+curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.github_merge.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_configured") and (.discord.status == "not_configured")' >/dev/null
 curl --fail --silent "http://127.0.0.1:$PORT/v1/discord/connections" | jq -e '.connections == []' >/dev/null
 
 RUNNER_CONTAINER=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" ps --quiet script-runner)
@@ -39,7 +39,7 @@ RUNNER_NETWORKS=$(docker inspect "$RUNNER_CONTAINER" --format '{{range $name, $_
 test "$(wc -w <<<"$RUNNER_NETWORKS")" -eq 1
 
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T script-runner \
-  sh -c 'test ! -r /var/lib/autofactum/secrets/github-app.pem && test ! -r /var/lib/autofactum/secrets/openclaw-a2a-token && test ! -r /var/lib/autofactum/secrets/discord-production-bot-token'
+  sh -c 'test ! -r /var/lib/autofactum/secrets/github-app.pem && test ! -r /var/lib/autofactum/secrets/github-merge-app.pem && test ! -r /var/lib/autofactum/secrets/openclaw-a2a-token && test ! -r /var/lib/autofactum/secrets/discord-production-bot-token'
 RUNNER_RESULT=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T worker \
   curl --fail --silent --show-error -H 'content-type: application/json' \
   --data '{"machine":"script.python","script":"import json,sys; print(json.dumps({\"echo\": json.load(sys.stdin)[\"value\"]}))","input":{"value":"isolated"},"timeout_seconds":10}' \
@@ -61,7 +61,14 @@ fi
 MIGRATIONS=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
   psql --username autofactum --dbname autofactum --tuples-only --no-align \
   --command 'SELECT count(*) FROM _sqlx_migrations WHERE success')
-test "$MIGRATIONS" -ge 1
+test "$MIGRATIONS" -ge 16
+
+FACTORY_FLOOR=$(curl --fail --silent "http://127.0.0.1:$PORT/")
+grep -q 'Create merge App' <<<"$FACTORY_FLOOR"
+if grep -q 'Private key PEM' <<<"$FACTORY_FLOOR"; then
+  echo "Factory Floor unexpectedly exposes merge private-key entry" >&2
+  exit 1
+fi
 
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
   psql --username autofactum --dbname autofactum --command \
@@ -79,7 +86,7 @@ test "$RESTORED" = "preserved"
 
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" restart api worker script-runner
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --wait --wait-timeout 120
-curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_configured") and (.discord.status == "not_configured")' >/dev/null
+curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.github_merge.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_configured") and (.discord.status == "not_configured")' >/dev/null
 curl --fail --silent "http://127.0.0.1:$PORT/v1/discord/connections" | jq -e '.connections == []' >/dev/null
 
 # Exercise the documented image-tag rollback mechanism without changing data.
@@ -88,6 +95,6 @@ docker tag autofactum-api:smoke-candidate autofactum-api:smoke-known-good
 docker tag autofactum-worker:smoke-candidate autofactum-worker:smoke-known-good
 docker tag autofactum-script-runner:smoke-candidate autofactum-script-runner:smoke-known-good
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --no-build --wait --wait-timeout 120
-curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_configured") and (.discord.status == "not_configured")' >/dev/null
+curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.github_merge.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_configured") and (.discord.status == "not_configured")' >/dev/null
 
 echo "deployment smoke test passed"

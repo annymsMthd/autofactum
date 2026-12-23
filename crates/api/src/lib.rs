@@ -129,6 +129,22 @@ pub fn router(state: ApiState) -> Router {
                 .delete(disconnect_github_merge),
         )
         .route(
+            "/v1/github/merge-setup/start",
+            post(start_github_merge_setup),
+        )
+        .route(
+            "/v1/github/merge-setup/callback",
+            get(complete_github_merge_manifest),
+        )
+        .route(
+            "/v1/github/merge-setup/install",
+            get(complete_github_merge_installation),
+        )
+        .route(
+            "/v1/github/merge-repositories",
+            put(set_github_merge_repositories),
+        )
+        .route(
             "/v1/model-providers/openclaw",
             get(openclaw_a2a_settings)
                 .put(configure_openclaw_a2a)
@@ -419,6 +435,59 @@ async fn disconnect_github(State(state): State<ApiState>) -> Result<Json<Value>,
         "status": "not_configured",
         "uninstall_url": uninstall_url
     })))
+}
+
+async fn start_github_merge_setup(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let host = headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::BadRequest("Host header is required".into()))?;
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("http");
+    Ok(Json(serde_json::to_value(
+        state
+            .github_merge_setup
+            .begin(&format!("{scheme}://{host}"))
+            .await?,
+    )?))
+}
+
+async fn complete_github_merge_manifest(
+    State(state): State<ApiState>,
+    Query(callback): Query<GithubManifestCallback>,
+) -> Result<Redirect, ApiError> {
+    let completion = state
+        .github_merge_setup
+        .complete_manifest(&callback.state, &callback.code)
+        .await?;
+    Ok(Redirect::temporary(&completion.install_url))
+}
+
+async fn complete_github_merge_installation(
+    State(state): State<ApiState>,
+    Query(callback): Query<GithubInstallationCallback>,
+) -> Result<Redirect, ApiError> {
+    state
+        .github_merge_setup
+        .verify_installation(callback.installation_id)
+        .await?;
+    Ok(Redirect::temporary("/#github-merge-settings"))
+}
+
+async fn set_github_merge_repositories(
+    State(state): State<ApiState>,
+    Json(request): Json<GithubRepositoriesRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .github_merge_setup
+        .set_repositories(request.repositories)
+        .await?;
+    github_merge_settings(State(state)).await
 }
 
 async fn github_merge_settings(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
@@ -769,12 +838,22 @@ impl IntoResponse for ApiError {
             Self::GithubSetup(GithubSetupError::NotConfigured) => StatusCode::NOT_FOUND,
             Self::GithubSetup(GithubSetupError::InstallationRequired) => StatusCode::CONFLICT,
             Self::GithubSetup(_) | Self::GithubOutput(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::GithubMergeSetup(GithubMergeSetupError::InvalidConfiguration) => {
-                StatusCode::BAD_REQUEST
+            Self::GithubMergeSetup(
+                GithubMergeSetupError::InvalidConfiguration
+                | GithubMergeSetupError::InvalidOrigin
+                | GithubMergeSetupError::InvalidSetupState
+                | GithubMergeSetupError::RepositorySelectionRequired
+                | GithubMergeSetupError::RepositoryNotInstalled,
+            ) => StatusCode::BAD_REQUEST,
+            Self::GithubMergeSetup(GithubMergeSetupError::NotConfigured) => StatusCode::NOT_FOUND,
+            Self::GithubMergeSetup(GithubMergeSetupError::InstallationRequired) => {
+                StatusCode::CONFLICT
             }
-            Self::GithubMergeSetup(GithubMergeSetupError::VerificationRejected(_)) => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            Self::GithubMergeSetup(
+                GithubMergeSetupError::VerificationRejected(_)
+                | GithubMergeSetupError::IdentityConflict
+                | GithubMergeSetupError::PermissionMismatch,
+            ) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::GithubMergeSetup(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::ModelProvider(
                 ModelProviderError::EmptyCredential | ModelProviderError::ModelUnavailable,

@@ -60,6 +60,6 @@ Autofactum revalidates the durable Discord identity link and live pull-request h
 
 ## Exact-head merge review
 
-Before enabling a dogfood workflow's `github.merge` node, configure the dedicated merge App in Factory Floor and confirm `github_merge.status` is `ready`. The gate approval must reference the same repository, pull request, and exact head SHA as the merge node. Required checks must be named explicitly in the workflow contract.
+Before enabling a dogfood workflow's `github.merge` node, use Factory Floor's guided **Create merge App** flow, install it only on the intended repositories, select the exact allowlist, and confirm `github_merge.status` is `ready`. The gate approval must reference the same repository, pull request, and exact head SHA as the merge node. Required checks must be named explicitly in the workflow contract.
 
 After approval, inspect Factory Floor for the merge execution lineage. Confirm the trusted human, approval source, merge identity, expected and observed heads, and final merge receipt. A changed head, draft pull request, missing check, self-approval, identity collision, or ambiguous provider result must not silently advance the run. Never manually edit merge execution rows to force progress; create a new governed run after correcting the underlying condition.

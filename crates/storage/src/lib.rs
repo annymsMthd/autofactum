@@ -131,6 +131,15 @@ pub struct GithubMergeAppConnectionRecord {
     pub pem_sha256: [u8; 32],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubMergeAppCandidateRecord {
+    pub app_id: i64,
+    pub app_slug: String,
+    pub installation_id: Option<i64>,
+    pub pem_sha256: [u8; 32],
+    pub secret_suffix: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AutomationSettingsRecord {
     pub target_repository: String,
@@ -1452,6 +1461,113 @@ impl PgRunRepository {
         Ok(())
     }
 
+    pub async fn create_github_merge_setup_state(
+        &self,
+        state_sha256: &[u8; 32],
+        origin: &str,
+        lifetime_seconds: i32,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO github_merge_app_setup_states (state_sha256, origin, expires_at)
+             VALUES ($1, $2, now() + make_interval(secs => $3))",
+        )
+        .bind(state_sha256.as_slice())
+        .bind(origin)
+        .bind(lifetime_seconds)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn consume_github_merge_setup_state(
+        &self,
+        state_sha256: &[u8; 32],
+    ) -> Result<Option<String>, StoreError> {
+        let row = sqlx::query(
+            "UPDATE github_merge_app_setup_states SET consumed_at = now()
+             WHERE state_sha256 = $1 AND consumed_at IS NULL AND expires_at > now()
+             RETURNING origin",
+        )
+        .bind(state_sha256.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| row.get("origin")))
+    }
+
+    pub async fn save_github_merge_app_candidate(
+        &self,
+        candidate: &GithubMergeAppCandidateRecord,
+        lifetime_seconds: i32,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO github_merge_app_candidates
+                (singleton, app_id, app_slug, installation_id, pem_sha256,
+                 secret_suffix, expires_at)
+             VALUES (true, $1, $2, $3, $4, $5,
+                     now() + make_interval(secs => $6))
+             ON CONFLICT (singleton) DO UPDATE SET
+                app_id=EXCLUDED.app_id, app_slug=EXCLUDED.app_slug,
+                installation_id=EXCLUDED.installation_id,
+                pem_sha256=EXCLUDED.pem_sha256,
+                secret_suffix=EXCLUDED.secret_suffix,
+                expires_at=EXCLUDED.expires_at, updated_at=now()",
+        )
+        .bind(candidate.app_id)
+        .bind(&candidate.app_slug)
+        .bind(candidate.installation_id)
+        .bind(candidate.pem_sha256.as_slice())
+        .bind(&candidate.secret_suffix)
+        .bind(lifetime_seconds)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_github_merge_app_candidate(
+        &self,
+    ) -> Result<Option<GithubMergeAppCandidateRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT app_id, app_slug, installation_id, pem_sha256, secret_suffix
+             FROM github_merge_app_candidates
+             WHERE singleton=true AND expires_at > now()",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            let digest: Vec<u8> = row.try_get("pem_sha256")?;
+            Ok(GithubMergeAppCandidateRecord {
+                app_id: row.try_get("app_id")?,
+                app_slug: row.try_get("app_slug")?,
+                installation_id: row.try_get("installation_id")?,
+                pem_sha256: digest.try_into().map_err(|_| StoreError::InvalidDigest)?,
+                secret_suffix: row.try_get("secret_suffix")?,
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn set_github_merge_candidate_installation(
+        &self,
+        installation_id: i64,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE github_merge_app_candidates
+             SET installation_id=$1, updated_at=now()
+             WHERE singleton=true AND expires_at > now()",
+        )
+        .bind(installation_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_github_merge_app_candidate(&self) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM github_merge_app_candidates WHERE singleton=true")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn save_github_merge_app_connection(
         &self,
         connection: &GithubMergeAppConnectionRecord,
@@ -1784,7 +1900,7 @@ mod tests {
         let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
         assert_eq!(
             versions,
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
     }
 

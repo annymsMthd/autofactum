@@ -341,7 +341,13 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             .await
         {
             Ok((output, runtime)) => {
-                bundle.validate_output(node, &output)?;
+                if let Err(error) = bundle.validate_output(node, &output) {
+                    let error = HarnessError::Workflow(error);
+                    self.repository
+                        .fail_node(run.id, &node.id, &error.safe_message())
+                        .await?;
+                    return Err(error);
+                }
                 let schema = bundle.output_schema_digest(node)?;
                 if let Some(approval) = node
                     .approval

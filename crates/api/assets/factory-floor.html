@@ -364,32 +364,19 @@
       github.append(grid);
     }
 
-    function mergeInput(type, placeholder) {
-      const input = document.createElement(type === 'textarea' ? 'textarea' : 'input');
-      if (type !== 'textarea') input.type = type;
-      input.placeholder = placeholder;
-      input.autocomplete = 'off';
-      input.spellcheck = false;
-      return input;
+    async function startGithubMergeSetup() {
+      const setup = await api('/v1/github/merge-setup/start', {method: 'POST'});
+      const form = document.createElement('form');
+      form.method = 'post'; form.action = setup.action_url;
+      const manifest = document.createElement('input');
+      manifest.type = 'hidden'; manifest.name = 'manifest'; manifest.value = setup.manifest;
+      form.append(manifest); document.body.append(form); form.submit();
     }
 
-    async function configureGithubMerge() {
-      const appId = githubMerge.querySelector('[data-field="app-id"]').value.trim();
-      const appSlug = githubMerge.querySelector('[data-field="app-slug"]').value.trim();
-      const installationId = githubMerge.querySelector('[data-field="installation-id"]').value.trim();
-      const repositories = githubMerge.querySelector('[data-field="repositories"]').value
-        .split(',').map(value => value.trim()).filter(Boolean);
-      const privateKey = githubMerge.querySelector('[data-field="private-key"]').value;
-      await api('/v1/github/merge-settings', {
-        method: 'PUT',
-        headers: {'content-type': 'application/json'},
-        body: JSON.stringify({
-          app_id: Number(appId),
-          app_slug: appSlug,
-          installation_id: Number(installationId),
-          repositories,
-          private_key: privateKey
-        })
+    async function saveGithubMergeRepositories() {
+      const repositories = [...githubMerge.querySelectorAll('input[type="checkbox"]:checked')].map(input => input.value);
+      await api('/v1/github/merge-repositories', {
+        method: 'PUT', headers: {'content-type': 'application/json'}, body: JSON.stringify({repositories})
       });
       await loadGithubMergeSettings();
     }
@@ -415,20 +402,26 @@
           el('p', 'id', 'Identity ' + settings.provider_subject),
           el('p', 'id', 'Repositories: ' + settings.repositories.join(', '))
         );
+      } else if (settings.status === 'installation_required') {
+        githubMerge.append(el('p', 'empty', 'Install the newly created merge App, then return here.'));
+      } else if (settings.status === 'repository_selection_required') {
+        githubMerge.append(el('p', 'empty', 'Select repositories available to the merge App installation.'));
       } else {
-        githubMerge.append(el('p', 'empty', 'Configure a separate least-privilege GitHub App. Its private key is verified, stored mode 0600, and never returned.'));
+        githubMerge.append(el('p', 'empty', 'Create a separate least-privilege merge App. Autofactum receives its generated key server-side; the key never enters this browser.'));
       }
-      const fields = el('div', 'provider-grid');
-      const appId = mergeInput('number', 'GitHub App ID'); appId.dataset.field = 'app-id';
-      const slug = mergeInput('text', 'App slug'); slug.dataset.field = 'app-slug';
-      const installation = mergeInput('number', 'Installation ID'); installation.dataset.field = 'installation-id';
-      const repositories = mergeInput('text', 'owner/repo, owner/other'); repositories.dataset.field = 'repositories';
-      const key = mergeInput('textarea', 'Private key PEM'); key.dataset.field = 'private-key';
-      fields.append(appId, slug, installation, repositories, key);
+      const repositories = el('div', 'repository-list');
+      const selected = new Set(settings.repositories || []);
+      (settings.available_repositories || []).forEach(name => {
+        const label = document.createElement('label');
+        const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.value = name; checkbox.checked = selected.has(name);
+        label.append(checkbox, el('span', 'id', name)); repositories.append(label);
+      });
+      if ((settings.available_repositories || []).length) githubMerge.append(repositories);
       const actions = el('div', 'github-actions');
-      actions.append(githubButton(settings.status === 'ready' ? 'Verify and rotate' : 'Verify and connect', configureGithubMerge, 'approve'));
+      if (settings.status === 'repository_selection_required') actions.append(githubButton('Save repository access', saveGithubMergeRepositories, 'approve'));
+      actions.append(githubButton(settings.status === 'ready' ? 'Rotate / reconnect' : 'Create merge App', startGithubMergeSetup, 'approve'));
       if (settings.status !== 'not_configured') actions.append(githubButton('Disconnect', disconnectGithubMerge, 'reject'));
-      githubMerge.append(fields, actions);
+      githubMerge.append(actions);
     }
 
     function automationInput(value, placeholder) {
