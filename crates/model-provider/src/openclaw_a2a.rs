@@ -2,6 +2,7 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use autofactum_storage::{ModelProviderConnectionRecord, PgRunRepository, StoreError};
@@ -18,6 +19,8 @@ pub struct OpenClawA2aClient {
     client: Client,
     endpoint: String,
     token: String,
+    poll_interval: Duration,
+    task_deadline: Duration,
 }
 
 impl OpenClawA2aClient {
@@ -33,7 +36,16 @@ impl OpenClawA2aClient {
                 .map_err(|_| OpenClawA2aError::Http)?,
             endpoint,
             token,
+            poll_interval: Duration::from_secs(2),
+            task_deadline: Duration::from_secs(30 * 60),
         })
+    }
+
+    #[must_use]
+    pub fn with_polling(mut self, poll_interval: Duration, task_deadline: Duration) -> Self {
+        self.poll_interval = poll_interval;
+        self.task_deadline = task_deadline;
+        self
     }
 
     pub async fn send(
@@ -53,15 +65,50 @@ impl OpenClawA2aClient {
         if let Some(context_id) = context_id {
             message_value["contextId"] = Value::String(context_id.to_owned());
         }
+        let task = self
+            .request_task(message_id, "SendMessage", json!({"message": message_value}))
+            .await?;
+        self.wait_for_task(task).await
+    }
+
+    async fn wait_for_task(&self, mut task: A2aTask) -> Result<OpenClawA2aReply, OpenClawA2aError> {
+        let started = Instant::now();
+        loop {
+            match task.status.state.as_str() {
+                "TASK_STATE_COMPLETED" => return completed_reply(task),
+                "TASK_STATE_FAILED" => return Err(OpenClawA2aError::TaskFailed),
+                "TASK_STATE_REJECTED" => return Err(OpenClawA2aError::TaskRejected),
+                "TASK_STATE_CANCELED" => return Err(OpenClawA2aError::TaskCanceled),
+                "TASK_STATE_SUBMITTED" | "TASK_STATE_WORKING" => {}
+                _ => return Err(OpenClawA2aError::TaskIncomplete),
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= self.task_deadline {
+                return Err(OpenClawA2aError::TaskTimeout);
+            }
+            tokio::time::sleep(self.poll_interval.min(self.task_deadline - elapsed)).await;
+            let task_id = task.id.clone();
+            task = self
+                .request_task(&format!("get-{task_id}"), "GetTask", json!({"id": task_id}))
+                .await?;
+        }
+    }
+
+    async fn request_task(
+        &self,
+        request_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<A2aTask, OpenClawA2aError> {
         let response = self
             .client
             .post(&self.endpoint)
             .bearer_auth(&self.token)
             .json(&json!({
                 "jsonrpc": "2.0",
-                "id": message_id,
-                "method": "SendMessage",
-                "params": {"message": message_value},
+                "id": request_id,
+                "method": method,
+                "params": params,
             }))
             .send()
             .await
@@ -81,34 +128,30 @@ impl OpenClawA2aClient {
         if response.error.is_some() {
             return Err(OpenClawA2aError::RpcRejected);
         }
-        let task = response
+        response
             .result
-            .and_then(|result| result.task)
-            .ok_or(OpenClawA2aError::InvalidResponse)?;
-        let state = task.status.state.as_str();
-        match state {
-            "TASK_STATE_COMPLETED" => {
-                let output = task
-                    .artifacts
-                    .iter()
-                    .flat_map(|artifact| artifact.parts.iter())
-                    .filter_map(|part| part.text.as_deref())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if output.trim().is_empty() {
-                    return Err(OpenClawA2aError::InvalidResponse);
-                }
-                Ok(OpenClawA2aReply {
-                    task_id: task.id,
-                    context_id: task.context_id,
-                    output,
-                })
-            }
-            "TASK_STATE_FAILED" => Err(OpenClawA2aError::TaskFailed),
-            "TASK_STATE_REJECTED" => Err(OpenClawA2aError::TaskRejected),
-            _ => Err(OpenClawA2aError::TaskIncomplete),
-        }
+            .map(JsonRpcResult::into_task)
+            .transpose()?
+            .ok_or(OpenClawA2aError::InvalidResponse)
     }
+}
+
+fn completed_reply(task: A2aTask) -> Result<OpenClawA2aReply, OpenClawA2aError> {
+    let output = task
+        .artifacts
+        .iter()
+        .flat_map(|artifact| artifact.parts.iter())
+        .filter_map(|part| part.text.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if output.trim().is_empty() {
+        return Err(OpenClawA2aError::InvalidResponse);
+    }
+    Ok(OpenClawA2aReply {
+        task_id: task.id,
+        context_id: task.context_id,
+        output,
+    })
 }
 
 #[derive(Clone)]
@@ -294,7 +337,11 @@ pub enum OpenClawA2aError {
     TaskFailed,
     #[error("OpenClaw A2A task was rejected")]
     TaskRejected,
-    #[error("OpenClaw A2A task did not complete synchronously")]
+    #[error("OpenClaw A2A task was canceled")]
+    TaskCanceled,
+    #[error("OpenClaw A2A task did not complete before its deadline")]
+    TaskTimeout,
+    #[error("OpenClaw A2A task requires unsupported interaction")]
     TaskIncomplete,
     #[error("OpenClaw A2A returned an invalid response")]
     InvalidResponse,
@@ -313,8 +360,18 @@ struct JsonRpcResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct JsonRpcResult {
-    task: Option<A2aTask>,
+#[serde(untagged)]
+enum JsonRpcResult {
+    Message { task: A2aTask },
+    Task(A2aTask),
+}
+
+impl JsonRpcResult {
+    fn into_task(self) -> Result<A2aTask, OpenClawA2aError> {
+        match self {
+            Self::Message { task } | Self::Task(task) => Ok(task),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -399,7 +456,7 @@ mod tests {
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
     use autofactum_storage::PgRunRepository;
@@ -419,6 +476,7 @@ mod tests {
         token: Arc<String>,
         calls: Arc<AtomicUsize>,
         replies: Arc<Mutex<HashMap<String, Value>>>,
+        polls: Arc<Mutex<HashMap<String, usize>>>,
     }
 
     async fn send_message(
@@ -435,6 +493,35 @@ mod tests {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({"error": "unauthorized"})),
+            );
+        }
+        if body["method"] == "GetTask" {
+            let task_id = body["params"]["id"].as_str().unwrap().to_owned();
+            let mut polls = state.polls.lock().unwrap();
+            let count = polls.entry(task_id.clone()).or_default();
+            *count += 1;
+            let completed = task_id != "task-never" && *count >= 2;
+            let (task_state, artifacts) = if completed {
+                (
+                    "TASK_STATE_COMPLETED",
+                    json!([{"artifactId": "answer", "parts": [{"text": "answer:working"}]}]),
+                )
+            } else {
+                ("TASK_STATE_WORKING", json!([]))
+            };
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "id": task_id,
+                        "contextId": "context-working",
+                        "status": {"state": task_state},
+                        "artifacts": artifacts,
+                        "history": []
+                    }
+                })),
             );
         }
         let message = &body["params"]["message"];
@@ -457,7 +544,7 @@ mod tests {
         let (task_state, artifacts) = match text {
             "fail" => ("TASK_STATE_FAILED", json!([])),
             "reject" => ("TASK_STATE_REJECTED", json!([])),
-            "working" => ("TASK_STATE_WORKING", json!([])),
+            "working" | "never" => ("TASK_STATE_WORKING", json!([])),
             "Reply with exactly OPENCLAW_READY. Do not use tools." => (
                 "TASK_STATE_COMPLETED",
                 json!([{"artifactId": "probe", "parts": [{"text": "OPENCLAW_READY"}]}]),
@@ -505,6 +592,7 @@ mod tests {
                 token: Arc::new(token.clone()),
                 calls: calls.clone(),
                 replies: Arc::new(Mutex::new(HashMap::new())),
+                polls: Arc::new(Mutex::new(HashMap::new())),
             });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -572,12 +660,16 @@ mod tests {
                 .unwrap_err(),
             OpenClawA2aError::TaskRejected
         ));
+        let working = restarted.invoke("working", None, "working").await.unwrap();
+        assert_eq!(working.task_id, "task-working");
+        assert_eq!(working.output, "answer:working");
+
+        let timeout = OpenClawA2aClient::new(endpoint.clone(), token.clone())
+            .unwrap()
+            .with_polling(Duration::from_millis(1), Duration::from_millis(5));
         assert!(matches!(
-            restarted
-                .invoke("working", None, "working")
-                .await
-                .unwrap_err(),
-            OpenClawA2aError::TaskIncomplete
+            timeout.send("never", None, "never").await.unwrap_err(),
+            OpenClawA2aError::TaskTimeout
         ));
         assert!(matches!(
             restarted

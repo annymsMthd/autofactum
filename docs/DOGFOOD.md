@@ -41,6 +41,13 @@ Runs are recovered from their persisted Factory Floor state. After a restart or 
 4. Resume only work that the persisted state identifies as incomplete.
 5. Confirm lineage and the bound digest or PR head again before relying on an earlier approval.
 
+An OpenClaw A2A task that reports submitted or working is still active, not
+failed. The worker polls that exact task and a restarted worker reuses the
+deterministic message ID to reattach. Do not create a replacement issue or run
+merely because the initial synchronous A2A response did not contain an artifact.
+Investigate only after the task reaches a recorded terminal state or its declared
+deadline.
+
 Do not manually mark nodes complete, copy outputs between runs, or restart the workflow by toggling the intake label. An approval remains applicable only when the persisted lineage and bound digest or exact PR head are unchanged; otherwise, review and approve the new action.
 
 If recovery cannot establish a consistent persisted state, leave the run unapproved and investigate the recorded failure rather than guessing or bypassing the workflow.

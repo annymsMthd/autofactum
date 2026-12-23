@@ -79,6 +79,12 @@ stored with mode `0600`; PostgreSQL stores only its fingerprint. Factory Floor
 shows connection readiness and supports rotation or disconnect through the
 **OpenClaw** provider panel.
 
+A2A execution is asynchronous. Autofactum submits each node with a deterministic
+message ID, treats submitted or working task states as non-terminal, and polls
+`GetTask` until the task completes or reaches the configured deadline. Replaying
+the same run/node/attempt after a worker restart reuses that message ID and
+reattaches to the existing OpenClaw task instead of starting another model turn.
+
 OpenAI API keys remain available as an optional fallback from the **OpenAI**
 provider panel. Autofactum verifies the credential, discovers available models,
 and persists the selected model without requiring startup arguments. Rotation
