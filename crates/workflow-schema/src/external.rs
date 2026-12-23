@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jsonschema::validator_for;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -141,23 +141,15 @@ pub enum SchemaSource {
     File { file: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowApproval {
     pub policy: String,
-    #[serde(
-        default = "default_required_approvals",
-        rename = "requiredApprovals",
-        skip_serializing_if = "is_one"
-    )]
+    #[serde(default = "default_required_approvals", rename = "requiredApprovals")]
     pub required_approvals: u32,
-    #[serde(
-        default,
-        rename = "requireStatusChecks",
-        skip_serializing_if = "is_false"
-    )]
+    #[serde(default, rename = "requireStatusChecks")]
     pub require_status_checks: bool,
-    #[serde(default, rename = "allowDraft", skip_serializing_if = "is_false")]
+    #[serde(default, rename = "allowDraft")]
     pub allow_draft: bool,
 }
 
@@ -165,12 +157,25 @@ const fn default_required_approvals() -> u32 {
     1
 }
 
-const fn is_one(value: &u32) -> bool {
-    *value == 1
-}
-
-const fn is_false(value: &bool) -> bool {
-    !*value
+impl Serialize for WorkflowApproval {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let pull_request_gate = self.policy == "github.pull-request-review";
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("policy", &self.policy)?;
+        if pull_request_gate || self.required_approvals != default_required_approvals() {
+            map.serialize_entry("requiredApprovals", &self.required_approvals)?;
+        }
+        if pull_request_gate || self.require_status_checks {
+            map.serialize_entry("requireStatusChecks", &self.require_status_checks)?;
+        }
+        if pull_request_gate || self.allow_draft {
+            map.serialize_entry("allowDraft", &self.allow_draft)?;
+        }
+        map.end()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -539,7 +544,9 @@ spec:
             serde_json::to_value(&pull_request).unwrap(),
             json!({
                 "policy": "github.pull-request-review",
-                "requireStatusChecks": true
+                "requiredApprovals": 1,
+                "requireStatusChecks": true,
+                "allowDraft": false
             })
         );
     }
