@@ -73,6 +73,9 @@ where
                 .repository
                 .load_blueprint_version(run.blueprint_version_id)
                 .await?;
+            if !contains_github_merge_node(&pinned.definition) {
+                continue;
+            }
             let bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
             let executions = self.repository.load_node_executions(run.id).await?;
             let by_id = executions
@@ -550,6 +553,14 @@ fn hex(value: &[u8]) -> String {
     value.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn contains_github_merge_node(definition: &serde_json::Value) -> bool {
+    ["/workflow/spec/nodes", "/spec/nodes", "/nodes"]
+        .iter()
+        .filter_map(|pointer| definition.pointer(pointer)?.as_array())
+        .flatten()
+        .any(|node| node.get("machine").and_then(serde_json::Value::as_str) == Some("github.merge"))
+}
+
 #[derive(Debug, Error)]
 pub enum GithubMergeWorkerError {
     #[error("merge worker storage failed")]
@@ -811,6 +822,23 @@ spec:
         sqlx::query("INSERT INTO approval_attestations(id,run_id,node_id,repository,pull_request_number,expected_head_sha,subject_sha256,policy_version,human_identity_id,source_adapter,provider_subject,provider_interaction_id,decision,decided_at,subject,action_sha256,source_connection_id,source_tenant_id,source_message_id) VALUES($1,$2,'approve','example/project',42,$3,$4,'operator/v1',$5,'discord','123',$6,'approve',now(),$7,$8,'production','456','1001')")
             .bind(Uuid::now_v7()).bind(run_id.into_uuid()).bind("cd".repeat(20)).bind([1_u8;32].as_slice()).bind(human).bind(format!("interaction-{run_id:?}")).bind(json!({"runId":run_id,"nodeId":"approve"})).bind([2_u8;32].as_slice()).execute(&pool).await.unwrap();
         (repository, run_id)
+    }
+
+    #[test]
+    fn non_merge_workflow_is_skipped_before_typed_validation() {
+        let ordinary = json!({
+            "workflow": {"spec": {"nodes": [
+                {"id": "implement", "machine": "openclaw.a2a"},
+                {"id": "propose", "machine": "github.pull-request"}
+            ]}}
+        });
+        assert!(!super::contains_github_merge_node(&ordinary));
+        let merge = json!({
+            "workflow": {"spec": {"nodes": [
+                {"id": "merge", "machine": "github.merge"}
+            ]}}
+        });
+        assert!(super::contains_github_merge_node(&merge));
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]
