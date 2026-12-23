@@ -193,6 +193,7 @@ name = "autofactum-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "autofactum-discord-adapter",
  "autofactum-domain",
  "autofactum-github-adapter",
  "autofactum-model-provider",

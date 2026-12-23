@@ -122,12 +122,12 @@ pub fn validate_registered_node(machine: &str, config: &Value) -> Result<(), Nod
 
 fn validate_discord_message(config: DiscordMessageConfig) -> Result<(), NodeContractError> {
     version(&config.contract_version)?;
-    nonempty(&config.connection, "connection")?;
+    connection(&config.connection)?;
     snowflake(&config.guild_id, "guildId")?;
     snowflake(&config.channel_id, "channelId")?;
     optional_snowflake(config.thread_id.as_deref(), "threadId")?;
     optional_snowflake(config.reply_to_message_id.as_deref(), "replyToMessageId")?;
-    if config.content.is_empty() || config.content.len() > 2_000 {
+    if config.content.is_empty() || config.content.chars().count() > 2_000 {
         return Err(NodeContractError::InvalidField("content"));
     }
     Ok(())
@@ -148,7 +148,7 @@ fn validate_human_approval(config: HumanApprovalConfig) -> Result<(), NodeContra
         return Err(NodeContractError::MissingDiscordScope);
     }
     if let Some(scope) = config.discord {
-        nonempty(&scope.connection, "discord.connection")?;
+        connection(&scope.connection)?;
         snowflake(&scope.guild_id, "discord.guildId")?;
         snowflake(&scope.channel_id, "discord.channelId")?;
         optional_snowflake(scope.thread_id.as_deref(), "discord.threadId")?;
@@ -190,6 +190,20 @@ fn version(value: &str) -> Result<(), NodeContractError> {
         Ok(())
     } else {
         Err(NodeContractError::UnsupportedVersion(value.into()))
+    }
+}
+
+fn connection(value: &str) -> Result<(), NodeContractError> {
+    let mut bytes = value.bytes();
+    if !(1..=64).contains(&value.len())
+        || !bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        Err(NodeContractError::InvalidField("connection"))
+    } else {
+        Ok(())
     }
 }
 
@@ -274,31 +288,75 @@ mod tests {
     }
 
     #[test]
-    fn rejects_credentials_and_unstable_destinations() {
-        let credential = validate_registered_node(
+    fn discord_content_limit_counts_unicode_characters() {
+        validate_registered_node(
             "discord.message",
             &json!({
                 "contractVersion": NODE_CONTRACT_VERSION,
                 "connection": "production-discord",
                 "guildId": "123",
                 "channelId": "234",
-                "content": "hello",
-                "botToken": "must-not-be-accepted"
+                "content": "é".repeat(2_000)
             }),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_registered_node(
+                "discord.message",
+                &json!({
+                    "contractVersion": NODE_CONTRACT_VERSION,
+                    "connection": "production-discord",
+                    "guildId": "123",
+                    "channelId": "234",
+                    "content": "é".repeat(2_001)
+                }),
+            ),
+            Err(NodeContractError::InvalidField("content"))
         );
-        assert!(matches!(credential, Err(NodeContractError::InvalidJson(_))));
+    }
 
-        let unstable = validate_registered_node(
-            "discord.message",
-            &json!({
-                "contractVersion": NODE_CONTRACT_VERSION,
-                "connection": "production-discord",
-                "guildId": "guild-name",
-                "channelId": "234",
-                "content": "hello"
-            }),
+    #[test]
+    fn rejects_credentials_unstable_destinations_and_invalid_connections() {
+        assert!(matches!(
+            validate_registered_node(
+                "discord.message",
+                &json!({
+                    "contractVersion": NODE_CONTRACT_VERSION,
+                    "connection": "production-discord",
+                    "guildId": "123",
+                    "channelId": "234",
+                    "content": "hello",
+                    "botToken": "must-not-be-accepted"
+                }),
+            ),
+            Err(NodeContractError::InvalidJson(_))
+        ));
+        assert_eq!(
+            validate_registered_node(
+                "discord.message",
+                &json!({
+                    "contractVersion": NODE_CONTRACT_VERSION,
+                    "connection": "../escape",
+                    "guildId": "123",
+                    "channelId": "234",
+                    "content": "hello"
+                }),
+            ),
+            Err(NodeContractError::InvalidField("connection"))
         );
-        assert_eq!(unstable, Err(NodeContractError::InvalidField("guildId")));
+        assert_eq!(
+            validate_registered_node(
+                "discord.message",
+                &json!({
+                    "contractVersion": NODE_CONTRACT_VERSION,
+                    "connection": "production-discord",
+                    "guildId": "guild-name",
+                    "channelId": "234",
+                    "content": "hello"
+                }),
+            ),
+            Err(NodeContractError::InvalidField("guildId"))
+        );
     }
 
     #[test]
@@ -323,7 +381,6 @@ mod tests {
             }),
         )
         .unwrap();
-
         validate_registered_node(
             "github.merge",
             &json!({
@@ -339,15 +396,17 @@ mod tests {
 
     #[test]
     fn discord_gate_requires_exact_scope() {
-        let result = validate_registered_node(
-            "gate.human-approval",
-            &json!({
-                "contractVersion": NODE_CONTRACT_VERSION,
-                "policyVersion": "production-change/v1",
-                "adapters": ["discord"],
-                "actionSha256": "b".repeat(64)
-            }),
+        assert_eq!(
+            validate_registered_node(
+                "gate.human-approval",
+                &json!({
+                    "contractVersion": NODE_CONTRACT_VERSION,
+                    "policyVersion": "production-change/v1",
+                    "adapters": ["discord"],
+                    "actionSha256": "b".repeat(64)
+                }),
+            ),
+            Err(NodeContractError::MissingDiscordScope)
         );
-        assert_eq!(result, Err(NodeContractError::MissingDiscordScope));
     }
 }
