@@ -1,10 +1,14 @@
 mod github_app;
 mod github_setup;
+mod merge;
+mod merge_setup;
 mod output;
 mod repository;
 
 pub use github_app::*;
 pub use github_setup::*;
+pub use merge::*;
+pub use merge_setup::*;
 pub use output::*;
 pub use repository::*;
 

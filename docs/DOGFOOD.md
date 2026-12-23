@@ -57,3 +57,9 @@ If recovery cannot establish a consistent persisted state, leave the run unappro
 For a Discord-backed human gate, inspect the Factory Floor entry before reacting. Confirm the run, node, policy, action/subject digests, repository, pull-request number, and expected head SHA. React ✅ to approve or ❌ to reject only on that exact Autofactum message. Reactions on copied, edited, stale, or untracked messages are not authority.
 
 Autofactum revalidates the durable Discord identity link and live pull-request head before consuming the decision. A stale head, revoked link, unverified author, self-approval, or wrong destination leaves the gate waiting with a non-secret mismatch reason. Approval resumes the Production Line; it does not itself merge.
+
+## Exact-head merge review
+
+Before enabling a dogfood workflow's `github.merge` node, configure the dedicated merge App in Factory Floor and confirm `github_merge.status` is `ready`. The gate approval must reference the same repository, pull request, and exact head SHA as the merge node. Required checks must be named explicitly in the workflow contract.
+
+After approval, inspect Factory Floor for the merge execution lineage. Confirm the trusted human, approval source, merge identity, expected and observed heads, and final merge receipt. A changed head, draft pull request, missing check, self-approval, identity collision, or ambiguous provider result must not silently advance the run. Never manually edit merge execution rows to force progress; create a new governed run after correcting the underlying condition.

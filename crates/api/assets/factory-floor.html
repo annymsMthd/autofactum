@@ -85,6 +85,10 @@
       <h2>GitHub connection</h2>
       <div id="github" class="content"><div class="empty">Loading GitHub connection…</div></div>
     </section>
+    <section id="github-merge-settings" class="github-settings">
+      <h2>GitHub merge identity</h2>
+      <div id="github-merge" class="content"><div class="empty">Loading merge identity…</div></div>
+    </section>
     <section id="automation-settings" class="automation-settings">
       <h2>Automation</h2>
       <div id="automation" class="content"><div class="empty">Loading automation settings…</div></div>
@@ -107,6 +111,7 @@
     const inspection = document.querySelector('#inspection');
     const approvals = document.querySelector('#approvals');
     const github = document.querySelector('#github');
+    const githubMerge = document.querySelector('#github-merge');
     const automation = document.querySelector('#automation');
     const openclaw = document.querySelector('#openclaw');
     const openai = document.querySelector('#openai');
@@ -186,7 +191,7 @@
     async function loadApprovals() {
       const data = await api('/v1/approvals');
       approvals.replaceChildren();
-      if (!data.approvals.length && !data.pull_request_gates.length && !(data.discord_human_gates || []).length) {
+      if (!data.approvals.length && !data.pull_request_gates.length && !(data.discord_human_gates || []).length && !(data.github_merges || []).length) {
         approvals.append(el('div', 'empty', 'No pending approvals.'));
         return;
       }
@@ -228,6 +233,34 @@
           '\nTrusted human: ' + (gate.human_identity_id || 'none') +
           '\nDiscord user: ' + (gate.provider_subject || 'none') +
           '\nDecided at: ' + (gate.decided_at || 'not decided')));
+        approvals.append(card);
+      });
+      (data.github_merges || []).forEach(merge => {
+        const card = el('div', 'approval');
+        const row = el('div', 'row');
+        row.append(el('strong', '', merge.node_id), el('span', 'badge ' + merge.status, 'GitHub merge · ' + merge.status));
+        card.append(row);
+        const link = document.createElement('a');
+        link.href = 'https://github.com/' + encodeURI(merge.repository) + '/pull/' + merge.pull_request_number;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = merge.repository + '#' + merge.pull_request_number;
+        card.append(link);
+        card.append(el('pre', '',
+          'Run: ' + merge.run_id +
+          '\nExpected head: ' + merge.expected_head_sha +
+          '\nObserved head: ' + (merge.observed_head_sha || 'not observed') +
+          '\nAttestation: ' + merge.approval_attestation_id +
+          '\nTrusted human: ' + merge.human_identity_id +
+          '\nApproval source: ' + merge.approval_provider + ':' + merge.approval_provider_subject +
+          '\nMerge identity: ' + (merge.merge_identity_subject || 'not resolved') +
+          '\nProvider request: ' + (merge.provider_request_id || 'not submitted') +
+          '\nProvider receipt: ' + (merge.provider_receipt || 'none') +
+          '\nMerge commit: ' + (merge.merge_sha || 'none') +
+          '\nMismatch/failure: ' + (merge.mismatch_reason || merge.failure_reason || 'none') +
+          '\nSubmitted: ' + (merge.submitted_at || 'not submitted') +
+          '\nReconciled: ' + (merge.reconciled_at || 'not reconciled') +
+          '\nCompleted: ' + (merge.completed_at || 'not completed')));
         approvals.append(card);
       });
       data.approvals.forEach(approval => {
@@ -329,6 +362,73 @@
       summary.append(actions);
       grid.append(summary, repositories);
       github.append(grid);
+    }
+
+    function mergeInput(type, placeholder) {
+      const input = document.createElement(type === 'textarea' ? 'textarea' : 'input');
+      if (type !== 'textarea') input.type = type;
+      input.placeholder = placeholder;
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      return input;
+    }
+
+    async function configureGithubMerge() {
+      const appId = githubMerge.querySelector('[data-field="app-id"]').value.trim();
+      const appSlug = githubMerge.querySelector('[data-field="app-slug"]').value.trim();
+      const installationId = githubMerge.querySelector('[data-field="installation-id"]').value.trim();
+      const repositories = githubMerge.querySelector('[data-field="repositories"]').value
+        .split(',').map(value => value.trim()).filter(Boolean);
+      const privateKey = githubMerge.querySelector('[data-field="private-key"]').value;
+      await api('/v1/github/merge-settings', {
+        method: 'PUT',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({
+          app_id: Number(appId),
+          app_slug: appSlug,
+          installation_id: Number(installationId),
+          repositories,
+          private_key: privateKey
+        })
+      });
+      await loadGithubMergeSettings();
+    }
+
+    async function disconnectGithubMerge() {
+      if (!window.confirm('Disconnect the separate GitHub merge App? Historical receipts remain.')) return;
+      await api('/v1/github/merge-settings', {method: 'DELETE'});
+      await loadGithubMergeSettings();
+    }
+
+    async function loadGithubMergeSettings() {
+      const settings = await api('/v1/github/merge-settings');
+      githubMerge.replaceChildren();
+      const summary = el('div', 'row');
+      summary.append(
+        el('strong', '', settings.app_slug || 'No merge App connected'),
+        el('span', 'badge ' + (settings.status === 'ready' ? 'succeeded' : 'awaiting_approval'), settings.status)
+      );
+      githubMerge.append(summary);
+      if (settings.status === 'ready') {
+        githubMerge.append(
+          el('p', 'id', 'Installation ' + settings.installation_id),
+          el('p', 'id', 'Identity ' + settings.provider_subject),
+          el('p', 'id', 'Repositories: ' + settings.repositories.join(', '))
+        );
+      } else {
+        githubMerge.append(el('p', 'empty', 'Configure a separate least-privilege GitHub App. Its private key is verified, stored mode 0600, and never returned.'));
+      }
+      const fields = el('div', 'provider-grid');
+      const appId = mergeInput('number', 'GitHub App ID'); appId.dataset.field = 'app-id';
+      const slug = mergeInput('text', 'App slug'); slug.dataset.field = 'app-slug';
+      const installation = mergeInput('number', 'Installation ID'); installation.dataset.field = 'installation-id';
+      const repositories = mergeInput('text', 'owner/repo, owner/other'); repositories.dataset.field = 'repositories';
+      const key = mergeInput('textarea', 'Private key PEM'); key.dataset.field = 'private-key';
+      fields.append(appId, slug, installation, repositories, key);
+      const actions = el('div', 'github-actions');
+      actions.append(githubButton(settings.status === 'ready' ? 'Verify and rotate' : 'Verify and connect', configureGithubMerge, 'approve'));
+      if (settings.status !== 'not_configured') actions.append(githubButton('Disconnect', disconnectGithubMerge, 'reject'));
+      githubMerge.append(fields, actions);
     }
 
     function automationInput(value, placeholder) {
@@ -558,7 +658,7 @@
       window.alert(error.message);
     }
 
-    Promise.all([loadRuns(), loadApprovals(), loadGithubSettings(), loadAutomationSettings(), loadOpenClawSettings(), loadOpenAiSettings()]).catch(showError);
+    Promise.all([loadRuns(), loadApprovals(), loadGithubSettings(), loadGithubMergeSettings(), loadAutomationSettings(), loadOpenClawSettings(), loadOpenAiSettings()]).catch(showError);
     setInterval(() => Promise.all([loadRuns(), loadApprovals()]).catch(showError), 10000);
   </script>
 </body>

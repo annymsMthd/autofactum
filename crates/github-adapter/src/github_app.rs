@@ -24,6 +24,7 @@ pub struct GithubAppConfig {
     pub repositories: BTreeSet<String>,
     pub private_key_path: PathBuf,
     pub api_base_url: String,
+    pub requested_permissions: Option<BTreeMap<String, String>>,
 }
 
 impl GithubAppConfig {
@@ -39,7 +40,14 @@ impl GithubAppConfig {
             repositories: repositories.into_iter().collect(),
             private_key_path,
             api_base_url: "https://api.github.com".into(),
+            requested_permissions: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_permissions(mut self, permissions: BTreeMap<String, String>) -> Self {
+        self.requested_permissions = Some(permissions);
+        self
     }
 
     fn validate(&self) -> Result<(), GithubAppCredentialError> {
@@ -179,6 +187,7 @@ impl GithubAppCredentialProvider {
             .bearer_auth(jwt)
             .json(&InstallationTokenRequest {
                 repositories: [repository_name],
+                permissions: self.config.requested_permissions.as_ref(),
             })
             .send()
             .await
@@ -193,7 +202,13 @@ impl GithubAppCredentialProvider {
             .json::<InstallationTokenResponse>()
             .await
             .map_err(|_| GithubAppCredentialError::InvalidResponse)?;
-        validate_permissions(&issued.permissions)?;
+        validate_permissions(
+            &issued.permissions,
+            self.config
+                .requested_permissions
+                .as_ref()
+                .unwrap_or(&required_permissions()),
+        )?;
         let expires_at = OffsetDateTime::parse(&issued.expires_at, &Rfc3339)
             .map_err(|_| GithubAppCredentialError::InvalidResponse)?
             .unix_timestamp();
@@ -259,6 +274,8 @@ struct AppClaims {
 #[derive(Serialize)]
 struct InstallationTokenRequest<'a> {
     repositories: [&'a str; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permissions: Option<&'a BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -269,20 +286,23 @@ struct InstallationTokenResponse {
     permissions: BTreeMap<String, String>,
 }
 
-fn required_permissions() -> BTreeMap<&'static str, &'static str> {
+fn required_permissions() -> BTreeMap<String, String> {
     BTreeMap::from([
-        ("contents", "write"),
-        ("issues", "write"),
-        ("metadata", "read"),
-        ("pull_requests", "write"),
+        ("contents".into(), "write".into()),
+        ("issues".into(), "write".into()),
+        ("metadata".into(), "read".into()),
+        ("pull_requests".into(), "write".into()),
     ])
 }
 
-fn validate_permissions(actual: &BTreeMap<String, String>) -> Result<(), GithubAppCredentialError> {
-    for (permission, required) in required_permissions() {
+fn validate_permissions(
+    actual: &BTreeMap<String, String>,
+    required_permissions: &BTreeMap<String, String>,
+) -> Result<(), GithubAppCredentialError> {
+    for (permission, required) in required_permissions {
         let actual = actual.get(permission).map(String::as_str).unwrap_or("none");
         let sufficient = matches!(
-            (required, actual),
+            (required.as_str(), actual),
             ("read", "read" | "write") | ("write", "write")
         );
         if !sufficient {

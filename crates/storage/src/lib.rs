@@ -121,6 +121,16 @@ pub struct GithubAppConnectionRecord {
     pub pem_sha256: [u8; 32],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubMergeAppConnectionRecord {
+    pub app_id: i64,
+    pub app_slug: String,
+    pub installation_id: i64,
+    pub repositories: Vec<String>,
+    pub provider_subject: String,
+    pub pem_sha256: [u8; 32],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AutomationSettingsRecord {
     pub target_repository: String,
@@ -1442,6 +1452,72 @@ impl PgRunRepository {
         Ok(())
     }
 
+    pub async fn save_github_merge_app_connection(
+        &self,
+        connection: &GithubMergeAppConnectionRecord,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO github_merge_app_connections
+                (singleton, app_id, app_slug, installation_id, repositories,
+                 provider_subject, pem_sha256)
+             VALUES (true, $1, $2, $3, $4, $5, $6)
+             ON CONFLICT (singleton) DO UPDATE SET
+                app_id = EXCLUDED.app_id,
+                app_slug = EXCLUDED.app_slug,
+                installation_id = EXCLUDED.installation_id,
+                repositories = EXCLUDED.repositories,
+                provider_subject = EXCLUDED.provider_subject,
+                pem_sha256 = EXCLUDED.pem_sha256,
+                updated_at = now()",
+        )
+        .bind(connection.app_id)
+        .bind(&connection.app_slug)
+        .bind(connection.installation_id)
+        .bind(
+            serde_json::to_value(&connection.repositories)
+                .map_err(|_| StoreError::InvalidGithubConnection)?,
+        )
+        .bind(&connection.provider_subject)
+        .bind(connection.pem_sha256.as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_github_merge_app_connection(
+        &self,
+    ) -> Result<Option<GithubMergeAppConnectionRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT app_id, app_slug, installation_id, repositories,
+                    provider_subject, pem_sha256
+             FROM github_merge_app_connections WHERE singleton = true",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            let repositories: Value = row.try_get("repositories")?;
+            let repositories = serde_json::from_value(repositories)
+                .map_err(|_| StoreError::InvalidGithubConnection)?;
+            let digest: Vec<u8> = row.try_get("pem_sha256")?;
+            Ok(GithubMergeAppConnectionRecord {
+                app_id: row.try_get("app_id")?,
+                app_slug: row.try_get("app_slug")?,
+                installation_id: row.try_get("installation_id")?,
+                repositories,
+                provider_subject: row.try_get("provider_subject")?,
+                pem_sha256: digest.try_into().map_err(|_| StoreError::InvalidDigest)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn delete_github_merge_app_connection(&self) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM github_merge_app_connections WHERE singleton = true")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn save_automation_settings(
         &self,
         settings: &AutomationSettingsRecord,
@@ -1706,7 +1782,10 @@ mod tests {
     #[test]
     fn embeds_all_migrations() {
         let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(
+            versions,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
     }
 
     #[sqlx::test(migrations = "./migrations")]

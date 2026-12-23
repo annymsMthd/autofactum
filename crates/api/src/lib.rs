@@ -4,7 +4,8 @@ pub mod discord;
 
 use autofactum_domain::{BlueprintVersionId, RunId};
 use autofactum_github_adapter::{
-    GithubOutputError, GithubSetupError, GithubSetupService, StoredGithubCredentialProvider,
+    GithubMergeConfigure, GithubMergeSetupError, GithubMergeSetupService, GithubOutputError,
+    GithubSetupError, GithubSetupService, StoredGithubCredentialProvider,
 };
 use autofactum_model_provider::{
     ModelProviderError, ModelProviderService,
@@ -34,6 +35,7 @@ pub struct ApiState {
     pool: PgPool,
     github_setup: Arc<GithubSetupService>,
     github_credentials: Arc<StoredGithubCredentialProvider>,
+    github_merge_setup: Arc<GithubMergeSetupService>,
     model_providers: Arc<ModelProviderService>,
     openclaw_a2a: Arc<OpenClawA2aService>,
     discord: discord::DiscordApiState,
@@ -48,6 +50,11 @@ impl ApiState {
             .expect("GitHub setup HTTP client must initialize");
         let github_credentials =
             StoredGithubCredentialProvider::new(repository.clone(), secret_path);
+        let github_merge_setup = GithubMergeSetupService::new(
+            repository.clone(),
+            PathBuf::from("/var/lib/autofactum/secrets/github-merge-app.pem"),
+        )
+        .expect("GitHub merge setup HTTP client must initialize");
         let model_providers = ModelProviderService::new(
             repository.clone(),
             PathBuf::from("/var/lib/autofactum/secrets/openai-api-key"),
@@ -66,6 +73,7 @@ impl ApiState {
             pool,
             github_setup: Arc::new(github_setup),
             github_credentials: Arc::new(github_credentials),
+            github_merge_setup: Arc::new(github_merge_setup),
             model_providers: Arc::new(model_providers),
             openclaw_a2a: Arc::new(openclaw_a2a),
             discord,
@@ -115,6 +123,12 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/v1/github/repositories", put(set_github_repositories))
         .route(
+            "/v1/github/merge-settings",
+            get(github_merge_settings)
+                .put(configure_github_merge)
+                .delete(disconnect_github_merge),
+        )
+        .route(
             "/v1/model-providers/openclaw",
             get(openclaw_a2a_settings)
                 .put(configure_openclaw_a2a)
@@ -163,6 +177,7 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
     } else {
         json!({"status": settings.status})
     };
+    let github_merge = state.github_merge_setup.settings().await?;
     let model_provider = state.model_providers.settings().await?;
     let openclaw = state.openclaw_a2a.settings().await?;
     let automation = state.repository.load_automation_settings().await?;
@@ -170,7 +185,8 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
     let discord_status = discord["status"].as_str().unwrap_or("invalid");
     let ready = model_provider.status != "invalid"
         && openclaw.status != "invalid"
-        && !matches!(discord_status, "invalid" | "rotating");
+        && !matches!(discord_status, "invalid" | "rotating")
+        && github_merge.status != "invalid";
     let status = if ready {
         StatusCode::OK
     } else {
@@ -181,6 +197,7 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
         Json(json!({
             "status": if ready { "ready" } else { "not_ready" },
             "github": github,
+            "github_merge": github_merge,
             "model_provider": model_provider,
             "openclaw": openclaw,
             "discord": discord,
@@ -404,6 +421,25 @@ async fn disconnect_github(State(state): State<ApiState>) -> Result<Json<Value>,
     })))
 }
 
+async fn github_merge_settings(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(serde_json::to_value(
+        state.github_merge_setup.settings().await?,
+    )?))
+}
+
+async fn configure_github_merge(
+    State(state): State<ApiState>,
+    Json(request): Json<GithubMergeConfigure>,
+) -> Result<Json<Value>, ApiError> {
+    state.github_merge_setup.configure(request).await?;
+    github_merge_settings(State(state)).await
+}
+
+async fn disconnect_github_merge(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    state.github_merge_setup.disconnect().await?;
+    github_merge_settings(State(state)).await
+}
+
 #[derive(Debug, Deserialize)]
 struct CreateRunRequest {
     blueprint: Blueprint,
@@ -565,6 +601,53 @@ async fn list_approvals(State(state): State<ApiState>) -> Result<Json<Value>, Ap
         }))
     })
     .collect::<Result<Vec<_>, _>>()?;
+    let github_merges = sqlx::query(
+        "SELECT m.run_id, m.node_id, m.status, m.repository,
+                m.pull_request_number, m.expected_head_sha, m.observed_head_sha,
+                m.approval_attestation_id, m.merge_identity_subject,
+                m.mismatch_reason, m.failure_reason, m.provider_request_id,
+                m.provider_receipt, m.merge_sha,
+                m.created_at::text AS created_at,
+                m.submitted_at::text AS submitted_at,
+                m.reconciled_at::text AS reconciled_at,
+                m.completed_at::text AS completed_at,
+                a.human_identity_id, a.source_adapter, a.provider_subject,
+                a.decision, a.decided_at::text AS decided_at
+         FROM github_merge_executions m
+         JOIN approval_attestations a ON a.id = m.approval_attestation_id
+         ORDER BY m.created_at DESC, m.run_id, m.node_id LIMIT 50",
+    )
+    .fetch_all(&state.pool)
+    .await?
+    .into_iter()
+    .map(|row| -> Result<Value, sqlx::Error> {
+        Ok(json!({
+            "run_id": row.try_get::<Uuid, _>("run_id")?,
+            "node_id": row.try_get::<String, _>("node_id")?,
+            "status": row.try_get::<String, _>("status")?,
+            "repository": row.try_get::<String, _>("repository")?,
+            "pull_request_number": row.try_get::<i64, _>("pull_request_number")?,
+            "expected_head_sha": row.try_get::<String, _>("expected_head_sha")?,
+            "observed_head_sha": row.try_get::<Option<String>, _>("observed_head_sha")?,
+            "approval_attestation_id": row.try_get::<Uuid, _>("approval_attestation_id")?,
+            "merge_identity_subject": row.try_get::<Option<String>, _>("merge_identity_subject")?,
+            "mismatch_reason": row.try_get::<Option<String>, _>("mismatch_reason")?,
+            "failure_reason": row.try_get::<Option<String>, _>("failure_reason")?,
+            "provider_request_id": row.try_get::<Option<String>, _>("provider_request_id")?,
+            "provider_receipt": row.try_get::<Option<String>, _>("provider_receipt")?,
+            "merge_sha": row.try_get::<Option<String>, _>("merge_sha")?,
+            "created_at": row.try_get::<String, _>("created_at")?,
+            "submitted_at": row.try_get::<Option<String>, _>("submitted_at")?,
+            "reconciled_at": row.try_get::<Option<String>, _>("reconciled_at")?,
+            "completed_at": row.try_get::<Option<String>, _>("completed_at")?,
+            "human_identity_id": row.try_get::<Uuid, _>("human_identity_id")?,
+            "approval_provider": row.try_get::<String, _>("source_adapter")?,
+            "approval_provider_subject": row.try_get::<String, _>("provider_subject")?,
+            "approval_decision": row.try_get::<String, _>("decision")?,
+            "approval_decided_at": row.try_get::<String, _>("decided_at")?,
+        }))
+    })
+    .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(json!({
         "approvals": approvals.into_iter().map(|approval| json!({
             "run_id": approval.run_id,
@@ -573,6 +656,7 @@ async fn list_approvals(State(state): State<ApiState>) -> Result<Json<Value>, Ap
             "action_sha256": hex_digest(&approval.action_sha256),
         })).collect::<Vec<_>>(),
         "discord_human_gates": discord_human_gates,
+        "github_merges": github_merges,
         "pull_request_gates": pull_request_gates.into_iter().map(|gate| json!({
             "run_id": gate.run_id,
             "node_id": gate.node_id,
@@ -655,6 +739,8 @@ enum ApiError {
     #[error(transparent)]
     GithubOutput(#[from] GithubOutputError),
     #[error(transparent)]
+    GithubMergeSetup(#[from] GithubMergeSetupError),
+    #[error(transparent)]
     ModelProvider(#[from] ModelProviderError),
     #[error(transparent)]
     OpenClawA2a(#[from] OpenClawA2aError),
@@ -683,6 +769,13 @@ impl IntoResponse for ApiError {
             Self::GithubSetup(GithubSetupError::NotConfigured) => StatusCode::NOT_FOUND,
             Self::GithubSetup(GithubSetupError::InstallationRequired) => StatusCode::CONFLICT,
             Self::GithubSetup(_) | Self::GithubOutput(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::GithubMergeSetup(GithubMergeSetupError::InvalidConfiguration) => {
+                StatusCode::BAD_REQUEST
+            }
+            Self::GithubMergeSetup(GithubMergeSetupError::VerificationRejected(_)) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            Self::GithubMergeSetup(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::ModelProvider(
                 ModelProviderError::EmptyCredential | ModelProviderError::ModelUnavailable,
             ) => StatusCode::BAD_REQUEST,
@@ -811,6 +904,9 @@ mod tests {
                 && std::str::from_utf8(&factory_floor_body)
                     .unwrap()
                     .contains("(data.discord_human_gates || []).forEach")
+                && std::str::from_utf8(&factory_floor_body)
+                    .unwrap()
+                    .contains("(data.github_merges || []).forEach")
                 && std::str::from_utf8(&factory_floor_body)
                     .unwrap()
                     .contains("GitHub PR review")
@@ -971,6 +1067,7 @@ mod tests {
             .unwrap();
         let approvals = response_json(approvals).await;
         assert_eq!(approvals["discord_human_gates"], json!([]));
+        assert_eq!(approvals["github_merges"], json!([]));
         let approval = &approvals["approvals"][0];
         let node_id = approval["node_id"].as_str().unwrap();
         let digest = approval["action_sha256"].as_str().unwrap();

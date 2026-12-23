@@ -217,3 +217,20 @@ Discord-backed approval gates require a ready Discord connection, an exact allow
 A gate with `identity_not_active`, `pull_request_author`, `pull_request_author_unverified`, or a stale-head mismatch remains waiting. Repair or reverify the durable link, or update the Production Line subject through a new reviewed run; never edit an attestation or database row manually. A `delivery_outcome_uncertain` gate must be reconciled against Discord before any retry because the original send may have succeeded.
 
 Migration 0014 is additive. Application rollback may deploy the prior immutable image while retaining PostgreSQL; do not delete gate, watch, interaction, delivery, or attestation rows. Older images ignore the new evidence but do not make it authoritative. Discord approval never grants merge authority; the separately configured merge executor must still perform its final exact-head and checks validation.
+
+## GitHub merge identity
+
+Configure merging separately from the ordinary GitHub automation connection in Factory Floor under **GitHub merge identity**. Create a dedicated GitHub App, install it only on repositories Autofactum may merge, and grant only:
+
+- Checks: read
+- Contents: write
+- Metadata: read
+- Pull requests: write
+
+Enter its App ID, App slug, installation ID, exact repository allowlist, and private key through the masked Factory Floor form. The private key is written atomically to `/var/lib/autofactum/secrets/github-merge-app.pem` with mode `0600`; PostgreSQL stores only metadata, the provider subject, and a SHA-256 fingerprint. Rotation verifies the replacement before swapping it. Disconnect removes the protected key and prevents new merges without deleting historical executions.
+
+The merge identity must be distinct from the approving human and from the pull-request author. A `github.merge` node binds the approval attestation, repository, pull request, and exact 40-character head SHA. Immediately before submission the worker reloads the attestation, identity links, pull request, draft state, and required checks. Any mismatch fails closed.
+
+A provider timeout after submission is treated as an uncertain outcome. The worker records that state and reconciles using read-only pull-request state; it never blindly submits a second merge request. Operators can inspect expected/observed heads, attestation, request/receipt identifiers, merge commit, mismatch reason, and timestamps in Factory Floor. If GitHub cannot prove that the exact head merged, keep the execution failed or uncertain and investigate provider state before retrying with a new governed run.
+
+Application rollback preserves migration 15, attestations, merge reservations, and receipts. Rolling back Autofactum cannot undo a merge already accepted by GitHub. Revert the merged commit through the normal protected GitHub process when source rollback is required.

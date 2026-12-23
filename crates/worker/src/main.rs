@@ -1,13 +1,18 @@
 mod discord_worker;
+mod github_merge_worker;
 mod human_approval_worker;
 
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::Context;
 use autofactum_discord_adapter::{DiscordReactionService, HttpDiscordApi, ReactionPollOutcome};
-use autofactum_github_adapter::{HttpGithubWriteApi, StoredGithubCredentialProvider};
+use autofactum_github_adapter::{
+    HttpGithubMergeApi, HttpGithubWriteApi, StoredGithubCredentialProvider,
+    StoredGithubMergeCredentialProvider,
+};
 use autofactum_worker::{Harness, TickOutcome};
 use discord_worker::{DiscordTickOutcome, DiscordWorker};
+use github_merge_worker::{GithubMergeTickOutcome, GithubMergeWorker};
 use human_approval_worker::{HumanApprovalTickOutcome, HumanApprovalWorker};
 
 #[tokio::main]
@@ -43,6 +48,15 @@ async fn main() -> anyhow::Result<()> {
             state_directory.join("secrets/github-app.pem"),
         ),
     );
+    let github_merge = GithubMergeWorker::new(
+        repository.clone(),
+        pool.clone(),
+        HttpGithubMergeApi::new()?,
+        StoredGithubMergeCredentialProvider::new(
+            repository.clone(),
+            state_directory.join("secrets/github-merge-app.pem"),
+        ),
+    );
     let discord = DiscordWorker::new(
         repository,
         pool.clone(),
@@ -68,6 +82,16 @@ async fn main() -> anyhow::Result<()> {
             Ok(HumanApprovalTickOutcome::Idle) => {}
             Err(error) => {
                 eprintln!("human approval worker failed: {}", error.safe_message());
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            }
+        }
+
+        match github_merge.tick().await {
+            Ok(GithubMergeTickOutcome::Advanced) => continue,
+            Ok(GithubMergeTickOutcome::Idle) => {}
+            Err(error) => {
+                eprintln!("GitHub merge worker failed: {}", error.safe_message());
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 continue;
             }

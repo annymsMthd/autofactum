@@ -82,6 +82,8 @@ pub struct GithubMergeConfig {
     pub expected_head_sha: String,
     pub approval_node_id: String,
     #[serde(default)]
+    pub required_checks: Vec<String>,
+    #[serde(default)]
     pub require_status_checks: bool,
     #[serde(default)]
     pub allow_draft: bool,
@@ -167,7 +169,24 @@ fn validate_github_merge(config: GithubMergeConfig) -> Result<(), NodeContractEr
         return Err(NodeContractError::InvalidField("pullRequestNumber"));
     }
     sha(&config.expected_head_sha, "expectedHeadSha")?;
-    nonempty(&config.approval_node_id, "approvalNodeId")
+    nonempty(&config.approval_node_id, "approvalNodeId")?;
+    if config.allow_draft {
+        return Err(NodeContractError::InvalidField("allowDraft"));
+    }
+    let required_checks = config
+        .required_checks
+        .iter()
+        .map(|check| check.trim())
+        .collect::<BTreeSet<_>>();
+    if required_checks.len() != config.required_checks.len()
+        || required_checks.iter().any(|check| check.is_empty())
+    {
+        return Err(NodeContractError::InvalidField("requiredChecks"));
+    }
+    if config.require_status_checks && required_checks.is_empty() {
+        return Err(NodeContractError::InvalidField("requiredChecks"));
+    }
+    Ok(())
 }
 
 fn validate_pull_request_binding(
@@ -392,6 +411,52 @@ mod tests {
             }),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn validates_exact_head_merge_contract() {
+        validate_registered_node(
+            "github.merge",
+            &json!({
+                "contractVersion": NODE_CONTRACT_VERSION,
+                "repository": "example/project",
+                "pullRequestNumber": 42,
+                "expectedHeadSha": "a".repeat(40),
+                "approvalNodeId": "approve",
+                "requireStatusChecks": true,
+                "requiredChecks": ["build", "postgres-tests"]
+            }),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn merge_contract_rejects_drafts_and_ambiguous_checks() {
+        let base = json!({
+            "contractVersion": NODE_CONTRACT_VERSION,
+            "repository": "example/project",
+            "pullRequestNumber": 42,
+            "expectedHeadSha": "a".repeat(40),
+            "approvalNodeId": "approve"
+        });
+        let mut draft = base.clone();
+        draft["allowDraft"] = json!(true);
+        assert_eq!(
+            validate_registered_node("github.merge", &draft),
+            Err(NodeContractError::InvalidField("allowDraft"))
+        );
+        let mut duplicate = base.clone();
+        duplicate["requiredChecks"] = json!(["build", "build"]);
+        assert_eq!(
+            validate_registered_node("github.merge", &duplicate),
+            Err(NodeContractError::InvalidField("requiredChecks"))
+        );
+        let mut unspecified = base;
+        unspecified["requireStatusChecks"] = json!(true);
+        assert_eq!(
+            validate_registered_node("github.merge", &unspecified),
+            Err(NodeContractError::InvalidField("requiredChecks"))
+        );
     }
 
     #[test]
