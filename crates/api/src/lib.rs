@@ -1,6 +1,7 @@
 use std::{net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc};
 
 pub mod discord;
+mod production_lines;
 
 use autofactum_domain::{BlueprintVersionId, RunId};
 use autofactum_github_adapter::{
@@ -115,6 +116,7 @@ impl ApiState {
 
 pub fn router(state: ApiState) -> Router {
     let discord = discord::router(state.discord.clone());
+    let production_lines = production_lines::router(state.clone());
     let index = state.ui_directory.join("index.html");
     let assets = ServeDir::new(state.ui_directory.join("assets"));
     let spa = ServeFile::new(index);
@@ -182,6 +184,7 @@ pub fn router(state: ApiState) -> Router {
         .nest_service("/assets", assets)
         .with_state(state)
         .merge(discord)
+        .merge(production_lines)
         .fallback_service(spa)
 }
 

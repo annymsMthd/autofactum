@@ -185,10 +185,12 @@ name = "autofactum-storage"
 version = "0.1.0"
 dependencies = [
  "autofactum-domain",
+ "autofactum-workflow-schema",
  "serde",
  "serde_json",
  "sqlx",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 

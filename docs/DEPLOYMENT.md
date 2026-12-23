@@ -244,3 +244,11 @@ Factory Floor and Discord operations are routes in one React, strict TypeScript,
 Axum serves hashed files under `/assets/` and the SPA entry point for application routes such as `/` and `/discord`, including direct refreshes. Explicit `/health`, `/ready`, and `/v1/*` routes take precedence; unknown API routes and missing assets return `404` rather than the SPA. The development Vite proxy is local-only and does not add permissive production CORS behavior.
 
 Frontend rollback uses the same immutable `AUTOFACUM_IMAGE_TAG` procedure as the API because the matching UI assets are packaged in that image. Keep PostgreSQL and `autofactum-state` intact. After rollback, verify `/ready`, load `/discord` directly, and confirm the entry point references a resolvable hashed asset.
+
+## Production Line persistence
+
+Production Line identities, mutable drafts, and immutable published versions are stored in PostgreSQL. Draft updates require the current positive revision; stale or concurrent writers receive a conflict and change nothing. Publication validates through the v1alpha1 schema contract, stores canonical JSON with its exact SHA-256 digest, and assigns the next per-line version transactionally. Publishing the same unchanged draft revision is idempotent.
+
+Published version rows are append-only. PostgreSQL rejects direct `UPDATE` and `DELETE` operations in addition to the application exposing no mutation method. Future executions may bind only to a published version; current Blueprint runs remain unchanged until the later execution slice.
+
+The existing custom-format database backup includes line identities, drafts, versions, constraints, digests, and the immutability trigger. Restore stops application writers before replacing database contents. Migration 0017 is expand-only, so an immutable-image application rollback retains all Production Line rows and older images simply ignore the additive tables. Never remove published history as part of routine rollback.

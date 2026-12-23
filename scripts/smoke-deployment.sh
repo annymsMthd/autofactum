@@ -61,7 +61,7 @@ fi
 MIGRATIONS=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
   psql --username autofactum --dbname autofactum --tuples-only --no-align \
   --command 'SELECT count(*) FROM _sqlx_migrations WHERE success')
-test "$MIGRATIONS" -ge 16
+test "$MIGRATIONS" -ge 17
 
 FACTORY_FLOOR=$(curl --fail --silent "http://127.0.0.1:$PORT/")
 ASSET_PATH=$(sed -n 's/.*src="\(\/assets\/[^"]*\)".*/\1/p' <<<"$FACTORY_FLOOR")
@@ -80,24 +80,40 @@ test "$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.
 API_CONTAINER=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" ps --quiet api)
 docker exec "$API_CONTAINER" sh -c 'test -f /opt/autofactum/ui/index.html && test ! -d /opt/autofactum/ui/node_modules && ! command -v node && ! command -v npm'
 
+LINE_REQUEST=$(jq -n --slurpfile definition "$ROOT/examples/epic-delivery-production-line.json" '{definition: $definition[0]}')
+LINE=$(curl --fail --silent --show-error -H 'content-type: application/json' \
+  --data "$LINE_REQUEST" "http://127.0.0.1:$PORT/v1/production-lines")
+LINE_ID=$(jq -r '.id' <<<"$LINE")
+test "$(jq -r '.draft_revision' <<<"$LINE")" = "1"
+VERSION=$(curl --fail --silent --show-error -H 'content-type: application/json' \
+  --data '{"expectedRevision":1}' \
+  "http://127.0.0.1:$PORT/v1/production-lines/$LINE_ID/publish")
+test "$(jq -r '.version' <<<"$VERSION")" = "1"
+test "$(jq -r '.content_sha256 | length' <<<"$VERSION")" = "64"
+
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
   psql --username autofactum --dbname autofactum --command \
   "CREATE TABLE deployment_smoke (value text NOT NULL); INSERT INTO deployment_smoke VALUES ('preserved');"
 
 "$ROOT/scripts/backup.sh" "$BACKUP"
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
-  psql --username autofactum --dbname autofactum --command 'DROP TABLE deployment_smoke;'
+  psql --username autofactum --dbname autofactum --command \
+  "DROP TABLE deployment_smoke; UPDATE production_line_drafts SET revision = 99 WHERE line_id = '$LINE_ID';"
 "$ROOT/scripts/restore.sh" "$BACKUP" --force
 
 RESTORED=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
   psql --username autofactum --dbname autofactum --tuples-only --no-align \
   --command 'SELECT value FROM deployment_smoke')
 test "$RESTORED" = "preserved"
+RESTORED_LINE=$(curl --fail --silent "http://127.0.0.1:$PORT/v1/production-lines/$LINE_ID")
+test "$(jq -r '.draft_revision' <<<"$RESTORED_LINE")" = "1"
+test "$(curl --fail --silent "http://127.0.0.1:$PORT/v1/production-lines/$LINE_ID/versions/1" | jq -r '.content_sha256 | length')" = "64"
 
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" restart api worker script-runner
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --wait --wait-timeout 120
 curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.github_merge.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_configured") and (.discord.status == "not_configured")' >/dev/null
 curl --fail --silent "http://127.0.0.1:$PORT/v1/discord/connections" | jq -e '.connections == []' >/dev/null
+curl --fail --silent "http://127.0.0.1:$PORT/v1/production-lines/$LINE_ID/versions" | jq -e '.versions | length == 1' >/dev/null
 
 # Exercise the documented image-tag rollback mechanism without changing data.
 sed -i 's/AUTOFACUM_IMAGE_TAG=smoke-candidate/AUTOFACUM_IMAGE_TAG=smoke-known-good/' "$ENV_FILE"
@@ -106,5 +122,6 @@ docker tag autofactum-worker:smoke-candidate autofactum-worker:smoke-known-good
 docker tag autofactum-script-runner:smoke-candidate autofactum-script-runner:smoke-known-good
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --no-build --wait --wait-timeout 120
 curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.github_merge.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_configured") and (.discord.status == "not_configured")' >/dev/null
+curl --fail --silent "http://127.0.0.1:$PORT/v1/production-lines/$LINE_ID/versions/1" | jq -e '.version == 1 and (.content_sha256 | length == 64)' >/dev/null
 
 echo "deployment smoke test passed"
