@@ -51,3 +51,9 @@ deadline.
 Do not manually mark nodes complete, copy outputs between runs, or restart the workflow by toggling the intake label. An approval remains applicable only when the persisted lineage and bound digest or exact PR head are unchanged; otherwise, review and approve the new action.
 
 If recovery cannot establish a consistent persisted state, leave the run unapproved and investigate the recorded failure rather than guessing or bypassing the workflow.
+
+## Discord approval review
+
+For a Discord-backed human gate, inspect the Factory Floor entry before reacting. Confirm the run, node, policy, action/subject digests, repository, pull-request number, and expected head SHA. React ✅ to approve or ❌ to reject only on that exact Autofactum message. Reactions on copied, edited, stale, or untracked messages are not authority.
+
+Autofactum revalidates the durable Discord identity link and live pull-request head before consuming the decision. A stale head, revoked link, unverified author, self-approval, or wrong destination leaves the gate waiting with a non-secret mismatch reason. Approval resumes the Production Line; it does not itself merge.

@@ -771,6 +771,8 @@ mod tests {
             let approved = self.approved.load(Ordering::SeqCst);
             Ok(PullRequestApprovalObservation {
                 current_head_sha: expected_head_sha.into(),
+                author_login: "autofactum[bot]".into(),
+                author_account_type: "Bot".into(),
                 state: "open".into(),
                 draft: false,
                 approvals: u32::from(approved),

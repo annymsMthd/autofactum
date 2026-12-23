@@ -186,7 +186,7 @@
     async function loadApprovals() {
       const data = await api('/v1/approvals');
       approvals.replaceChildren();
-      if (!data.approvals.length && !data.pull_request_gates.length) {
+      if (!data.approvals.length && !data.pull_request_gates.length && !(data.discord_human_gates || []).length) {
         approvals.append(el('div', 'empty', 'No pending approvals.'));
         return;
       }
@@ -208,6 +208,26 @@
           '\nApprovals: ' + (observation.approvals ?? 0) + '/' + gate.required_approvals +
           '\nChecks: ' + (gate.require_status_checks ? (observation.checks_passed ? 'passing' : 'waiting') : 'not required') +
           '\nState: ' + (observation.reason || 'waiting for GitHub')));
+        approvals.append(card);
+      });
+      (data.discord_human_gates || []).forEach(gate => {
+        const card = el('div', 'approval');
+        const row = el('div', 'row');
+        row.append(el('strong', '', gate.node_id), el('span', 'badge ' + (gate.status === 'waiting' ? 'awaiting_approval' : gate.status), 'Discord human · ' + gate.status));
+        card.append(row);
+        card.append(el('pre', '',
+          'Run: ' + gate.run_id +
+          '\nPolicy: ' + gate.policy_version +
+          '\nSubject SHA-256: ' + gate.subject_sha256 +
+          '\nAction SHA-256: ' + (gate.action_sha256 || 'none') +
+          '\nExpected head: ' + (gate.expected_head_sha || 'not bound') +
+          '\nDiscord message: ' + (gate.provider_message_id || 'pending delivery') +
+          '\nWatch: ' + (gate.watch_status || 'pending') + ' · ' + (gate.watch_outcome || 'no interaction') +
+          '\nMismatch: ' + (gate.last_mismatch_reason || 'none') +
+          '\nDecision: ' + (gate.decision || 'waiting') +
+          '\nTrusted human: ' + (gate.human_identity_id || 'none') +
+          '\nDiscord user: ' + (gate.provider_subject || 'none') +
+          '\nDecided at: ' + (gate.decided_at || 'not decided')));
         approvals.append(card);
       });
       data.approvals.forEach(approval => {

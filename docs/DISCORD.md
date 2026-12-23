@@ -61,3 +61,15 @@ This layer records provider evidence only. It does not satisfy `gate.human-appro
 Credentials, authorization headers, message content, mutable profile fields, and raw Discord response bodies must never enter events or logs. Diagnostics use sanitized outcomes such as `trusted`, `unlinked`, `revoked`, `provider_automation`, `destination_not_allowed`, and `message_rejected`.
 
 Migration 0013 is additive and must not be reversed during application rollback. Do not delete identity, verification, watch, delivery, or interaction rows. Historical evidence remains non-authoritative to older application versions.
+
+## Discord-backed human approval gates
+
+A `gate.human-approval` node may reference the configured Discord connection and one exact allowlisted guild/channel/optional-thread destination. The worker persists a canonical subject containing the run, node, policy version, action digest, and, for pull requests, repository, pull-request number, and expected head SHA. It sends one approval message, seeds ✅ and ❌ reactions, and binds the reaction watch to that exact message and subject.
+
+A reaction is eligible only after the Discord adapter has verified the immutable account as non-bot/non-system and a durable, active, provider-verified identity link for the same connection and guild is read back from PostgreSQL. Workflow input, message content, usernames, and inbound chat metadata are never identity authority. Revoked or changed links leave the gate waiting and record a sanitized mismatch.
+
+Before accepting a pull-request decision, the worker reloads GitHub state and requires the exact expected head, an open non-draft pull request, and an eligible distinct human. A verified human PR author cannot approve their own change; an unverified human author fails closed. Duplicate reactions and worker retries produce at most one immutable attestation and one run transition.
+
+A rejected decision fails the gate and run. An approved decision resumes the run, but does **not** merge the pull request. Merge remains a separate executor with its own identity, exact-head revalidation, checks policy, and idempotent receipt.
+
+If a worker crashes after reserving a Discord delivery but before persisting its receipt, Autofactum records `delivery_outcome_uncertain` and does not resend automatically. Resolve the uncertain provider state before retrying to avoid duplicate approval requests.

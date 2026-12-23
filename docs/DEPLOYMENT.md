@@ -209,3 +209,11 @@ permissions, and core issue/PR operation does not depend on Checks access.
 Set `FACTORY_FLOOR_BASE_URL` in the local ignored deployment environment to the
 operator-reachable Factory Floor origin so the idempotent issue comment links
 to the correct run. Do not commit deployment addresses or credentials.
+
+## Discord approval gate recovery
+
+Discord-backed approval gates require a ready Discord connection, an exact allowlisted destination, and at least one active provider-verified human identity link in that connection and guild. Operators should confirm these through Factory Floor before starting a gate.
+
+A gate with `identity_not_active`, `pull_request_author`, `pull_request_author_unverified`, or a stale-head mismatch remains waiting. Repair or reverify the durable link, or update the Production Line subject through a new reviewed run; never edit an attestation or database row manually. A `delivery_outcome_uncertain` gate must be reconciled against Discord before any retry because the original send may have succeeded.
+
+Migration 0014 is additive. Application rollback may deploy the prior immutable image while retaining PostgreSQL; do not delete gate, watch, interaction, delivery, or attestation rows. Older images ignore the new evidence but do not make it authoritative. Discord approval never grants merge authority; the separately configured merge executor must still perform its final exact-head and checks validation.

@@ -1,11 +1,14 @@
 mod discord_worker;
+mod human_approval_worker;
 
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::Context;
 use autofactum_discord_adapter::{DiscordReactionService, HttpDiscordApi, ReactionPollOutcome};
+use autofactum_github_adapter::{HttpGithubWriteApi, StoredGithubCredentialProvider};
 use autofactum_worker::{Harness, TickOutcome};
 use discord_worker::{DiscordTickOutcome, DiscordWorker};
+use human_approval_worker::{HumanApprovalTickOutcome, HumanApprovalWorker};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -29,6 +32,17 @@ async fn main() -> anyhow::Result<()> {
     )?;
     let discord_api = HttpDiscordApi::new()?;
     let secret_directory = state_directory.join("secrets");
+    let human_approval = HumanApprovalWorker::new(
+        repository.clone(),
+        pool.clone(),
+        discord_api.clone(),
+        secret_directory.clone(),
+        HttpGithubWriteApi::new()?,
+        StoredGithubCredentialProvider::new(
+            repository.clone(),
+            state_directory.join("secrets/github-app.pem"),
+        ),
+    );
     let discord = DiscordWorker::new(
         repository,
         pool.clone(),
@@ -44,6 +58,16 @@ async fn main() -> anyhow::Result<()> {
             Ok(ReactionPollOutcome::Idle) => {}
             Err(error) => {
                 eprintln!("Discord reaction poll failed: {error}");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            }
+        }
+
+        match human_approval.tick().await {
+            Ok(HumanApprovalTickOutcome::Advanced) => continue,
+            Ok(HumanApprovalTickOutcome::Idle) => {}
+            Err(error) => {
+                eprintln!("human approval worker failed: {}", error.safe_message());
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 continue;
             }

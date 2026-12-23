@@ -1,0 +1,1651 @@
+use std::{collections::HashMap, path::PathBuf};
+
+use autofactum_discord_adapter::{
+    DiscordConnectionService, DiscordControlPort, DiscordReactionPort, DiscordReactionService,
+    MessageDeliveryPort, MessageDestination, SendMessageRequest,
+};
+use autofactum_domain::{ApprovalSubject, RunId, RunStatus};
+use autofactum_github_adapter::{
+    GithubCredentialProvider, GithubOutputError, GithubPullRequestReviewApi,
+    PullRequestApprovalPolicy,
+};
+use autofactum_storage::{NodeExecutionStatus, PgRunRepository, StoreError};
+use autofactum_workflow_schema::{
+    HumanApprovalAdapter, HumanApprovalConfig, WorkflowBundle, validate_registered_node,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Row, pool::PoolConnection};
+use thiserror::Error;
+use uuid::Uuid;
+
+const APPROVE: &str = "✅";
+const REJECT: &str = "❌";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HumanApprovalTickOutcome {
+    Idle,
+    Advanced,
+}
+
+pub struct HumanApprovalWorker<D, G, C> {
+    repository: PgRunRepository,
+    pool: PgPool,
+    connections: DiscordConnectionService<D>,
+    reactions: DiscordReactionService<D>,
+    delivery: D,
+    github: G,
+    github_credentials: C,
+}
+
+impl<D, G, C> HumanApprovalWorker<D, G, C>
+where
+    D: Clone + DiscordControlPort + DiscordReactionPort + MessageDeliveryPort,
+    G: GithubPullRequestReviewApi,
+    C: GithubCredentialProvider,
+{
+    pub fn new(
+        repository: PgRunRepository,
+        pool: PgPool,
+        provider: D,
+        secret_directory: PathBuf,
+        github: G,
+        github_credentials: C,
+    ) -> Self {
+        Self {
+            repository,
+            pool: pool.clone(),
+            connections: DiscordConnectionService::new(
+                pool.clone(),
+                provider.clone(),
+                secret_directory.clone(),
+            ),
+            reactions: DiscordReactionService::new(pool, provider.clone(), secret_directory),
+            delivery: provider,
+            github,
+            github_credentials,
+        }
+    }
+
+    pub async fn tick(&self) -> Result<HumanApprovalTickOutcome, HumanApprovalWorkerError> {
+        if self.consume_one_decision().await? {
+            return Ok(HumanApprovalTickOutcome::Advanced);
+        }
+        if self.ensure_one_watch().await? {
+            return Ok(HumanApprovalTickOutcome::Advanced);
+        }
+        if self.deliver_one_request().await? {
+            return Ok(HumanApprovalTickOutcome::Advanced);
+        }
+        if self.create_one_gate().await? {
+            return Ok(HumanApprovalTickOutcome::Advanced);
+        }
+        Ok(HumanApprovalTickOutcome::Idle)
+    }
+
+    async fn create_one_gate(&self) -> Result<bool, HumanApprovalWorkerError> {
+        for run in self.repository.list_active_runs(50).await? {
+            if run.status != RunStatus::Running {
+                continue;
+            }
+            let pinned = self
+                .repository
+                .load_blueprint_version(run.blueprint_version_id)
+                .await?;
+            let bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
+            let executions = self.repository.load_node_executions(run.id).await?;
+            let by_id = executions
+                .iter()
+                .map(|execution| (execution.node_id.as_str(), execution))
+                .collect::<HashMap<_, _>>();
+            let outputs = executions
+                .iter()
+                .filter_map(|execution| {
+                    execution
+                        .output
+                        .clone()
+                        .map(|output| (execution.node_id.clone(), output))
+                })
+                .collect::<HashMap<_, _>>();
+            let candidate = bundle.workflow.spec.nodes.iter().find(|node| {
+                node.machine == "gate.human-approval"
+                    && matches!(
+                        by_id
+                            .get(node.id.as_str())
+                            .map(|execution| execution.status),
+                        Some(NodeExecutionStatus::Pending)
+                    )
+                    && node.needs.iter().all(|dependency| {
+                        matches!(
+                            by_id
+                                .get(dependency.as_str())
+                                .map(|execution| execution.status),
+                            Some(NodeExecutionStatus::Succeeded)
+                        )
+                    })
+            });
+            let Some(node) = candidate else {
+                continue;
+            };
+            let resolved = bundle.resolve_with(node, &run.input, &outputs)?;
+            validate_registered_node("gate.human-approval", &resolved)?;
+            let config: HumanApprovalConfig = serde_json::from_value(resolved)?;
+            if !config.adapters.contains(&HumanApprovalAdapter::Discord) {
+                continue;
+            }
+            if config.required_approvals != 1 {
+                return Err(HumanApprovalWorkerError::UnsupportedApprovalCount);
+            }
+            let scope = config
+                .discord
+                .as_ref()
+                .ok_or(HumanApprovalWorkerError::MissingDiscordScope)?;
+            let action_sha256 = parse_digest(&config.action_sha256)?;
+            let subject = ApprovalSubject {
+                contract_version: config.contract_version.clone(),
+                run_id: run.id,
+                node_id: node.id.clone(),
+                repository: config.repository.clone(),
+                pull_request_number: config.pull_request_number,
+                expected_head_sha: config.expected_head_sha.clone(),
+                action_sha256: config.action_sha256.to_ascii_lowercase(),
+                policy_version: config.policy_version.clone(),
+            };
+            let subject_value = serde_json::to_value(&subject)?;
+            let subject_sha256 = subject.digest();
+            let mut transaction = self.pool.begin().await?;
+            sqlx::query("SELECT id FROM workflow_runs WHERE id = $1 FOR UPDATE")
+                .bind(run.id.into_uuid())
+                .fetch_one(&mut *transaction)
+                .await?;
+            let inserted = sqlx::query(
+                "INSERT INTO human_approval_gates
+                    (run_id, node_id, contract_version, policy_version, subject,
+                     subject_sha256, action_sha256, repository, pull_request_number,
+                     expected_head_sha, discord_connection_id, discord_guild_id,
+                     discord_channel_id, discord_thread_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                 ON CONFLICT (run_id, node_id) DO NOTHING
+                 RETURNING run_id",
+            )
+            .bind(run.id.into_uuid())
+            .bind(&node.id)
+            .bind(&config.contract_version)
+            .bind(&config.policy_version)
+            .bind(&subject_value)
+            .bind(subject_sha256.as_slice())
+            .bind(action_sha256.as_slice())
+            .bind(&config.repository)
+            .bind(
+                config
+                    .pull_request_number
+                    .and_then(|value| i64::try_from(value).ok()),
+            )
+            .bind(&config.expected_head_sha)
+            .bind(&scope.connection)
+            .bind(&scope.guild_id)
+            .bind(&scope.channel_id)
+            .bind(scope.thread_id.as_deref().unwrap_or(""))
+            .fetch_optional(&mut *transaction)
+            .await?
+            .is_some();
+            if !inserted {
+                let row = sqlx::query(
+                    "SELECT subject_sha256, action_sha256, policy_version
+                     FROM human_approval_gates WHERE run_id = $1 AND node_id = $2",
+                )
+                .bind(run.id.into_uuid())
+                .bind(&node.id)
+                .fetch_one(&mut *transaction)
+                .await?;
+                let persisted_subject: Vec<u8> = row.try_get("subject_sha256")?;
+                let persisted_action: Option<Vec<u8>> = row.try_get("action_sha256")?;
+                let persisted_policy: String = row.try_get("policy_version")?;
+                if persisted_subject.as_slice() != subject_sha256
+                    || persisted_action.as_deref() != Some(action_sha256.as_slice())
+                    || persisted_policy != config.policy_version
+                {
+                    return Err(HumanApprovalWorkerError::SubjectConflict);
+                }
+                transaction.commit().await?;
+                return Ok(false);
+            }
+            let node_changed = sqlx::query(
+                "UPDATE node_executions SET status = 'awaiting_approval', updated_at = now()
+                 WHERE run_id = $1 AND node_id = $2 AND status = 'pending'",
+            )
+            .bind(run.id.into_uuid())
+            .bind(&node.id)
+            .execute(&mut *transaction)
+            .await?;
+            let run_changed = sqlx::query(
+                "UPDATE workflow_runs
+                 SET status = 'awaiting_approval', revision = revision + 1, updated_at = now()
+                 WHERE id = $1 AND status = 'running'",
+            )
+            .bind(run.id.into_uuid())
+            .execute(&mut *transaction)
+            .await?;
+            if node_changed.rows_affected() != 1 || run_changed.rows_affected() != 1 {
+                return Err(HumanApprovalWorkerError::StateConflict);
+            }
+            insert_event(
+                &mut transaction,
+                run.id,
+                "human_approval.requested",
+                &json!({
+                    "node_id": node.id,
+                    "policy_version": config.policy_version,
+                    "action_sha256": config.action_sha256.to_ascii_lowercase(),
+                    "subject_sha256": subject.digest_hex(),
+                    "repository": config.repository,
+                    "pull_request_number": config.pull_request_number,
+                    "expected_head_sha": config.expected_head_sha,
+                    "source": "discord"
+                }),
+            )
+            .await?;
+            transaction.commit().await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn deliver_one_request(&self) -> Result<bool, HumanApprovalWorkerError> {
+        let row = sqlx::query(
+            "SELECT run_id, node_id, subject, subject_sha256, action_sha256,
+                    policy_version, repository, pull_request_number, expected_head_sha,
+                    discord_connection_id, discord_guild_id, discord_channel_id,
+                    discord_thread_id
+             FROM human_approval_gates
+             WHERE status = 'waiting' AND delivery_id IS NULL
+               AND discord_connection_id IS NOT NULL
+             ORDER BY created_at, run_id, node_id LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let run_uuid: Uuid = row.try_get("run_id")?;
+        let run_id = RunId::from_uuid(run_uuid);
+        let node_id: String = row.try_get("node_id")?;
+        let subject: Value = row.try_get("subject")?;
+        let subject_sha256: Vec<u8> = row.try_get("subject_sha256")?;
+        let action_sha256: Option<Vec<u8>> = row.try_get("action_sha256")?;
+        let connection_id: String = row.try_get("discord_connection_id")?;
+        let thread_id: String = row.try_get("discord_thread_id")?;
+        let destination = MessageDestination {
+            guild_id: row.try_get("discord_guild_id")?,
+            channel_id: row.try_get("discord_channel_id")?,
+            thread_id: (!thread_id.is_empty()).then_some(thread_id),
+        };
+        if !self
+            .connections
+            .destination_allowed(&connection_id, &destination)
+            .await?
+        {
+            self.record_mismatch(run_id, &node_id, "destination_not_allowed")
+                .await?;
+            return Ok(true);
+        }
+        let subject_hex = hex(&subject_sha256);
+        let action_hex = action_sha256
+            .as_deref()
+            .map(hex)
+            .ok_or(HumanApprovalWorkerError::InvalidStoredDigest)?;
+        let policy: String = row.try_get("policy_version")?;
+        let repository: Option<String> = row.try_get("repository")?;
+        let pull_request_number: Option<i64> = row.try_get("pull_request_number")?;
+        let head: Option<String> = row.try_get("expected_head_sha")?;
+        let content = approval_message(
+            run_uuid,
+            &node_id,
+            &policy,
+            &action_hex,
+            &subject_hex,
+            repository.as_deref(),
+            pull_request_number,
+            head.as_deref(),
+        );
+        let idempotency_key = format!("discord-approval:{subject_hex}");
+        let request_sha256: [u8; 32] = Sha256::digest(serde_json::to_vec(&json!({
+            "destination": destination,
+            "content": content,
+            "idempotency_key": idempotency_key
+        }))?)
+        .into();
+        let destination_value = serde_json::to_value(&destination)?;
+        let mut database = self.pool.acquire().await?;
+        let lock_key = advisory_lock_key(&idempotency_key);
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(lock_key)
+            .fetch_one(&mut *database)
+            .await?;
+        if !acquired {
+            return Ok(false);
+        }
+        let delivery = self
+            .deliver_request_locked(
+                &mut database,
+                run_id,
+                &node_id,
+                &connection_id,
+                destination,
+                content,
+                &idempotency_key,
+                &request_sha256,
+                &destination_value,
+            )
+            .await;
+        let _: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(lock_key)
+            .fetch_one(&mut *database)
+            .await?;
+        let (delivery_id, _provider_message_id) = delivery?;
+        let changed = sqlx::query(
+            "UPDATE human_approval_gates SET delivery_id = $3
+             WHERE run_id = $1 AND node_id = $2 AND status = 'waiting'
+               AND delivery_id IS NULL",
+        )
+        .bind(run_uuid)
+        .bind(&node_id)
+        .bind(delivery_id)
+        .execute(&self.pool)
+        .await?;
+        if changed.rows_affected() == 0 {
+            let existing: Option<Uuid> = sqlx::query_scalar(
+                "SELECT delivery_id FROM human_approval_gates
+                 WHERE run_id = $1 AND node_id = $2",
+            )
+            .bind(run_uuid)
+            .bind(&node_id)
+            .fetch_one(&self.pool)
+            .await?;
+            if existing != Some(delivery_id) {
+                return Err(HumanApprovalWorkerError::DeliveryConflict);
+            }
+        }
+        let _ = subject;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_request_locked(
+        &self,
+        database: &mut PoolConnection<Postgres>,
+        run_id: RunId,
+        node_id: &str,
+        connection_id: &str,
+        destination: MessageDestination,
+        content: String,
+        idempotency_key: &str,
+        request_sha256: &[u8; 32],
+        destination_value: &Value,
+    ) -> Result<(Uuid, String), HumanApprovalWorkerError> {
+        let inserted = sqlx::query(
+            "INSERT INTO provider_deliveries
+                (id, run_id, node_id, provider, connection_id, idempotency_key,
+                 destination, request_sha256)
+             VALUES ($1, $2, $3, 'discord', $4, $5, $6, $7)
+             ON CONFLICT (provider, idempotency_key) DO NOTHING
+             RETURNING id",
+        )
+        .bind(Uuid::now_v7())
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(connection_id)
+        .bind(idempotency_key)
+        .bind(destination_value)
+        .bind(request_sha256.as_slice())
+        .fetch_optional(&mut **database)
+        .await?
+        .is_some();
+        let delivery = sqlx::query(
+            "SELECT id, run_id, node_id, connection_id, destination,
+                    request_sha256, provider_message_id, status
+             FROM provider_deliveries
+             WHERE provider = 'discord' AND idempotency_key = $1",
+        )
+        .bind(idempotency_key)
+        .fetch_one(&mut **database)
+        .await?;
+        let delivery_id: Uuid = delivery.try_get("id")?;
+        let persisted_digest: Vec<u8> = delivery.try_get("request_sha256")?;
+        if delivery.try_get::<Uuid, _>("run_id")? != run_id.into_uuid()
+            || delivery.try_get::<String, _>("node_id")? != node_id
+            || delivery.try_get::<String, _>("connection_id")? != connection_id
+            || delivery.try_get::<Value, _>("destination")? != *destination_value
+            || persisted_digest.as_slice() != request_sha256
+        {
+            return Err(HumanApprovalWorkerError::DeliveryConflict);
+        }
+        match delivery.try_get::<String, _>("status")?.as_str() {
+            "succeeded" => Ok((
+                delivery_id,
+                delivery
+                    .try_get::<Option<String>, _>("provider_message_id")?
+                    .ok_or(HumanApprovalWorkerError::MissingDeliveryReceipt)?,
+            )),
+            "reserved" if inserted => {
+                let credential = self.connections.credential(connection_id).await?;
+                let receipt = self
+                    .delivery
+                    .send_message(
+                        &credential,
+                        &SendMessageRequest {
+                            destination,
+                            content,
+                            reply_to_message_id: None,
+                            idempotency_key: idempotency_key.to_owned(),
+                        },
+                    )
+                    .await?;
+                let updated = sqlx::query(
+                    "UPDATE provider_deliveries
+                     SET status = 'succeeded', provider_message_id = $2, updated_at = now()
+                     WHERE id = $1 AND status = 'reserved'
+                     RETURNING id",
+                )
+                .bind(delivery_id)
+                .bind(&receipt.provider_message_id)
+                .fetch_optional(&mut **database)
+                .await?;
+                if updated.is_none() {
+                    return Err(HumanApprovalWorkerError::DeliveryConflict);
+                }
+                Ok((delivery_id, receipt.provider_message_id))
+            }
+            "reserved" => {
+                self.record_mismatch(run_id, node_id, "delivery_outcome_uncertain")
+                    .await?;
+                Err(HumanApprovalWorkerError::UnresolvedDelivery)
+            }
+            _ => Err(HumanApprovalWorkerError::DeliveryConflict),
+        }
+    }
+
+    async fn ensure_one_watch(&self) -> Result<bool, HumanApprovalWorkerError> {
+        let row = sqlx::query(
+            "SELECT g.run_id, g.node_id, g.discord_connection_id,
+                    g.discord_guild_id, g.discord_channel_id, g.discord_thread_id,
+                    g.delivery_id, d.provider_message_id
+             FROM human_approval_gates g
+             JOIN provider_deliveries d ON d.id = g.delivery_id
+             WHERE g.status = 'waiting' AND g.reaction_watch_id IS NULL
+               AND d.status = 'succeeded' AND d.provider_message_id IS NOT NULL
+             ORDER BY g.created_at, g.run_id, g.node_id LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let run_id: Uuid = row.try_get("run_id")?;
+        let node_id: String = row.try_get("node_id")?;
+        let connection_id: String = row.try_get("discord_connection_id")?;
+        let thread_id: String = row.try_get("discord_thread_id")?;
+        let destination = MessageDestination {
+            guild_id: row.try_get("discord_guild_id")?,
+            channel_id: row.try_get("discord_channel_id")?,
+            thread_id: (!thread_id.is_empty()).then_some(thread_id),
+        };
+        let delivery_id: Uuid = row.try_get("delivery_id")?;
+        let message_id: String = row.try_get("provider_message_id")?;
+        let watch_id = self
+            .reactions
+            .create_watch(&connection_id, destination.clone(), &message_id)
+            .await?;
+        let mut transaction = self.pool.begin().await?;
+        let attached = sqlx::query(
+            "UPDATE discord_reaction_watches
+             SET gate_run_id = $2, gate_node_id = $3, delivery_id = $4,
+                 updated_at = now()
+             WHERE id = $1
+               AND connection_id = $5 AND guild_id = $6 AND channel_id = $7
+               AND thread_id = $8 AND provider_message_id = $9
+               AND (gate_run_id IS NULL OR
+                    (gate_run_id = $2 AND gate_node_id = $3 AND delivery_id = $4))",
+        )
+        .bind(watch_id)
+        .bind(run_id)
+        .bind(&node_id)
+        .bind(delivery_id)
+        .bind(&connection_id)
+        .bind(&destination.guild_id)
+        .bind(&destination.channel_id)
+        .bind(destination.thread_id.as_deref().unwrap_or(""))
+        .bind(&message_id)
+        .execute(&mut *transaction)
+        .await?;
+        if attached.rows_affected() != 1 {
+            return Err(HumanApprovalWorkerError::WatchConflict);
+        }
+        sqlx::query(
+            "UPDATE human_approval_gates SET reaction_watch_id = $3
+             WHERE run_id = $1 AND node_id = $2 AND delivery_id = $4
+               AND status = 'waiting' AND reaction_watch_id IS NULL",
+        )
+        .bind(run_id)
+        .bind(&node_id)
+        .bind(watch_id)
+        .bind(delivery_id)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    async fn consume_one_decision(&self) -> Result<bool, HumanApprovalWorkerError> {
+        let mut transaction = self.pool.begin().await?;
+        let candidate = sqlx::query(
+            "SELECT i.id AS interaction_row_id, i.provider_interaction_id,
+                    i.provider_subject, i.human_identity_id, i.emoji,
+                    g.run_id, g.node_id, g.subject, g.subject_sha256,
+                    g.action_sha256, g.policy_version, g.repository,
+                    g.pull_request_number, g.expected_head_sha,
+                    g.discord_connection_id, g.discord_guild_id,
+                    g.discord_channel_id, g.discord_thread_id,
+                    g.reaction_watch_id, d.provider_message_id
+             FROM provider_interactions i
+             JOIN discord_reaction_watches w
+               ON w.connection_id = i.connection_id
+              AND w.provider_message_id = i.provider_message_id
+              AND w.guild_id = i.guild_id
+              AND w.channel_id = i.channel_id
+              AND w.thread_id = COALESCE(i.thread_id, '')
+             JOIN human_approval_gates g
+               ON g.run_id = w.gate_run_id AND g.node_id = w.gate_node_id
+              AND g.reaction_watch_id = w.id
+             JOIN provider_deliveries d ON d.id = g.delivery_id
+             WHERE i.provider = 'discord' AND i.kind = 'reaction'
+               AND i.trusted = true AND i.consumed_at IS NULL
+               AND i.emoji IN ('✅', '❌') AND g.status = 'waiting'
+               AND w.status = 'active'
+             ORDER BY i.received_at, i.id
+             LIMIT 1
+             FOR UPDATE OF i, g, w",
+        )
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(candidate) = candidate else {
+            transaction.commit().await?;
+            return Ok(false);
+        };
+        let interaction_row_id: Uuid = candidate.try_get("interaction_row_id")?;
+        let provider_subject: String = candidate.try_get("provider_subject")?;
+        let recorded_human: Option<Uuid> = candidate.try_get("human_identity_id")?;
+        let connection_id: String = candidate.try_get("discord_connection_id")?;
+        let guild_id: String = candidate.try_get("discord_guild_id")?;
+        let identity = sqlx::query(
+            "SELECT human_identity_id
+             FROM provider_identity_links
+             WHERE provider = 'discord' AND provider_subject = $1
+               AND connection_id = $2 AND guild_id = $3
+               AND lifecycle_state = 'active'
+               AND verification_provenance IS NOT NULL AND verified_at IS NOT NULL
+             FOR SHARE",
+        )
+        .bind(&provider_subject)
+        .bind(&connection_id)
+        .bind(&guild_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let durable_human = identity
+            .as_ref()
+            .map(|row| row.try_get::<Uuid, _>("human_identity_id"))
+            .transpose()?;
+        if durable_human.is_none() || durable_human != recorded_human {
+            mark_mismatch(
+                &mut transaction,
+                interaction_row_id,
+                candidate.try_get("run_id")?,
+                candidate.try_get("node_id")?,
+                "identity_not_active",
+            )
+            .await?;
+            transaction.commit().await?;
+            return Ok(true);
+        }
+        let human_identity_id = durable_human.expect("checked");
+        let repository: Option<String> = candidate.try_get("repository")?;
+        let pull_request_number: Option<i64> = candidate.try_get("pull_request_number")?;
+        let expected_head_sha: Option<String> = candidate.try_get("expected_head_sha")?;
+        if let (Some(repository), Some(number), Some(expected_head_sha)) =
+            (&repository, pull_request_number, &expected_head_sha)
+        {
+            let number =
+                u64::try_from(number).map_err(|_| HumanApprovalWorkerError::InvalidPullRequest)?;
+            let token = self.github_credentials.resolve(repository).await?;
+            let observation = self
+                .github
+                .observe_pull_request_approval(
+                    &token,
+                    repository,
+                    number,
+                    expected_head_sha,
+                    &PullRequestApprovalPolicy {
+                        required_approvals: 0,
+                        require_status_checks: false,
+                        allow_draft: false,
+                    },
+                )
+                .await?;
+            if !observation.satisfied {
+                mark_mismatch(
+                    &mut transaction,
+                    interaction_row_id,
+                    candidate.try_get("run_id")?,
+                    candidate.try_get("node_id")?,
+                    &observation.reason,
+                )
+                .await?;
+                transaction.commit().await?;
+                return Ok(true);
+            }
+            match observation.author_account_type.as_str() {
+                "Bot" | "App" => {}
+                "User" => {
+                    let author_human: Option<Uuid> = sqlx::query_scalar(
+                        "SELECT human_identity_id FROM provider_identity_links
+                         WHERE provider = 'github' AND provider_subject = $1
+                           AND lifecycle_state = 'active'
+                           AND verification_provenance IS NOT NULL
+                           AND verified_at IS NOT NULL",
+                    )
+                    .bind(&observation.author_login)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
+                    let mismatch = match author_human {
+                        Some(author) if author == human_identity_id => Some("pull_request_author"),
+                        Some(_) => None,
+                        None => Some("pull_request_author_unverified"),
+                    };
+                    if let Some(reason) = mismatch {
+                        mark_mismatch(
+                            &mut transaction,
+                            interaction_row_id,
+                            candidate.try_get("run_id")?,
+                            candidate.try_get("node_id")?,
+                            reason,
+                        )
+                        .await?;
+                        transaction.commit().await?;
+                        return Ok(true);
+                    }
+                }
+                _ => {
+                    mark_mismatch(
+                        &mut transaction,
+                        interaction_row_id,
+                        candidate.try_get("run_id")?,
+                        candidate.try_get("node_id")?,
+                        "pull_request_author_unverified",
+                    )
+                    .await?;
+                    transaction.commit().await?;
+                    return Ok(true);
+                }
+            }
+        }
+        if let (Some(repository), Some(number)) = (&repository, pull_request_number) {
+            let excluded: Option<String> = sqlx::query_scalar(
+                "SELECT reason FROM human_approval_ineligible_identities
+                 WHERE repository = $1 AND pull_request_number = $2
+                   AND human_identity_id = $3
+                 ORDER BY reason LIMIT 1",
+            )
+            .bind(repository)
+            .bind(number)
+            .bind(human_identity_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            if let Some(reason) = excluded {
+                mark_mismatch(
+                    &mut transaction,
+                    interaction_row_id,
+                    candidate.try_get("run_id")?,
+                    candidate.try_get("node_id")?,
+                    &reason,
+                )
+                .await?;
+                transaction.commit().await?;
+                return Ok(true);
+            }
+        }
+        let run_id: Uuid = candidate.try_get("run_id")?;
+        let node_id: String = candidate.try_get("node_id")?;
+        let emoji: String = candidate.try_get("emoji")?;
+        let decision = match emoji.as_str() {
+            APPROVE => "approve",
+            REJECT => "reject",
+            _ => return Err(HumanApprovalWorkerError::InvalidDecision),
+        };
+        let subject: Value = candidate.try_get("subject")?;
+        let subject_sha256: Vec<u8> = candidate.try_get("subject_sha256")?;
+        let action_sha256: Option<Vec<u8>> = candidate.try_get("action_sha256")?;
+        let provider_interaction_id: String = candidate.try_get("provider_interaction_id")?;
+        let source_message_id: String = candidate.try_get("provider_message_id")?;
+        sqlx::query(
+            "INSERT INTO approval_attestations
+                (id, run_id, node_id, repository, pull_request_number,
+                 expected_head_sha, subject_sha256, policy_version,
+                 human_identity_id, source_adapter, provider_subject,
+                 provider_interaction_id, decision, decided_at, subject,
+                 action_sha256, source_connection_id, source_tenant_id,
+                 source_message_id)
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9,
+                    'discord', $10, $11, $12, received_at, $13, $14, $15, $16, $17
+             FROM provider_interactions WHERE id = $18",
+        )
+        .bind(Uuid::now_v7())
+        .bind(run_id)
+        .bind(&node_id)
+        .bind(&repository)
+        .bind(pull_request_number)
+        .bind(&expected_head_sha)
+        .bind(&subject_sha256)
+        .bind(candidate.try_get::<String, _>("policy_version")?)
+        .bind(human_identity_id)
+        .bind(&provider_subject)
+        .bind(&provider_interaction_id)
+        .bind(decision)
+        .bind(&subject)
+        .bind(&action_sha256)
+        .bind(&connection_id)
+        .bind(&guild_id)
+        .bind(&source_message_id)
+        .bind(interaction_row_id)
+        .execute(&mut *transaction)
+        .await?;
+        let gate_status = if decision == "approve" {
+            "satisfied"
+        } else {
+            "rejected"
+        };
+        let gate_changed = sqlx::query(
+            "UPDATE human_approval_gates
+             SET status = $3,
+                 satisfied_at = CASE WHEN $3 = 'satisfied' THEN now() ELSE NULL END,
+                 rejected_at = CASE WHEN $3 = 'rejected' THEN now() ELSE NULL END,
+                 last_mismatch_reason = NULL
+             WHERE run_id = $1 AND node_id = $2 AND status = 'waiting'",
+        )
+        .bind(run_id)
+        .bind(&node_id)
+        .bind(gate_status)
+        .execute(&mut *transaction)
+        .await?;
+        let node_status = if decision == "approve" {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        let node_changed = sqlx::query(
+            "UPDATE node_executions SET status = $3, updated_at = now()
+             WHERE run_id = $1 AND node_id = $2 AND status = 'awaiting_approval'",
+        )
+        .bind(run_id)
+        .bind(&node_id)
+        .bind(node_status)
+        .execute(&mut *transaction)
+        .await?;
+        let run_status = if decision == "approve" {
+            "running"
+        } else {
+            "failed"
+        };
+        let run_changed = sqlx::query(
+            "UPDATE workflow_runs
+             SET status = $2, revision = revision + 1, updated_at = now()
+             WHERE id = $1 AND status = 'awaiting_approval'",
+        )
+        .bind(run_id)
+        .bind(run_status)
+        .execute(&mut *transaction)
+        .await?;
+        if gate_changed.rows_affected() != 1
+            || node_changed.rows_affected() != 1
+            || run_changed.rows_affected() != 1
+        {
+            return Err(HumanApprovalWorkerError::StateConflict);
+        }
+        sqlx::query(
+            "UPDATE provider_interactions
+             SET consumed_at = now(), outcome = $2 WHERE id = $1",
+        )
+        .bind(interaction_row_id)
+        .bind(format!("decision_{decision}"))
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "UPDATE discord_reaction_watches
+             SET status = 'stopped', last_outcome = $2, updated_at = now()
+             WHERE id = $1 AND status = 'active'",
+        )
+        .bind(candidate.try_get::<Uuid, _>("reaction_watch_id")?)
+        .bind(format!("decision_{decision}"))
+        .execute(&mut *transaction)
+        .await?;
+        insert_event(
+            &mut transaction,
+            RunId::from_uuid(run_id),
+            if decision == "approve" {
+                "human_approval.satisfied"
+            } else {
+                "human_approval.rejected"
+            },
+            &json!({
+                "node_id": node_id,
+                "subject_sha256": hex(&subject_sha256),
+                "source": "discord",
+                "decision": decision,
+                "human_identity_id": human_identity_id,
+                "provider_interaction_id": provider_interaction_id
+            }),
+        )
+        .await?;
+        if decision == "approve" {
+            insert_event(
+                &mut transaction,
+                RunId::from_uuid(run_id),
+                "node.succeeded",
+                &json!({"node_id": node_id, "approval_source": "discord"}),
+            )
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    async fn record_mismatch(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        reason: &str,
+    ) -> Result<(), HumanApprovalWorkerError> {
+        sqlx::query(
+            "UPDATE human_approval_gates SET last_mismatch_reason = $3
+             WHERE run_id = $1 AND node_id = $2 AND status = 'waiting'",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(reason)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+fn advisory_lock_key(idempotency_key: &str) -> i64 {
+    let digest = Sha256::digest(idempotency_key.as_bytes());
+    i64::from_be_bytes(
+        digest[..8]
+            .try_into()
+            .expect("digest prefix has eight bytes"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn approval_message(
+    run_id: Uuid,
+    node_id: &str,
+    policy: &str,
+    action_sha256: &str,
+    subject_sha256: &str,
+    repository: Option<&str>,
+    pull_request_number: Option<i64>,
+    expected_head_sha: Option<&str>,
+) -> String {
+    let mut message = format!(
+        "Human approval requested\nRun: {run_id}\nNode: {node_id}\nPolicy: {policy}\nAction SHA-256: {action_sha256}\nSubject SHA-256: {subject_sha256}"
+    );
+    if let (Some(repository), Some(number), Some(head)) =
+        (repository, pull_request_number, expected_head_sha)
+    {
+        message.push_str(&format!(
+            "\nPull request: {repository}#{number}\nExpected head: {head}"
+        ));
+    }
+    message.push_str("\nReact ✅ to approve this exact subject or ❌ to reject it.");
+    message
+}
+
+async fn mark_mismatch(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    interaction_id: Uuid,
+    run_id: Uuid,
+    node_id: String,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE provider_interactions
+         SET consumed_at = now(), outcome = $2 WHERE id = $1",
+    )
+    .bind(interaction_id)
+    .bind(reason)
+    .execute(&mut **transaction)
+    .await?;
+    sqlx::query(
+        "UPDATE human_approval_gates SET last_mismatch_reason = $3
+         WHERE run_id = $1 AND node_id = $2 AND status = 'waiting'",
+    )
+    .bind(run_id)
+    .bind(node_id)
+    .bind(reason)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+async fn insert_event(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: RunId,
+    kind: &str,
+    payload: &Value,
+) -> Result<(), sqlx::Error> {
+    let sequence: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM run_events WHERE run_id = $1",
+    )
+    .bind(run_id.into_uuid())
+    .fetch_one(&mut **transaction)
+    .await?;
+    sqlx::query(
+        "INSERT INTO run_events (run_id, sequence, kind, payload)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(run_id.into_uuid())
+    .bind(sequence)
+    .bind(kind)
+    .bind(payload)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+fn parse_digest(value: &str) -> Result<[u8; 32], HumanApprovalWorkerError> {
+    if value.len() != 64 {
+        return Err(HumanApprovalWorkerError::InvalidDigest);
+    }
+    let mut digest = [0_u8; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|_| HumanApprovalWorkerError::InvalidDigest)?;
+    }
+    Ok(digest)
+}
+
+fn hex(value: &[u8]) -> String {
+    value.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[derive(Debug, Error)]
+pub enum HumanApprovalWorkerError {
+    #[error("human approval persistence failed")]
+    Database(#[from] sqlx::Error),
+    #[error("human approval storage operation failed")]
+    Storage(#[from] StoreError),
+    #[error("GitHub approval observation failed")]
+    Github(#[from] GithubOutputError),
+    #[error("Discord approval operation failed")]
+    Discord(#[from] autofactum_discord_adapter::DiscordError),
+    #[error("Discord trust operation failed")]
+    Trust(#[from] autofactum_discord_adapter::TrustError),
+    #[error("workflow contract failed")]
+    Workflow(#[from] autofactum_workflow_schema::WorkflowContractError),
+    #[error("registered node contract failed")]
+    NodeContract(#[from] autofactum_workflow_schema::NodeContractError),
+    #[error("human approval encoding failed")]
+    Json(#[from] serde_json::Error),
+    #[error("human approval action digest is invalid")]
+    InvalidDigest,
+    #[error("stored human approval digest is invalid")]
+    InvalidStoredDigest,
+    #[error("Discord approval scope is missing")]
+    MissingDiscordScope,
+    #[error("only one terminal human approval is supported")]
+    UnsupportedApprovalCount,
+    #[error("persisted human approval subject conflicts")]
+    SubjectConflict,
+    #[error("human approval state transition conflicted")]
+    StateConflict,
+    #[error("Discord approval delivery conflicted")]
+    DeliveryConflict,
+    #[error("Discord approval delivery receipt is missing")]
+    MissingDeliveryReceipt,
+    #[error("Discord approval watch conflicted")]
+    WatchConflict,
+    #[error("Discord approval delivery outcome is uncertain")]
+    UnresolvedDelivery,
+    #[error("Discord approval decision is invalid")]
+    InvalidDecision,
+    #[error("pull request identity is invalid")]
+    InvalidPullRequest,
+}
+
+impl HumanApprovalWorkerError {
+    pub fn safe_message(&self) -> &'static str {
+        match self {
+            Self::Database(_) | Self::Storage(_) => "human approval persistence failed",
+            Self::Github(_) => "GitHub approval observation failed",
+            Self::Discord(_) | Self::Trust(_) => "Discord approval operation failed",
+            Self::Workflow(_) | Self::NodeContract(_) | Self::Json(_) => {
+                "human approval configuration is invalid"
+            }
+            Self::InvalidDigest | Self::InvalidStoredDigest => "human approval digest is invalid",
+            Self::MissingDiscordScope => "Discord approval scope is missing",
+            Self::UnsupportedApprovalCount => "approval count is unsupported",
+            Self::SubjectConflict => "human approval subject conflicted",
+            Self::StateConflict => "human approval state conflicted",
+            Self::DeliveryConflict | Self::MissingDeliveryReceipt => {
+                "Discord approval delivery conflicted"
+            }
+            Self::WatchConflict => "Discord approval watch conflicted",
+            Self::UnresolvedDelivery => "Discord approval delivery outcome is uncertain",
+            Self::InvalidDecision => "Discord approval decision is invalid",
+            Self::InvalidPullRequest => "pull request identity is invalid",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use autofactum_discord_adapter::{
+        ConfigureDiscordConnection, DiscordCredential, DiscordReactionUser, MessageReceipt,
+        ReactionPollOutcome, VerifiedDiscordApplication, VerifiedDiscordHuman,
+    };
+    use autofactum_domain::{BlueprintVersionId, RunStatus};
+    use autofactum_github_adapter::{GithubToken, PullRequestApprovalObservation};
+    use autofactum_storage::{NewBlueprintVersion, NewRun};
+    use autofactum_workflow_schema::WorkflowSource;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct TestDiscord {
+        sends: Arc<AtomicUsize>,
+        decision_emoji: &'static str,
+    }
+
+    impl DiscordControlPort for TestDiscord {
+        async fn verify_credential(
+            &self,
+            _: &DiscordCredential,
+        ) -> Result<VerifiedDiscordApplication, autofactum_discord_adapter::DiscordError> {
+            Ok(VerifiedDiscordApplication {
+                application_id: "42".into(),
+                public_key: [7; 32],
+            })
+        }
+
+        async fn verify_destination(
+            &self,
+            _: &DiscordCredential,
+            _: &MessageDestination,
+        ) -> Result<(), autofactum_discord_adapter::DiscordError> {
+            Ok(())
+        }
+    }
+
+    impl MessageDeliveryPort for TestDiscord {
+        async fn send_message(
+            &self,
+            _: &DiscordCredential,
+            _: &SendMessageRequest,
+        ) -> Result<MessageReceipt, autofactum_discord_adapter::DiscordError> {
+            let sequence = self.sends.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(MessageReceipt {
+                provider: "discord",
+                provider_message_id: (1000 + sequence).to_string(),
+            })
+        }
+    }
+
+    impl DiscordReactionPort for TestDiscord {
+        async fn verify_human(
+            &self,
+            _: &DiscordCredential,
+            _: &str,
+            user_id: &str,
+        ) -> Result<VerifiedDiscordHuman, autofactum_discord_adapter::TrustError> {
+            Ok(VerifiedDiscordHuman {
+                user_id: user_id.into(),
+                provenance: "discord.guild-member.v10",
+            })
+        }
+
+        async fn verify_message(
+            &self,
+            _: &DiscordCredential,
+            _: &str,
+            _: &str,
+        ) -> Result<(), autofactum_discord_adapter::TrustError> {
+            Ok(())
+        }
+
+        async fn seed_decision_reactions(
+            &self,
+            _: &DiscordCredential,
+            _: &str,
+            _: &str,
+        ) -> Result<(), autofactum_discord_adapter::TrustError> {
+            Ok(())
+        }
+
+        async fn reaction_users(
+            &self,
+            _: &DiscordCredential,
+            _: &str,
+            _: &str,
+            emoji: &str,
+        ) -> Result<Vec<DiscordReactionUser>, autofactum_discord_adapter::TrustError> {
+            Ok(if emoji == self.decision_emoji {
+                vec![DiscordReactionUser {
+                    user_id: "123".into(),
+                    bot: false,
+                    system: false,
+                }]
+            } else {
+                Vec::new()
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestGithub {
+        author_login: String,
+        author_account_type: String,
+        satisfied: bool,
+        reason: String,
+    }
+
+    impl TestGithub {
+        fn bot_author() -> Self {
+            Self {
+                author_login: "autofactum[bot]".into(),
+                author_account_type: "Bot".into(),
+                satisfied: true,
+                reason: "approved".into(),
+            }
+        }
+    }
+
+    impl GithubPullRequestReviewApi for TestGithub {
+        async fn observe_pull_request_approval(
+            &self,
+            _: &GithubToken,
+            _: &str,
+            _: u64,
+            expected_head_sha: &str,
+            _: &PullRequestApprovalPolicy,
+        ) -> Result<PullRequestApprovalObservation, GithubOutputError> {
+            Ok(PullRequestApprovalObservation {
+                current_head_sha: expected_head_sha.into(),
+                author_login: self.author_login.clone(),
+                author_account_type: self.author_account_type.clone(),
+                state: "open".into(),
+                draft: false,
+                approvals: 0,
+                changes_requested: false,
+                checks_passed: true,
+                satisfied: self.satisfied,
+                reason: self.reason.clone(),
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestCredentials;
+
+    impl GithubCredentialProvider for TestCredentials {
+        async fn resolve(&self, _: &str) -> Result<GithubToken, GithubOutputError> {
+            Ok(GithubToken::new("runtime-test-token".into()))
+        }
+    }
+
+    fn bundle() -> WorkflowBundle {
+        WorkflowBundle::parse(
+            &format!(
+                r#"
+apiVersion: autofactum.dev/v1alpha1
+kind: Workflow
+metadata: {{name: approval-test}}
+spec:
+  inputs: {{}}
+  nodes:
+    - id: approve
+      machine: gate.human-approval
+      with:
+        contractVersion: autofactum.dev/v1alpha1
+        policyVersion: operator/v1
+        adapters: [discord]
+        requiredApprovals: 1
+        actionSha256: '{}'
+        repository: example/project
+        pullRequestNumber: 42
+        expectedHeadSha: '{}'
+        discord:
+          connection: production
+          guildId: '456'
+          channelId: '789'
+      output:
+        schema:
+          inline: {{type: object}}
+"#,
+                "ab".repeat(32),
+                "cd".repeat(20)
+            ),
+            BTreeMap::new(),
+            WorkflowSource {
+                repository: "example/workflows".into(),
+                commit: "c".repeat(40),
+                path: "workflows/approval.yaml".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    async fn create_running_gate_run(
+        repository: &PgRunRepository,
+        bundle: &WorkflowBundle,
+    ) -> RunId {
+        let blueprint_id = BlueprintVersionId::new();
+        let run_id = RunId::new();
+        repository
+            .insert_blueprint_version(&NewBlueprintVersion {
+                id: blueprint_id,
+                name: "approval-test".into(),
+                version: format!("{}-{}", bundle.source.commit, run_id.into_uuid()),
+                definition: serde_json::to_value(bundle).unwrap(),
+                content_sha256: Sha256::digest(run_id.into_uuid().as_bytes()).into(),
+            })
+            .await
+            .unwrap();
+        repository
+            .create_run(&NewRun {
+                id: run_id,
+                blueprint_version_id: blueprint_id,
+                input: json!({}),
+                input_sha256: Sha256::digest(b"{}").into(),
+            })
+            .await
+            .unwrap();
+        repository
+            .initialize_nodes(run_id, &["approve".into()])
+            .await
+            .unwrap();
+        repository
+            .transition_run(
+                run_id,
+                1,
+                RunStatus::Pending,
+                RunStatus::Running,
+                "run.started",
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        run_id
+    }
+
+    struct PreparedGate {
+        repository: PgRunRepository,
+        pool: PgPool,
+        directory: tempfile::TempDir,
+        discord: TestDiscord,
+        reactions: DiscordReactionService<TestDiscord>,
+        github: TestGithub,
+        run_id: RunId,
+        human_id: Uuid,
+    }
+
+    impl PreparedGate {
+        fn worker(&self) -> HumanApprovalWorker<TestDiscord, TestGithub, TestCredentials> {
+            HumanApprovalWorker::new(
+                self.repository.clone(),
+                self.pool.clone(),
+                self.discord.clone(),
+                self.directory.path().into(),
+                self.github.clone(),
+                TestCredentials,
+            )
+        }
+    }
+
+    async fn prepare_gate(pool: PgPool, github: TestGithub, emoji: &'static str) -> PreparedGate {
+        let repository = PgRunRepository::new(pool.clone());
+        let run_id = create_running_gate_run(&repository, &bundle()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let discord = TestDiscord {
+            sends: Arc::new(AtomicUsize::new(0)),
+            decision_emoji: emoji,
+        };
+        DiscordConnectionService::new(pool.clone(), discord.clone(), directory.path().into())
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: "generated-at-runtime".into(),
+                    destinations: vec![MessageDestination {
+                        guild_id: "456".into(),
+                        channel_id: "789".into(),
+                        thread_id: None,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        let reactions =
+            DiscordReactionService::new(pool.clone(), discord.clone(), directory.path().into());
+        let human_id = reactions.create_human("Operator").await.unwrap();
+        reactions
+            .link(human_id, "production", "456", "123")
+            .await
+            .unwrap();
+        let prepared = PreparedGate {
+            repository,
+            pool,
+            directory,
+            discord,
+            reactions,
+            github,
+            run_id,
+            human_id,
+        };
+        let worker = prepared.worker();
+        assert_eq!(
+            worker.tick().await.unwrap(),
+            HumanApprovalTickOutcome::Advanced
+        );
+        assert_eq!(
+            worker.tick().await.unwrap(),
+            HumanApprovalTickOutcome::Advanced
+        );
+        assert_eq!(
+            worker.tick().await.unwrap(),
+            HumanApprovalTickOutcome::Advanced
+        );
+        prepared
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn trusted_discord_gate_resumes_once_across_restart(pool: PgPool) {
+        let repository = PgRunRepository::new(pool.clone());
+        let bundle = bundle();
+        let run_id = create_running_gate_run(&repository, &bundle).await;
+
+        let directory = tempfile::tempdir().unwrap();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let discord = TestDiscord {
+            sends: sends.clone(),
+            decision_emoji: APPROVE,
+        };
+        DiscordConnectionService::new(pool.clone(), discord.clone(), directory.path().into())
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: "generated-at-runtime".into(),
+                    destinations: vec![MessageDestination {
+                        guild_id: "456".into(),
+                        channel_id: "789".into(),
+                        thread_id: None,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        let reactions =
+            DiscordReactionService::new(pool.clone(), discord.clone(), directory.path().into());
+        let human = reactions.create_human("Operator").await.unwrap();
+        reactions
+            .link(human, "production", "456", "123")
+            .await
+            .unwrap();
+        let worker = HumanApprovalWorker::new(
+            repository.clone(),
+            pool.clone(),
+            discord.clone(),
+            directory.path().into(),
+            TestGithub::bot_author(),
+            TestCredentials,
+        );
+
+        assert_eq!(
+            worker.tick().await.unwrap(),
+            HumanApprovalTickOutcome::Advanced
+        );
+        assert_eq!(
+            worker.tick().await.unwrap(),
+            HumanApprovalTickOutcome::Advanced
+        );
+        assert_eq!(
+            worker.tick().await.unwrap(),
+            HumanApprovalTickOutcome::Advanced
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            reactions.poll_once().await.unwrap(),
+            ReactionPollOutcome::Advanced
+        );
+
+        let restarted = HumanApprovalWorker::new(
+            repository.clone(),
+            pool.clone(),
+            discord,
+            directory.path().into(),
+            TestGithub::bot_author(),
+            TestCredentials,
+        );
+        assert_eq!(
+            restarted.tick().await.unwrap(),
+            HumanApprovalTickOutcome::Advanced
+        );
+        assert_eq!(
+            restarted.tick().await.unwrap(),
+            HumanApprovalTickOutcome::Idle
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            repository.load_run(run_id).await.unwrap().status,
+            RunStatus::Running
+        );
+        assert_eq!(
+            repository.load_node_executions(run_id).await.unwrap()[0].status,
+            NodeExecutionStatus::Succeeded
+        );
+        let attestations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM approval_attestations WHERE run_id = $1 AND node_id = 'approve'",
+        )
+        .bind(run_id.into_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attestations, 1);
+        let events = repository.load_events(run_id).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "human_approval.satisfied")
+                .count(),
+            1
+        );
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn stale_head_leaves_gate_waiting_without_attestation(pool: PgPool) {
+        let prepared = prepare_gate(
+            pool,
+            TestGithub {
+                author_login: "autofactum[bot]".into(),
+                author_account_type: "Bot".into(),
+                satisfied: false,
+                reason: "head_sha_mismatch".into(),
+            },
+            APPROVE,
+        )
+        .await;
+        assert_eq!(
+            prepared.reactions.poll_once().await.unwrap(),
+            ReactionPollOutcome::Advanced
+        );
+        assert_eq!(
+            prepared.worker().tick().await.unwrap(),
+            HumanApprovalTickOutcome::Advanced
+        );
+        assert_eq!(
+            prepared
+                .repository
+                .load_run(prepared.run_id)
+                .await
+                .unwrap()
+                .status,
+            RunStatus::AwaitingApproval
+        );
+        let mismatch: Option<String> = sqlx::query_scalar(
+            "SELECT last_mismatch_reason FROM human_approval_gates
+             WHERE run_id = $1 AND node_id = 'approve'",
+        )
+        .bind(prepared.run_id.into_uuid())
+        .fetch_one(&prepared.pool)
+        .await
+        .unwrap();
+        assert_eq!(mismatch.as_deref(), Some("head_sha_mismatch"));
+        let attestations: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM approval_attestations WHERE run_id = $1")
+                .bind(prepared.run_id.into_uuid())
+                .fetch_one(&prepared.pool)
+                .await
+                .unwrap();
+        assert_eq!(attestations, 0);
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn verified_pull_request_author_cannot_self_approve(pool: PgPool) {
+        let prepared = prepare_gate(
+            pool,
+            TestGithub {
+                author_login: "human-author".into(),
+                author_account_type: "User".into(),
+                satisfied: true,
+                reason: "approved".into(),
+            },
+            APPROVE,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO provider_identity_links
+                (provider, provider_subject, human_identity_id, connection_id, guild_id,
+                 lifecycle_state, verification_provenance, verified_at)
+             VALUES ('github', 'human-author', $1, 'github-app', '1',
+                     'active', 'github.user.v1', now())",
+        )
+        .bind(prepared.human_id)
+        .execute(&prepared.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            prepared.reactions.poll_once().await.unwrap(),
+            ReactionPollOutcome::Advanced
+        );
+        assert_eq!(
+            prepared.worker().tick().await.unwrap(),
+            HumanApprovalTickOutcome::Advanced
+        );
+        let mismatch: Option<String> = sqlx::query_scalar(
+            "SELECT last_mismatch_reason FROM human_approval_gates
+             WHERE run_id = $1 AND node_id = 'approve'",
+        )
+        .bind(prepared.run_id.into_uuid())
+        .fetch_one(&prepared.pool)
+        .await
+        .unwrap();
+        assert_eq!(mismatch.as_deref(), Some("pull_request_author"));
+        assert_eq!(
+            prepared
+                .repository
+                .load_run(prepared.run_id)
+                .await
+                .unwrap()
+                .status,
+            RunStatus::AwaitingApproval
+        );
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn trusted_rejection_fails_gate_and_run_once(pool: PgPool) {
+        let prepared = prepare_gate(pool, TestGithub::bot_author(), REJECT).await;
+        assert_eq!(
+            prepared.reactions.poll_once().await.unwrap(),
+            ReactionPollOutcome::Advanced
+        );
+        assert_eq!(
+            prepared.worker().tick().await.unwrap(),
+            HumanApprovalTickOutcome::Advanced
+        );
+        assert_eq!(
+            prepared
+                .repository
+                .load_run(prepared.run_id)
+                .await
+                .unwrap()
+                .status,
+            RunStatus::Failed
+        );
+        assert_eq!(
+            prepared
+                .repository
+                .load_node_executions(prepared.run_id)
+                .await
+                .unwrap()[0]
+                .status,
+            NodeExecutionStatus::Failed
+        );
+        let decision: String = sqlx::query_scalar(
+            "SELECT decision FROM approval_attestations
+             WHERE run_id = $1 AND node_id = 'approve'",
+        )
+        .bind(prepared.run_id.into_uuid())
+        .fetch_one(&prepared.pool)
+        .await
+        .unwrap();
+        assert_eq!(decision, "reject");
+        assert_eq!(
+            prepared.worker().tick().await.unwrap(),
+            HumanApprovalTickOutcome::Idle
+        );
+    }
+
+    #[test]
+    fn message_contains_only_exact_non_secret_subject_fields() {
+        let message = approval_message(
+            Uuid::nil(),
+            "approve-release",
+            "release/v2",
+            &"a".repeat(64),
+            &"b".repeat(64),
+            Some("example/project"),
+            Some(42),
+            Some(&"c".repeat(40)),
+        );
+        assert!(message.contains("approve-release"));
+        assert!(message.contains("example/project#42"));
+        assert!(message.contains(APPROVE));
+        assert!(message.contains(REJECT));
+        assert!(!message.to_ascii_lowercase().contains("authorization"));
+        assert!(!message.to_ascii_lowercase().contains("token"));
+    }
+
+    #[test]
+    fn digest_parser_requires_exact_sha256() {
+        assert_eq!(parse_digest(&"ab".repeat(32)).unwrap(), [0xab; 32]);
+        assert!(parse_digest("abc").is_err());
+        assert!(parse_digest(&"zz".repeat(32)).is_err());
+    }
+}

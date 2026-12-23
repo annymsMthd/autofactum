@@ -25,7 +25,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -518,6 +518,53 @@ async fn list_approvals(State(state): State<ApiState>) -> Result<Json<Value>, Ap
         .repository
         .list_waiting_pull_request_approval_gates()
         .await?;
+    let discord_human_gates = sqlx::query(
+        "SELECT g.run_id, g.node_id, g.status, g.policy_version,
+                encode(g.subject_sha256, 'hex') AS subject_sha256,
+                encode(g.action_sha256, 'hex') AS action_sha256,
+                g.repository, g.pull_request_number, g.expected_head_sha,
+                g.last_mismatch_reason, d.provider_message_id,
+                w.status AS watch_status, w.last_outcome,
+                a.decision, a.decided_at::text AS decided_at,
+                a.human_identity_id, a.provider_subject,
+                a.source_connection_id, a.source_tenant_id,
+                a.provider_interaction_id
+         FROM human_approval_gates g
+         LEFT JOIN provider_deliveries d ON d.id = g.delivery_id
+         LEFT JOIN discord_reaction_watches w ON w.id = g.reaction_watch_id
+         LEFT JOIN approval_attestations a
+           ON a.run_id = g.run_id AND a.node_id = g.node_id
+         WHERE g.discord_connection_id IS NOT NULL
+         ORDER BY g.created_at DESC, g.run_id, g.node_id LIMIT 50",
+    )
+    .fetch_all(&state.pool)
+    .await?
+    .into_iter()
+    .map(|row| -> Result<Value, sqlx::Error> {
+        Ok(json!({
+            "run_id": row.try_get::<Uuid, _>("run_id")?,
+            "node_id": row.try_get::<String, _>("node_id")?,
+            "status": row.try_get::<String, _>("status")?,
+            "policy_version": row.try_get::<String, _>("policy_version")?,
+            "subject_sha256": row.try_get::<String, _>("subject_sha256")?,
+            "action_sha256": row.try_get::<Option<String>, _>("action_sha256")?,
+            "repository": row.try_get::<Option<String>, _>("repository")?,
+            "pull_request_number": row.try_get::<Option<i64>, _>("pull_request_number")?,
+            "expected_head_sha": row.try_get::<Option<String>, _>("expected_head_sha")?,
+            "last_mismatch_reason": row.try_get::<Option<String>, _>("last_mismatch_reason")?,
+            "provider_message_id": row.try_get::<Option<String>, _>("provider_message_id")?,
+            "watch_status": row.try_get::<Option<String>, _>("watch_status")?,
+            "watch_outcome": row.try_get::<Option<String>, _>("last_outcome")?,
+            "decision": row.try_get::<Option<String>, _>("decision")?,
+            "decided_at": row.try_get::<Option<String>, _>("decided_at")?,
+            "human_identity_id": row.try_get::<Option<Uuid>, _>("human_identity_id")?,
+            "provider_subject": row.try_get::<Option<String>, _>("provider_subject")?,
+            "source_connection_id": row.try_get::<Option<String>, _>("source_connection_id")?,
+            "source_tenant_id": row.try_get::<Option<String>, _>("source_tenant_id")?,
+            "provider_interaction_id": row.try_get::<Option<String>, _>("provider_interaction_id")?,
+        }))
+    })
+    .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(json!({
         "approvals": approvals.into_iter().map(|approval| json!({
             "run_id": approval.run_id,
@@ -525,6 +572,7 @@ async fn list_approvals(State(state): State<ApiState>) -> Result<Json<Value>, Ap
             "policy": approval.policy,
             "action_sha256": hex_digest(&approval.action_sha256),
         })).collect::<Vec<_>>(),
+        "discord_human_gates": discord_human_gates,
         "pull_request_gates": pull_request_gates.into_iter().map(|gate| json!({
             "run_id": gate.run_id,
             "node_id": gate.node_id,
@@ -762,6 +810,9 @@ mod tests {
                 .contains("data.pull_request_gates.forEach")
                 && std::str::from_utf8(&factory_floor_body)
                     .unwrap()
+                    .contains("(data.discord_human_gates || []).forEach")
+                && std::str::from_utf8(&factory_floor_body)
+                    .unwrap()
                     .contains("GitHub PR review")
         );
 
@@ -919,6 +970,7 @@ mod tests {
             .await
             .unwrap();
         let approvals = response_json(approvals).await;
+        assert_eq!(approvals["discord_human_gates"], json!([]));
         let approval = &approvals["approvals"][0];
         let node_id = approval["node_id"].as_str().unwrap();
         let digest = approval["action_sha256"].as_str().unwrap();

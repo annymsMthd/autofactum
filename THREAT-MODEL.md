@@ -52,3 +52,7 @@ Apply quotas, concurrency limits, timeouts, retry budgets, token/cost budgets, a
 ## Explicit first-milestone restrictions
 
 Fixture adapters only; no production credentials; no arbitrary network egress; no real pull-request creation; approval gates are simulated and visibly labeled.
+
+### Chat identity substitution and stale reaction approval
+
+Discord display names, message content, workflow fields, and inbound sender metadata are not identity authority. A decision requires provider-fetched immutable user identity, a non-bot/non-system account, and a durable active link scoped to the configured connection and guild. The gate binds one exact message and canonical subject digest, consumes each provider interaction once, and revalidates the live pull-request head and author eligibility before creating an attestation. Revocation, stale heads, self-approval, uncertain delivery receipts, and conflicting state fail closed without resending or advancing the run.

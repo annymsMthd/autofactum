@@ -132,6 +132,8 @@ pub struct PullRequestApprovalPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestApprovalObservation {
     pub current_head_sha: String,
+    pub author_login: String,
+    pub author_account_type: String,
     pub state: String,
     pub draft: bool,
     pub approvals: u32,
@@ -676,6 +678,8 @@ fn evaluate_pull_request_approval(
     };
     PullRequestApprovalObservation {
         current_head_sha: pull.head.sha,
+        author_login: pull.user.login,
+        author_account_type: pull.user.account_type,
         state: pull.state,
         draft: pull.draft,
         approvals,
@@ -691,6 +695,7 @@ struct PullRequestStateResponse {
     state: String,
     draft: bool,
     head: PullRequestHeadResponse,
+    user: GithubUserResponse,
 }
 
 #[derive(Debug, Deserialize)]
@@ -709,6 +714,8 @@ struct PullRequestReviewResponse {
 #[derive(Debug, Deserialize)]
 struct GithubUserResponse {
     login: String,
+    #[serde(rename = "type")]
+    account_type: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -800,6 +807,10 @@ mod tests {
             state: state.into(),
             draft,
             head: PullRequestHeadResponse { sha: head.into() },
+            user: GithubUserResponse {
+                login: "author".into(),
+                account_type: "User".into(),
+            },
         }
     }
 
@@ -810,6 +821,7 @@ mod tests {
             commit_id: Some(commit_id.into()),
             user: GithubUserResponse {
                 login: "reviewer".into(),
+                account_type: "User".into(),
             },
         }
     }
