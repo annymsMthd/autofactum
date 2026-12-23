@@ -304,6 +304,16 @@ impl IntoResponse for DiscordApiError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn management_page_uses_api_field_names_and_handles_text_errors() {
+        let page = include_str!("../assets/discord.html");
+        assert!(page.contains("['guildId','Guild ID']"));
+        assert!(page.contains("['channelId','Channel ID']"));
+        assert!(page.contains("['threadId','Thread ID (optional)']"));
+        assert!(page.contains("response.text()"));
+        assert!(!page.contains("['guild_id','Guild ID']"));
+    }
+
     #[sqlx::test(migrations = "../storage/migrations")]
     async fn disconnected_tombstone_is_distinct_from_never_configured(pool: PgPool) {
         let directory = tempfile::tempdir().unwrap();
