@@ -63,6 +63,7 @@ pub enum RunStatus {
     Pending,
     Running,
     AwaitingApproval,
+    WaitingForPullRequestApproval,
     Succeeded,
     Failed,
     Cancelled,
@@ -75,6 +76,7 @@ impl RunStatus {
             Self::Pending => "pending",
             Self::Running => "running",
             Self::AwaitingApproval => "awaiting_approval",
+            Self::WaitingForPullRequestApproval => "waiting_for_pull_request_approval",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -95,9 +97,16 @@ impl RunStatus {
                 Self::Running | Self::Failed | Self::Cancelled
             ) | (
                 Self::Running,
-                Self::AwaitingApproval | Self::Succeeded | Self::Failed | Self::Cancelled
+                Self::AwaitingApproval
+                    | Self::WaitingForPullRequestApproval
+                    | Self::Succeeded
+                    | Self::Failed
+                    | Self::Cancelled
             ) | (
                 Self::AwaitingApproval,
+                Self::Running | Self::Failed | Self::Cancelled
+            ) | (
+                Self::WaitingForPullRequestApproval,
                 Self::Running | Self::Failed | Self::Cancelled
             )
         )
@@ -112,6 +121,7 @@ impl TryFrom<&str> for RunStatus {
             "pending" => Ok(Self::Pending),
             "running" => Ok(Self::Running),
             "awaiting_approval" => Ok(Self::AwaitingApproval),
+            "waiting_for_pull_request_approval" => Ok(Self::WaitingForPullRequestApproval),
             "succeeded" => Ok(Self::Succeeded),
             "failed" => Ok(Self::Failed),
             "cancelled" => Ok(Self::Cancelled),
@@ -141,6 +151,7 @@ mod tests {
         assert!(RunStatus::Failed.is_terminal());
         assert!(RunStatus::Cancelled.is_terminal());
         assert!(!RunStatus::AwaitingApproval.is_terminal());
+        assert!(!RunStatus::WaitingForPullRequestApproval.is_terminal());
     }
 
     #[test]
@@ -148,6 +159,8 @@ mod tests {
         assert!(RunStatus::Pending.can_transition_to(RunStatus::Running));
         assert!(RunStatus::Running.can_transition_to(RunStatus::AwaitingApproval));
         assert!(RunStatus::AwaitingApproval.can_transition_to(RunStatus::Running));
+        assert!(RunStatus::Running.can_transition_to(RunStatus::WaitingForPullRequestApproval));
+        assert!(RunStatus::WaitingForPullRequestApproval.can_transition_to(RunStatus::Running));
         assert!(RunStatus::Running.can_transition_to(RunStatus::Succeeded));
         assert!(!RunStatus::Pending.can_transition_to(RunStatus::Succeeded));
         assert!(!RunStatus::Succeeded.can_transition_to(RunStatus::Running));

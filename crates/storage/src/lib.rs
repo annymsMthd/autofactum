@@ -41,6 +41,35 @@ pub struct PendingApprovalRecord {
     pub action_sha256: [u8; 32],
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PullRequestApprovalGateRecord {
+    pub run_id: RunId,
+    pub node_id: String,
+    pub repository: String,
+    pub pull_request_number: i64,
+    pub pull_request_url: String,
+    pub expected_head_sha: String,
+    pub required_approvals: i32,
+    pub require_status_checks: bool,
+    pub allow_draft: bool,
+    pub last_observation: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPullRequestApprovalGate {
+    pub run_id: RunId,
+    pub node_id: String,
+    pub repository: String,
+    pub pull_request_number: i64,
+    pub pull_request_url: String,
+    pub expected_head_sha: String,
+    pub required_approvals: i32,
+    pub require_status_checks: bool,
+    pub allow_draft: bool,
+    pub output: Value,
+    pub output_schema_sha256: [u8; 32],
+}
+
 #[derive(Debug, Clone)]
 pub struct NewExternalWorkItem {
     pub id: Uuid,
@@ -131,6 +160,7 @@ pub enum NodeExecutionStatus {
     Pending,
     Running,
     AwaitingApproval,
+    WaitingForPullRequestApproval,
     Succeeded,
     Failed,
 }
@@ -142,6 +172,7 @@ impl NodeExecutionStatus {
             Self::Pending => "pending",
             Self::Running => "running",
             Self::AwaitingApproval => "awaiting_approval",
+            Self::WaitingForPullRequestApproval => "waiting_for_pull_request_approval",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
         }
@@ -156,6 +187,7 @@ impl TryFrom<&str> for NodeExecutionStatus {
             "pending" => Ok(Self::Pending),
             "running" => Ok(Self::Running),
             "awaiting_approval" => Ok(Self::AwaitingApproval),
+            "waiting_for_pull_request_approval" => Ok(Self::WaitingForPullRequestApproval),
             "succeeded" => Ok(Self::Succeeded),
             "failed" => Ok(Self::Failed),
             _ => Err(value.to_owned()),
@@ -199,6 +231,8 @@ pub enum StoreError {
     InvalidNodeStatus(String),
     #[error("pending approval not found or action digest did not match")]
     ApprovalMismatch,
+    #[error("pull request approval gate state transition conflicted")]
+    PullRequestApprovalGateConflict,
     #[error("external work item is already mapped to another run")]
     ExternalWorkItemConflict,
     #[error("provider operation conflicts with an existing action digest")]
@@ -329,6 +363,219 @@ impl PgRunRepository {
                 })
             })
             .collect()
+    }
+
+    pub async fn list_waiting_pull_request_approval_gates(
+        &self,
+    ) -> Result<Vec<PullRequestApprovalGateRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT run_id, node_id, repository, pull_request_number, pull_request_url,
+                    expected_head_sha, required_approvals, require_status_checks, allow_draft,
+                    last_observation
+             FROM pull_request_approval_gates
+             WHERE status = 'waiting'
+             ORDER BY created_at, run_id, node_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(|row| {
+                Ok(PullRequestApprovalGateRecord {
+                    run_id: RunId::from_uuid(row.try_get("run_id")?),
+                    node_id: row.try_get("node_id")?,
+                    repository: row.try_get("repository")?,
+                    pull_request_number: row.try_get("pull_request_number")?,
+                    pull_request_url: row.try_get("pull_request_url")?,
+                    expected_head_sha: row.try_get("expected_head_sha")?,
+                    required_approvals: row.try_get("required_approvals")?,
+                    require_status_checks: row.try_get("require_status_checks")?,
+                    allow_draft: row.try_get("allow_draft")?,
+                    last_observation: row.try_get("last_observation")?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn begin_pull_request_approval(
+        &self,
+        gate: &NewPullRequestApprovalGate,
+    ) -> Result<RunRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO pull_request_approval_gates
+                (run_id, node_id, repository, pull_request_number, pull_request_url,
+                 expected_head_sha, required_approvals, require_status_checks, allow_draft)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (run_id, node_id) DO NOTHING
+             RETURNING run_id",
+        )
+        .bind(gate.run_id.into_uuid())
+        .bind(&gate.node_id)
+        .bind(&gate.repository)
+        .bind(gate.pull_request_number)
+        .bind(&gate.pull_request_url)
+        .bind(&gate.expected_head_sha)
+        .bind(gate.required_approvals)
+        .bind(gate.require_status_checks)
+        .bind(gate.allow_draft)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        if inserted.is_none() {
+            transaction.commit().await?;
+            return self.load_run(gate.run_id).await;
+        }
+
+        let node_transition = sqlx::query(
+            "UPDATE node_executions
+             SET status = 'waiting_for_pull_request_approval', output = $3,
+                 output_schema_sha256 = $4, updated_at = now()
+             WHERE run_id = $1 AND node_id = $2 AND status = 'running'",
+        )
+        .bind(gate.run_id.into_uuid())
+        .bind(&gate.node_id)
+        .bind(&gate.output)
+        .bind(gate.output_schema_sha256.as_slice())
+        .execute(&mut *transaction)
+        .await?;
+        if node_transition.rows_affected() != 1 {
+            return Err(StoreError::PullRequestApprovalGateConflict);
+        }
+
+        let run_transition = sqlx::query(
+            "UPDATE workflow_runs
+             SET status = 'waiting_for_pull_request_approval', revision = revision + 1,
+                 updated_at = now()
+             WHERE id = $1 AND status = 'running'",
+        )
+        .bind(gate.run_id.into_uuid())
+        .execute(&mut *transaction)
+        .await?;
+        if run_transition.rows_affected() != 1 {
+            return Err(StoreError::PullRequestApprovalGateConflict);
+        }
+
+        let sequence = allocate_event_sequence(&mut transaction, gate.run_id).await?;
+        insert_event(
+            &mut transaction,
+            gate.run_id,
+            sequence,
+            "pull_request_approval.requested",
+            &serde_json::json!({
+                "node_id": gate.node_id,
+                "repository": gate.repository,
+                "pull_request_number": gate.pull_request_number,
+                "pull_request_url": gate.pull_request_url,
+                "expected_head_sha": gate.expected_head_sha,
+                "required_approvals": gate.required_approvals,
+                "require_status_checks": gate.require_status_checks,
+                "allow_draft": gate.allow_draft,
+            }),
+        )
+        .await?;
+        transaction.commit().await?;
+        self.load_run(gate.run_id).await
+    }
+
+    pub async fn record_pull_request_approval_observation(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        observation: &Value,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE pull_request_approval_gates
+             SET last_observation = $3, updated_at = now()
+             WHERE run_id = $1 AND node_id = $2 AND status = 'waiting'",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(observation)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn satisfy_pull_request_approval(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        observation: &Value,
+    ) -> Result<RunRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let gate = sqlx::query(
+            "UPDATE pull_request_approval_gates
+             SET status = 'satisfied', last_observation = $3, satisfied_at = now(),
+                 updated_at = now()
+             WHERE run_id = $1 AND node_id = $2 AND status = 'waiting'
+             RETURNING pull_request_url, expected_head_sha",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(observation)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        if gate.is_none() {
+            transaction.commit().await?;
+            return self.load_run(run_id).await;
+        }
+
+        let node = sqlx::query(
+            "UPDATE node_executions
+             SET status = 'succeeded', updated_at = now()
+             WHERE run_id = $1 AND node_id = $2
+               AND status = 'waiting_for_pull_request_approval'
+             RETURNING output, output_schema_sha256, runtime_sha256",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+
+        let run_transition = sqlx::query(
+            "UPDATE workflow_runs
+             SET status = 'running', revision = revision + 1, updated_at = now()
+             WHERE id = $1 AND status = 'waiting_for_pull_request_approval'",
+        )
+        .bind(run_id.into_uuid())
+        .execute(&mut *transaction)
+        .await?;
+        if run_transition.rows_affected() != 1 {
+            return Err(StoreError::PullRequestApprovalGateConflict);
+        }
+
+        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        insert_event(
+            &mut transaction,
+            run_id,
+            sequence,
+            "pull_request_approval.satisfied",
+            &serde_json::json!({"node_id": node_id, "observation": observation}),
+        )
+        .await?;
+
+        let output: Value = node.try_get("output")?;
+        let output_schema_sha256: Option<Vec<u8>> = node.try_get("output_schema_sha256")?;
+        let runtime_sha256: Option<Vec<u8>> = node.try_get("runtime_sha256")?;
+        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        insert_event(
+            &mut transaction,
+            run_id,
+            sequence,
+            "node.succeeded",
+            &serde_json::json!({
+                "node_id": node_id,
+                "output": output,
+                "output_schema_sha256": output_schema_sha256.map(hex_bytes),
+                "runtime_sha256": runtime_sha256.map(hex_bytes),
+            }),
+        )
+        .await?;
+
+        transaction.commit().await?;
+        self.load_run(run_id).await
     }
 
     pub async fn import_external_work_item(
@@ -587,7 +834,7 @@ impl PgRunRepository {
         let rows = sqlx::query(
             "SELECT id, blueprint_version_id, status, input, input_sha256, revision
              FROM workflow_runs
-             WHERE status IN ('pending', 'running', 'awaiting_approval')
+             WHERE status IN ('pending', 'running', 'awaiting_approval', 'waiting_for_pull_request_approval')
              ORDER BY created_at, id
              LIMIT $1",
         )
@@ -1437,7 +1684,15 @@ fn decode_run(row: sqlx::postgres::PgRow) -> Result<RunRecord, StoreError> {
 }
 
 fn hex_digest(digest: &[u8; 32]) -> String {
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex_bytes(digest)
+}
+
+fn hex_bytes(digest: impl AsRef<[u8]>) -> String {
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1451,7 +1706,7 @@ mod tests {
     #[test]
     fn embeds_all_migrations() {
         let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     #[sqlx::test(migrations = "./migrations")]

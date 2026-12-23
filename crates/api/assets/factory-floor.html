@@ -36,7 +36,7 @@
     .id { font-family: ui-monospace, monospace; font-size: .72rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
     .badge { font-size: .68rem; border-radius: 999px; padding: .22rem .5rem; background: #233241; white-space: nowrap; }
     .succeeded { color: var(--ok); }
-    .awaiting_approval { color: var(--warn); }
+    .awaiting_approval, .waiting_for_pull_request_approval { color: var(--warn); }
     .failed { color: var(--bad); }
     .event { border-left: 2px solid var(--line); padding: .15rem 0 1rem 1rem; margin-left: .4rem; }
     .event strong { font-size: .83rem; }
@@ -179,10 +179,30 @@
     async function loadApprovals() {
       const data = await api('/v1/approvals');
       approvals.replaceChildren();
-      if (!data.approvals.length) {
+      if (!data.approvals.length && !data.pull_request_gates.length) {
         approvals.append(el('div', 'empty', 'No pending approvals.'));
         return;
       }
+      data.pull_request_gates.forEach(gate => {
+        const card = el('div', 'approval');
+        const row = el('div', 'row');
+        row.append(el('strong', '', gate.node_id), el('span', 'badge waiting_for_pull_request_approval', 'GitHub PR review'));
+        card.append(row);
+        const link = document.createElement('a');
+        link.href = gate.pull_request_url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = gate.repository + '#' + gate.pull_request_number;
+        card.append(link);
+        const observation = gate.observation || {};
+        card.append(el('pre', '',
+          'Run: ' + gate.run_id +
+          '\nExpected head: ' + gate.expected_head_sha +
+          '\nApprovals: ' + (observation.approvals ?? 0) + '/' + gate.required_approvals +
+          '\nChecks: ' + (gate.require_status_checks ? (observation.checks_passed ? 'passing' : 'waiting') : 'not required') +
+          '\nState: ' + (observation.reason || 'waiting for GitHub')));
+        approvals.append(card);
+      });
       data.approvals.forEach(approval => {
         const card = el('div', 'approval');
         card.append(el('div', 'row'));

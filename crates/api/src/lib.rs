@@ -498,12 +498,29 @@ async fn run_details(state: &ApiState, run_id: RunId) -> Result<Json<Value>, Api
 
 async fn list_approvals(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
     let approvals = state.repository.list_pending_approvals().await?;
+    let pull_request_gates = state
+        .repository
+        .list_waiting_pull_request_approval_gates()
+        .await?;
     Ok(Json(json!({
         "approvals": approvals.into_iter().map(|approval| json!({
             "run_id": approval.run_id,
             "node_id": approval.node_id,
             "policy": approval.policy,
             "action_sha256": hex_digest(&approval.action_sha256),
+        })).collect::<Vec<_>>(),
+        "pull_request_gates": pull_request_gates.into_iter().map(|gate| json!({
+            "run_id": gate.run_id,
+            "node_id": gate.node_id,
+            "policy": "github.pull-request-review",
+            "repository": gate.repository,
+            "pull_request_number": gate.pull_request_number,
+            "pull_request_url": gate.pull_request_url,
+            "expected_head_sha": gate.expected_head_sha,
+            "required_approvals": gate.required_approvals,
+            "require_status_checks": gate.require_status_checks,
+            "allow_draft": gate.allow_draft,
+            "observation": gate.last_observation,
         })).collect::<Vec<_>>()
     })))
 }
@@ -720,6 +737,14 @@ mod tests {
                 && std::str::from_utf8(&factory_floor_body)
                     .unwrap()
                     .contains("Automation")
+        );
+        assert!(
+            std::str::from_utf8(&factory_floor_body)
+                .unwrap()
+                .contains("data.pull_request_gates.forEach")
+                && std::str::from_utf8(&factory_floor_body)
+                    .unwrap()
+                    .contains("GitHub PR review")
         );
 
         let health = app

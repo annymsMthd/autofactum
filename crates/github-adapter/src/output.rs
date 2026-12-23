@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use autofactum_domain::RunId;
 use autofactum_storage::{PgRunRepository, StoreError};
@@ -122,6 +122,25 @@ pub struct GithubPullRequestResult {
     pub provider_request_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestApprovalPolicy {
+    pub required_approvals: u32,
+    pub require_status_checks: bool,
+    pub allow_draft: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestApprovalObservation {
+    pub current_head_sha: String,
+    pub state: String,
+    pub draft: bool,
+    pub approvals: u32,
+    pub changes_requested: bool,
+    pub checks_passed: bool,
+    pub satisfied: bool,
+    pub reason: String,
+}
+
 #[allow(async_fn_in_trait)]
 pub trait GithubWriteApi: Send + Sync {
     async fn ensure_branch(
@@ -150,6 +169,18 @@ pub trait GithubWriteApi: Send + Sync {
         token: &GithubToken,
         plan: &PullRequestPlan,
     ) -> Result<PullRequestReceipt, GithubOutputError>;
+}
+
+#[allow(async_fn_in_trait)]
+pub trait GithubPullRequestReviewApi: Send + Sync {
+    async fn observe_pull_request_approval(
+        &self,
+        token: &GithubToken,
+        repository: &str,
+        pull_request_number: u64,
+        expected_head_sha: &str,
+        policy: &PullRequestApprovalPolicy,
+    ) -> Result<PullRequestApprovalObservation, GithubOutputError>;
 }
 
 #[derive(Clone)]
@@ -188,6 +219,28 @@ impl<A: GithubWriteApi, C: GithubCredentialProvider> GovernedGithubOutput<A, C> 
             )
             .await?;
         Ok(digest)
+    }
+
+    pub async fn observe_pull_request_approval(
+        &self,
+        repository: &str,
+        pull_request_number: u64,
+        expected_head_sha: &str,
+        policy: &PullRequestApprovalPolicy,
+    ) -> Result<PullRequestApprovalObservation, GithubOutputError>
+    where
+        A: GithubPullRequestReviewApi,
+    {
+        let token = self.credentials.resolve(repository).await?;
+        self.api
+            .observe_pull_request_approval(
+                &token,
+                repository,
+                pull_request_number,
+                expected_head_sha,
+                policy,
+            )
+            .await
     }
 
     pub async fn execute(
@@ -517,6 +570,158 @@ impl GithubWriteApi for HttpGithubWriteApi {
     }
 }
 
+impl GithubPullRequestReviewApi for HttpGithubWriteApi {
+    async fn observe_pull_request_approval(
+        &self,
+        token: &GithubToken,
+        repository: &str,
+        pull_request_number: u64,
+        expected_head_sha: &str,
+        policy: &PullRequestApprovalPolicy,
+    ) -> Result<PullRequestApprovalObservation, GithubOutputError> {
+        let pull = self
+            .request(
+                token,
+                Method::GET,
+                &format!("/repos/{repository}/pulls/{pull_request_number}"),
+            )
+            .send()
+            .await?;
+        let (pull, _): (PullRequestStateResponse, _) = self.json(pull).await?;
+
+        let reviews = self
+            .request(
+                token,
+                Method::GET,
+                &format!("/repos/{repository}/pulls/{pull_request_number}/reviews"),
+            )
+            .query(&[("per_page", "100")])
+            .send()
+            .await?;
+        let (reviews, _): (Vec<PullRequestReviewResponse>, _) = self.json(reviews).await?;
+        let checks_passed = if policy.require_status_checks {
+            let checks = self
+                .request(
+                    token,
+                    Method::GET,
+                    &format!("/repos/{repository}/commits/{expected_head_sha}/check-runs"),
+                )
+                .query(&[("per_page", "100")])
+                .send()
+                .await?;
+            let (checks, _): (CheckRunsResponse, _) = self.json(checks).await?;
+            !checks.check_runs.is_empty()
+                && checks.check_runs.iter().all(|check| {
+                    check.status == "completed"
+                        && matches!(
+                            check.conclusion.as_deref(),
+                            Some("success" | "neutral" | "skipped")
+                        )
+                })
+        } else {
+            true
+        };
+
+        Ok(evaluate_pull_request_approval(
+            pull,
+            reviews,
+            expected_head_sha,
+            policy,
+            checks_passed,
+        ))
+    }
+}
+
+fn evaluate_pull_request_approval(
+    pull: PullRequestStateResponse,
+    reviews: Vec<PullRequestReviewResponse>,
+    expected_head_sha: &str,
+    policy: &PullRequestApprovalPolicy,
+    checks_passed: bool,
+) -> PullRequestApprovalObservation {
+    let mut latest = HashMap::<String, PullRequestReviewResponse>::new();
+    for review in reviews {
+        let replace = latest
+            .get(&review.user.login)
+            .is_none_or(|existing| review.id > existing.id);
+        if replace {
+            latest.insert(review.user.login.clone(), review);
+        }
+    }
+    let approvals = latest
+        .values()
+        .filter(|review| {
+            review.state == "APPROVED" && review.commit_id.as_deref() == Some(expected_head_sha)
+        })
+        .count() as u32;
+    let changes_requested = latest.values().any(|review| {
+        review.state == "CHANGES_REQUESTED"
+            && review.commit_id.as_deref() == Some(expected_head_sha)
+    });
+
+    let reason = if pull.head.sha != expected_head_sha {
+        "head_changed"
+    } else if pull.state != "open" {
+        "pull_request_not_open"
+    } else if pull.draft && !policy.allow_draft {
+        "draft_not_allowed"
+    } else if changes_requested {
+        "changes_requested"
+    } else if approvals < policy.required_approvals {
+        "insufficient_approvals"
+    } else if !checks_passed {
+        "status_checks_not_passing"
+    } else {
+        "approved"
+    };
+    PullRequestApprovalObservation {
+        current_head_sha: pull.head.sha,
+        state: pull.state,
+        draft: pull.draft,
+        approvals,
+        changes_requested,
+        checks_passed,
+        satisfied: reason == "approved",
+        reason: reason.into(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestStateResponse {
+    state: String,
+    draft: bool,
+    head: PullRequestHeadResponse,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestHeadResponse {
+    sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestReviewResponse {
+    id: u64,
+    state: String,
+    commit_id: Option<String>,
+    user: GithubUserResponse,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubUserResponse {
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckRunsResponse {
+    check_runs: Vec<CheckRunResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckRunResponse {
+    status: String,
+    conclusion: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct GitReference {
     object: ShaResponse,
@@ -584,9 +789,109 @@ mod tests {
 
     use super::{
         BranchReceipt, CommitReceipt, FileChange, GithubCredentialProvider, GithubOutputError,
-        GithubPullRequestResult, GithubToken, GithubWriteApi, GovernedGithubOutput,
-        PullRequestPlan, PullRequestReceipt, PushReceipt,
+        GithubPullRequestResult, GithubToken, GithubUserResponse, GithubWriteApi,
+        GovernedGithubOutput, PullRequestApprovalPolicy, PullRequestHeadResponse, PullRequestPlan,
+        PullRequestReceipt, PullRequestReviewResponse, PullRequestStateResponse, PushReceipt,
+        evaluate_pull_request_approval,
     };
+
+    fn pull(head: &str, state: &str, draft: bool) -> PullRequestStateResponse {
+        PullRequestStateResponse {
+            state: state.into(),
+            draft,
+            head: PullRequestHeadResponse { sha: head.into() },
+        }
+    }
+
+    fn review(id: u64, state: &str, commit_id: &str) -> PullRequestReviewResponse {
+        PullRequestReviewResponse {
+            id,
+            state: state.into(),
+            commit_id: Some(commit_id.into()),
+            user: GithubUserResponse {
+                login: "reviewer".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn pull_request_gate_binds_policy_to_current_head_and_review_state() {
+        let expected = "a".repeat(40);
+        let policy = PullRequestApprovalPolicy {
+            required_approvals: 1,
+            require_status_checks: true,
+            allow_draft: false,
+        };
+
+        let approved = evaluate_pull_request_approval(
+            pull(&expected, "open", false),
+            vec![review(1, "APPROVED", &expected)],
+            &expected,
+            &policy,
+            true,
+        );
+        assert!(approved.satisfied);
+        assert_eq!(approved.reason, "approved");
+
+        let stale = evaluate_pull_request_approval(
+            pull(&"b".repeat(40), "open", false),
+            vec![review(1, "APPROVED", &expected)],
+            &expected,
+            &policy,
+            true,
+        );
+        assert!(!stale.satisfied);
+        assert_eq!(stale.reason, "head_changed");
+
+        let old_review = evaluate_pull_request_approval(
+            pull(&expected, "open", false),
+            vec![review(1, "APPROVED", &"b".repeat(40))],
+            &expected,
+            &policy,
+            true,
+        );
+        assert!(!old_review.satisfied);
+        assert_eq!(old_review.reason, "insufficient_approvals");
+
+        let draft = evaluate_pull_request_approval(
+            pull(&expected, "open", true),
+            vec![review(1, "APPROVED", &expected)],
+            &expected,
+            &policy,
+            true,
+        );
+        assert_eq!(draft.reason, "draft_not_allowed");
+
+        let changes_requested = evaluate_pull_request_approval(
+            pull(&expected, "open", false),
+            vec![
+                review(1, "APPROVED", &expected),
+                review(2, "CHANGES_REQUESTED", &expected),
+            ],
+            &expected,
+            &policy,
+            true,
+        );
+        assert_eq!(changes_requested.reason, "changes_requested");
+
+        let checks = evaluate_pull_request_approval(
+            pull(&expected, "open", false),
+            vec![review(1, "APPROVED", &expected)],
+            &expected,
+            &policy,
+            false,
+        );
+        assert_eq!(checks.reason, "status_checks_not_passing");
+
+        let closed = evaluate_pull_request_approval(
+            pull(&expected, "closed", false),
+            vec![review(1, "APPROVED", &expected)],
+            &expected,
+            &policy,
+            true,
+        );
+        assert_eq!(closed.reason, "pull_request_not_open");
+    }
 
     #[derive(Default)]
     struct FakeCredentials {

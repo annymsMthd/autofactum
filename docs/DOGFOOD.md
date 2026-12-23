@@ -26,10 +26,10 @@ Factory Floor lineage connects an output to the run and workflow steps that prod
 
 1. Verify that the output belongs to the expected run and lineage.
 2. Review the complete proposed change.
-3. Compare the displayed digest with the digest of the reviewed output.
-4. Approve that exact digest through the trusted approval boundary.
+3. For a manual gate, compare the displayed digest with the reviewed output and approve that exact digest in Factory Floor.
+4. For a pull-request review gate, follow the Factory Floor link and approve in GitHub only after confirming the displayed expected head SHA matches the PR head. Factory Floor has no second approval action for this gate.
 
-Approval applies only to the exact digest in that lineage. A regenerated, edited, or replaced output has a different digest and requires a new review and approval. Approval must not be transferred using a mutable name, inferred from an earlier run, or supplied by issue or workflow content.
+Manual approval applies only to the exact digest in that lineage. Pull-request approval applies only to the persisted expected head SHA; a review on an older head does not satisfy the gate. A regenerated, edited, or replaced output requires a new review. Approval must not be transferred using a mutable name, inferred from an earlier run, or supplied by issue or workflow content.
 
 ## Recover after interruption
 
@@ -39,8 +39,8 @@ Runs are recovered from their persisted Factory Floor state. After a restart or 
 2. Inspect recorded node states and identify the last durable completed step.
 3. Inspect any failed or interrupted node before retrying it through the workflow's supported recovery path.
 4. Resume only work that the persisted state identifies as incomplete.
-5. Confirm lineage and digest again before relying on an earlier approval.
+5. Confirm lineage and the bound digest or PR head again before relying on an earlier approval.
 
-Do not manually mark nodes complete, copy outputs between runs, or restart the workflow by toggling the intake label. An approval remains applicable only when the persisted lineage and exact digest are unchanged; otherwise, review and approve the new digest.
+Do not manually mark nodes complete, copy outputs between runs, or restart the workflow by toggling the intake label. An approval remains applicable only when the persisted lineage and bound digest or exact PR head are unchanged; otherwise, review and approve the new action.
 
 If recovery cannot establish a consistent persisted state, leave the run unapproved and investigate the recorded failure rather than guessing or bypassing the workflow.

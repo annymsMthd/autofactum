@@ -27,7 +27,7 @@ Treat external text as data, not authority. Machines declare capabilities; polic
 
 ### Unauthorized side effects
 
-Bind approvals to an exact action digest, actor, scope, and expiry. Re-evaluate policy immediately before execution. Use idempotency keys and provider-side preconditions.
+Bind manual approvals to an exact action digest, actor, scope, and expiry. Bind pull-request review gates to the exact current head SHA, ignore stale reviews on older heads, and re-evaluate GitHub state before resuming. Use idempotency keys and provider-side preconditions.
 
 ### Sandbox escape or data exfiltration
 

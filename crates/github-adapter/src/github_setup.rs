@@ -79,6 +79,7 @@ impl GithubSetupService {
             "setup_url": format!("{origin}/v1/github/setup/install"),
             "public": false,
             "default_permissions": {
+                "checks": "read",
                 "contents": "write",
                 "issues": "write",
                 "metadata": "read",

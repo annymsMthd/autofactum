@@ -145,6 +145,16 @@ pub enum SchemaSource {
 #[serde(deny_unknown_fields)]
 pub struct WorkflowApproval {
     pub policy: String,
+    #[serde(default = "default_required_approvals", rename = "requiredApprovals")]
+    pub required_approvals: u32,
+    #[serde(default, rename = "requireStatusChecks")]
+    pub require_status_checks: bool,
+    #[serde(default, rename = "allowDraft")]
+    pub allow_draft: bool,
+}
+
+const fn default_required_approvals() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +212,12 @@ impl WorkflowBundle {
             }
             if node.machine.starts_with("script.") != node.script.is_some() {
                 return Err(WorkflowContractError::InvalidScriptMachine(node.id.clone()));
+            }
+            if let Some(approval) = &node.approval
+                && approval.policy == "github.pull-request-review"
+                && (node.machine != "github.pull-request" || approval.required_approvals == 0)
+            {
+                return Err(WorkflowContractError::InvalidApproval(node.id.clone()));
             }
             self.output_schema(node)?;
             if let Some(prompt) = &node.prompt {
@@ -433,6 +449,8 @@ pub enum WorkflowContractError {
     Cycle(String),
     #[error("node {0} has an invalid script machine declaration")]
     InvalidScriptMachine(String),
+    #[error("node {0} has an invalid approval policy configuration")]
+    InvalidApproval(String),
     #[error("workflow bundle is missing file {0}")]
     MissingFile(String),
     #[error("node {0} output schema is invalid: {1}")]

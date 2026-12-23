@@ -179,7 +179,6 @@ impl GithubAppCredentialProvider {
             .bearer_auth(jwt)
             .json(&InstallationTokenRequest {
                 repositories: [repository_name],
-                permissions: required_permissions(),
             })
             .send()
             .await
@@ -260,7 +259,6 @@ struct AppClaims {
 #[derive(Serialize)]
 struct InstallationTokenRequest<'a> {
     repositories: [&'a str; 1],
-    permissions: BTreeMap<&'static str, &'static str>,
 }
 
 #[derive(Deserialize)]
@@ -364,9 +362,7 @@ mod tests {
             .expect("bearer authorization");
         assert_eq!(jwt.split('.').count(), 3);
         assert_eq!(body["repositories"], json!(["autofactum"]));
-        assert_eq!(body["permissions"]["contents"], "write");
-        assert_eq!(body["permissions"]["issues"], "write");
-        assert_eq!(body["permissions"]["pull_requests"], "write");
+        assert!(body.get("permissions").is_none());
 
         (
             StatusCode::CREATED,
@@ -422,6 +418,7 @@ mod tests {
 
     fn full_permissions() -> BTreeMap<String, String> {
         BTreeMap::from([
+            ("checks".into(), "read".into()),
             ("contents".into(), "write".into()),
             ("issues".into(), "write".into()),
             ("metadata".into(), "read".into()),

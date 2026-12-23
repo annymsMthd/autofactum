@@ -187,7 +187,18 @@ Issues are imported only when they carry the `autofactum:ready` label. Node
 outputs are validated against their declared JSON Schemas before becoming
 available downstream. OpenClaw A2A nodes reuse deterministic message IDs,
 script nodes run in the secret-free `script-runner` service without network
-access, and GitHub writes pause for an exact-digest approval in Factory Floor.
+access, and governed writes use their declared approval policy. Manual policies
+pause for an exact-digest decision in Factory Floor. A
+`github.pull-request-review` policy creates the idempotent PR first and waits on
+GitHub for the configured number of approvals, exact head SHA, draft policy, and
+optional passing check runs; Factory Floor displays that gate but cannot approve
+it locally.
+
+The generated GitHub App manifest requests read-only **Checks** permission so
+workflows may enable `requireStatusChecks`. Existing Apps must be granted that
+additional repository permission in GitHub before activating a workflow that
+requires checks. Installation tokens otherwise continue to use the App's granted
+permissions, and core issue/PR operation does not depend on Checks access.
 
 Set `FACTORY_FLOOR_BASE_URL` in the local ignored deployment environment to the
 operator-reachable Factory Floor origin so the idempotent issue comment links

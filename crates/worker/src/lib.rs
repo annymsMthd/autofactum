@@ -6,12 +6,14 @@ use std::{
 
 use autofactum_domain::{BlueprintVersionId, RunId, RunStatus};
 use autofactum_github_adapter::{
-    CredentialedGithubIssueIntake, FileChange, GithubCredentialProvider, GithubRepositoryReader,
-    GithubWriteApi, GovernedGithubOutput, HttpGithubWriteApi, PullRequestPlan,
-    StoredGithubCredentialProvider,
+    CredentialedGithubIssueIntake, FileChange, GithubCredentialProvider,
+    GithubPullRequestReviewApi, GithubRepositoryReader, GithubWriteApi, GovernedGithubOutput,
+    HttpGithubWriteApi, PullRequestApprovalPolicy, PullRequestPlan, StoredGithubCredentialProvider,
 };
 use autofactum_model_provider::openclaw_a2a::OpenClawA2aService;
-use autofactum_storage::{NewBlueprintVersion, NewRun, NodeExecutionStatus, PgRunRepository};
+use autofactum_storage::{
+    NewBlueprintVersion, NewPullRequestApprovalGate, NewRun, NodeExecutionStatus, PgRunRepository,
+};
 use autofactum_workflow_schema::{Workflow, WorkflowBundle, WorkflowNode, WorkflowSource};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -66,7 +68,7 @@ impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
     }
 }
 
-impl<A: GithubWriteApi, C: GithubCredentialProvider> Harness<A, C> {
+impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider> Harness<A, C> {
     pub async fn tick(&self) -> Result<TickOutcome, HarnessError> {
         let Some(settings) = self.repository.load_automation_settings().await? else {
             return Ok(TickOutcome::NotConfigured);
@@ -215,6 +217,41 @@ impl<A: GithubWriteApi, C: GithubCredentialProvider> Harness<A, C> {
         if run.status == RunStatus::AwaitingApproval {
             return Ok(false);
         }
+        if run.status == RunStatus::WaitingForPullRequestApproval {
+            let gate = self
+                .repository
+                .list_waiting_pull_request_approval_gates()
+                .await?
+                .into_iter()
+                .find(|gate| gate.run_id == run.id)
+                .ok_or(HarnessError::InvalidNode)?;
+            let observation = self
+                .output
+                .observe_pull_request_approval(
+                    &gate.repository,
+                    u64::try_from(gate.pull_request_number)
+                        .map_err(|_| HarnessError::InvalidNode)?,
+                    &gate.expected_head_sha,
+                    &PullRequestApprovalPolicy {
+                        required_approvals: u32::try_from(gate.required_approvals)
+                            .map_err(|_| HarnessError::InvalidNode)?,
+                        require_status_checks: gate.require_status_checks,
+                        allow_draft: gate.allow_draft,
+                    },
+                )
+                .await?;
+            let observation = serde_json::to_value(observation)?;
+            if observation["satisfied"].as_bool() == Some(true) {
+                self.repository
+                    .satisfy_pull_request_approval(run.id, &gate.node_id, &observation)
+                    .await?;
+                return Ok(true);
+            }
+            self.repository
+                .record_pull_request_approval_observation(run.id, &gate.node_id, &observation)
+                .await?;
+            return Ok(false);
+        }
         if run.status != RunStatus::Running {
             return Ok(false);
         }
@@ -278,7 +315,12 @@ impl<A: GithubWriteApi, C: GithubCredentialProvider> Harness<A, C> {
         let existing = by_id[node.id.as_str()];
         let resolved = bundle.resolve_with(node, &run.input, &outputs)?;
 
-        if existing.status == NodeExecutionStatus::Pending && node.approval.is_some() {
+        if existing.status == NodeExecutionStatus::Pending
+            && node
+                .approval
+                .as_ref()
+                .is_some_and(|approval| approval.policy != "github.pull-request-review")
+        {
             let plan = pull_request_plan(run.id, &run.input, &resolved)?;
             let digest = self.output.plan(run.id, &node.id, plan).await?;
             self.repository
@@ -301,15 +343,50 @@ impl<A: GithubWriteApi, C: GithubCredentialProvider> Harness<A, C> {
             Ok((output, runtime)) => {
                 bundle.validate_output(node, &output)?;
                 let schema = bundle.output_schema_digest(node)?;
-                self.repository
-                    .complete_node_with_metadata(
-                        run.id,
-                        &node.id,
-                        &output,
-                        Some(&schema),
-                        runtime.as_ref(),
-                    )
-                    .await?;
+                if let Some(approval) = node
+                    .approval
+                    .as_ref()
+                    .filter(|approval| approval.policy == "github.pull-request-review")
+                {
+                    let repository = resolved["repository"]
+                        .as_str()
+                        .ok_or(HarnessError::InvalidNode)?;
+                    let pull_request_number = output["number"]
+                        .as_u64()
+                        .and_then(|value| i64::try_from(value).ok())
+                        .ok_or(HarnessError::InvalidNode)?;
+                    let pull_request_url =
+                        output["url"].as_str().ok_or(HarnessError::InvalidNode)?;
+                    let expected_head_sha = output["headSha"]
+                        .as_str()
+                        .ok_or(HarnessError::InvalidNode)?;
+                    self.repository
+                        .begin_pull_request_approval(&NewPullRequestApprovalGate {
+                            run_id: run.id,
+                            node_id: node.id.clone(),
+                            repository: repository.into(),
+                            pull_request_number,
+                            pull_request_url: pull_request_url.into(),
+                            expected_head_sha: expected_head_sha.into(),
+                            required_approvals: i32::try_from(approval.required_approvals)
+                                .map_err(|_| HarnessError::InvalidNode)?,
+                            require_status_checks: approval.require_status_checks,
+                            allow_draft: approval.allow_draft,
+                            output,
+                            output_schema_sha256: schema,
+                        })
+                        .await?;
+                } else {
+                    self.repository
+                        .complete_node_with_metadata(
+                            run.id,
+                            &node.id,
+                            &output,
+                            Some(&schema),
+                            runtime.as_ref(),
+                        )
+                        .await?;
+                }
             }
             Err(error) => {
                 self.repository
@@ -594,12 +671,13 @@ impl HarnessError {
 mod tests {
     use std::sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use autofactum_github_adapter::{
-        BranchReceipt, CommitReceipt, GithubCredentialProvider, GithubOutputError, GithubToken,
-        GithubWriteApi, PullRequestPlan, PullRequestReceipt, PushReceipt,
+        BranchReceipt, CommitReceipt, GithubCredentialProvider, GithubOutputError,
+        GithubPullRequestReviewApi, GithubToken, GithubWriteApi, PullRequestApprovalObservation,
+        PullRequestApprovalPolicy, PullRequestPlan, PullRequestReceipt, PushReceipt,
     };
     use autofactum_storage::{NewBlueprintVersion, NewRun};
     use axum::{Json, Router, extract::State, routing::post};
@@ -629,6 +707,7 @@ mod tests {
     #[derive(Clone)]
     struct TestGithub {
         calls: Arc<AtomicUsize>,
+        approved: Arc<AtomicBool>,
     }
     impl GithubWriteApi for TestGithub {
         async fn ensure_branch(
@@ -676,6 +755,33 @@ mod tests {
                 number: 42,
                 url: "https://github.com/example/project/pull/42".into(),
                 request_ids: vec!["pr".into()],
+            })
+        }
+    }
+
+    impl GithubPullRequestReviewApi for TestGithub {
+        async fn observe_pull_request_approval(
+            &self,
+            _: &GithubToken,
+            _: &str,
+            _: u64,
+            expected_head_sha: &str,
+            _: &PullRequestApprovalPolicy,
+        ) -> Result<PullRequestApprovalObservation, GithubOutputError> {
+            let approved = self.approved.load(Ordering::SeqCst);
+            Ok(PullRequestApprovalObservation {
+                current_head_sha: expected_head_sha.into(),
+                state: "open".into(),
+                draft: false,
+                approvals: u32::from(approved),
+                changes_requested: false,
+                checks_passed: true,
+                satisfied: approved,
+                reason: if approved {
+                    "approved".into()
+                } else {
+                    "insufficient_approvals".into()
+                },
             })
         }
     }
@@ -778,7 +884,7 @@ spec:
     - id: propose
       machine: github.pull-request
       needs: [implement, test]
-      approval: {policy: github.write}
+      approval: {policy: github.pull-request-review, requiredApprovals: 1, requireStatusChecks: false, allowDraft: false}
       with: {repository: '${{ inputs.repository }}', change: '${{ nodes.implement.output }}', verification: '${{ nodes.test.output }}'}
       output: {schema: {inline: {type: object, required: [url, number, headSha], properties: {url: {type: string}, number: {type: integer}, headSha: {type: string}}}}}
     - id: lineage
@@ -810,7 +916,9 @@ spec:
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]
-    async fn complete_graph_resumes_at_approval_without_duplicate_effects(pool: PgPool) {
+    async fn complete_graph_resumes_at_pull_request_approval_without_duplicate_effects(
+        pool: PgPool,
+    ) {
         let repository = PgRunRepository::new(pool);
         let bundle = bundle();
         let definition = serde_json::to_value(&bundle).unwrap();
@@ -847,8 +955,10 @@ spec:
             .unwrap();
         let credentials = Arc::new(TestCredentials);
         let github_calls = Arc::new(AtomicUsize::new(0));
+        let approved = Arc::new(AtomicBool::new(false));
         let github = Arc::new(TestGithub {
             calls: github_calls.clone(),
+            approved: approved.clone(),
         });
         let first = harness(
             repository.clone(),
@@ -860,22 +970,26 @@ spec:
 
         for _ in 0..10 {
             let run = repository.load_run(run_id).await.unwrap();
-            if run.status == RunStatus::AwaitingApproval {
+            if run.status == RunStatus::WaitingForPullRequestApproval {
                 break;
             }
             assert!(first.advance_run(run, &bundle).await.unwrap());
         }
-        let approval = repository
-            .list_pending_approvals()
+        assert!(
+            repository
+                .list_pending_approvals()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let gates = repository
+            .list_waiting_pull_request_approval_gates()
             .await
-            .unwrap()
-            .pop()
             .unwrap();
-        assert_eq!(approval.node_id, "propose");
-        repository
-            .approve_node(run_id, "propose", &approval.action_sha256, "test-operator")
-            .await
-            .unwrap();
+        assert_eq!(gates.len(), 1);
+        assert_eq!(gates[0].node_id, "propose");
+        assert_eq!(gates[0].expected_head_sha, "b".repeat(40));
+        assert_eq!(github_calls.load(Ordering::SeqCst), 4);
 
         let restarted_service =
             OpenClawA2aService::new(repository.clone(), directory.path().join("a2a-token"));
@@ -886,6 +1000,10 @@ spec:
             restarted_service,
             &runner_url,
         );
+        let waiting = repository.load_run(run_id).await.unwrap();
+        assert!(!restarted.advance_run(waiting, &bundle).await.unwrap());
+        assert_eq!(github_calls.load(Ordering::SeqCst), 4);
+        approved.store(true, Ordering::SeqCst);
         for _ in 0..10 {
             let run = repository.load_run(run_id).await.unwrap();
             if run.status == RunStatus::Succeeded {
@@ -900,6 +1018,20 @@ spec:
         assert_eq!(github_calls.load(Ordering::SeqCst), 4);
         assert_eq!(a2a_calls.load(Ordering::SeqCst), 4);
         let events = repository.load_events(run_id).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "pull_request_approval.requested")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "pull_request_approval.satisfied")
+                .count(),
+            1
+        );
         assert_eq!(
             events
                 .iter()
