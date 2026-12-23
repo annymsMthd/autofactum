@@ -7,9 +7,15 @@ rust-version.workspace = true
 
 [dependencies]
 autofactum-domain = { path = "../domain" }
+autofactum-model-provider = { path = "../model-provider" }
 autofactum-storage = { path = "../storage" }
 autofactum-workflow-schema = { path = "../workflow-schema" }
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile = "3"
+tokio.workspace = true

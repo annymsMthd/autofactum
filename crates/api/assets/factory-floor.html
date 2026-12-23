@@ -86,8 +86,9 @@
       <div id="github" class="content"><div class="empty">Loading GitHub connection…</div></div>
     </section>
     <section id="provider-settings" class="provider-settings">
-      <h2>AI provider</h2>
-      <div id="openai" class="content"><div class="empty">Loading AI provider…</div></div>
+      <h2>AI providers</h2>
+      <div id="openclaw" class="content"><div class="empty">Loading OpenClaw connection…</div></div>
+      <div id="openai" class="content"><div class="empty">Loading OpenAI connection…</div></div>
     </section>
   </main>
   <script>
@@ -95,6 +96,7 @@
     const inspection = document.querySelector('#inspection');
     const approvals = document.querySelector('#approvals');
     const github = document.querySelector('#github');
+    const openclaw = document.querySelector('#openclaw');
     const openai = document.querySelector('#openai');
     let selectedRun;
 
@@ -277,6 +279,74 @@
       github.append(grid);
     }
 
+    async function configureOpenClaw() {
+      const fields = openclaw.querySelectorAll('input');
+      const endpoint = fields[0] ? fields[0].value.trim() : '';
+      const agentId = fields[1] ? fields[1].value.trim() : '';
+      const token = fields[2] ? fields[2].value.trim() : '';
+      if (!endpoint || !agentId || !token) throw new Error('Endpoint, agent, and peer token are required.');
+      await api('/v1/model-providers/openclaw', {
+        method: 'PUT',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({endpoint, agent_id: agentId, token})
+      });
+      fields[2].value = '';
+      await loadOpenClawSettings();
+    }
+
+    async function disconnectOpenClaw() {
+      if (!window.confirm('Disconnect Autofactum from OpenClaw?')) return;
+      await api('/v1/model-providers/openclaw', {method: 'DELETE'});
+      await loadOpenClawSettings();
+    }
+
+    function openClawInput(type, value, placeholder) {
+      const input = document.createElement('input');
+      input.type = type;
+      input.value = value;
+      input.placeholder = placeholder;
+      input.autocomplete = type === 'password' ? 'new-password' : 'off';
+      input.spellcheck = false;
+      return input;
+    }
+
+    async function loadOpenClawSettings() {
+      const settings = await api('/v1/model-providers/openclaw');
+      openclaw.replaceChildren();
+      const grid = el('div', 'provider-grid');
+      const summary = el('div');
+      const row = el('div', 'row');
+      row.append(
+        el('strong', '', 'OpenClaw A2A'),
+        el('span', 'badge ' + (settings.status === 'ready' ? 'succeeded' : 'awaiting_approval'), settings.status)
+      );
+      summary.append(row);
+      const controls = el('div');
+      const actions = el('div', 'github-actions');
+      if (settings.status === 'not_configured') {
+        summary.append(el('p', 'empty', 'Preferred for internal dogfooding. Uses the existing OpenClaw ChatGPT/Codex login through a scoped A2A peer.'));
+        controls.append(
+          el('label', 'id', 'A2A endpoint'),
+          openClawInput('url', 'http://host.docker.internal:18790/a2a/v1', 'A2A endpoint'),
+          el('label', 'id', 'Restricted agent'),
+          openClawInput('text', 'autofactum-runtime', 'Agent ID'),
+          el('label', 'id', 'Peer token'),
+          openClawInput('password', '', 'Dedicated A2A peer token')
+        );
+        actions.append(githubButton('Verify and connect', configureOpenClaw, 'approve'));
+      } else {
+        summary.append(el('p', 'id', 'Agent: ' + settings.agent_id));
+        summary.append(el('p', 'id', 'Endpoint: ' + settings.endpoint));
+        if (settings.status === 'invalid') {
+          summary.append(el('p', 'failed', 'The local token or endpoint configuration is invalid. Reconnect the peer.'));
+        }
+        actions.append(githubButton('Disconnect', disconnectOpenClaw, 'reject'));
+      }
+      summary.append(actions);
+      grid.append(summary, controls);
+      openclaw.append(grid);
+    }
+
     async function configureOpenAi() {
       const input = openai.querySelector('input[type="password"]');
       const apiKey = input ? input.value.trim() : '';
@@ -372,7 +442,7 @@
       window.alert(error.message);
     }
 
-    Promise.all([loadRuns(), loadApprovals(), loadGithubSettings(), loadOpenAiSettings()]).catch(showError);
+    Promise.all([loadRuns(), loadApprovals(), loadGithubSettings(), loadOpenClawSettings(), loadOpenAiSettings()]).catch(showError);
     setInterval(() => Promise.all([loadRuns(), loadApprovals()]).catch(showError), 10000);
   </script>
 </body>

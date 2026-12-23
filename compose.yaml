@@ -44,6 +44,8 @@ services:
       - "${AUTOFACUM_BIND:-127.0.0.1:8081}:3000"
     volumes:
       - autofactum-state:/var/lib/autofactum
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:3000/ready"]
       interval: 3s
@@ -69,6 +71,8 @@ services:
         condition: service_healthy
     volumes:
       - autofactum-state:/var/lib/autofactum:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - backend
 

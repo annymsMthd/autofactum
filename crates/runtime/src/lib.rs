@@ -230,6 +230,91 @@ impl FixtureScheduler {
     }
 }
 
+#[derive(Clone)]
+pub struct OpenClawNodeExecutor {
+    repository: PgRunRepository,
+    service: autofactum_model_provider::openclaw_a2a::OpenClawA2aService,
+}
+
+impl OpenClawNodeExecutor {
+    #[must_use]
+    pub fn new(
+        repository: PgRunRepository,
+        service: autofactum_model_provider::openclaw_a2a::OpenClawA2aService,
+    ) -> Self {
+        Self {
+            repository,
+            service,
+        }
+    }
+
+    pub async fn execute(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        prompt: &str,
+    ) -> Result<Value, OpenClawExecutionError> {
+        let execution = self
+            .repository
+            .load_node_executions(run_id)
+            .await?
+            .into_iter()
+            .find(|execution| execution.node_id == node_id)
+            .ok_or_else(|| OpenClawExecutionError::NodeNotFound(node_id.to_owned()))?;
+        if execution.status == NodeExecutionStatus::Succeeded {
+            return execution
+                .output
+                .ok_or_else(|| OpenClawExecutionError::MissingOutput(node_id.to_owned()));
+        }
+        if execution.status == NodeExecutionStatus::Pending {
+            self.repository.claim_node(run_id, node_id).await?;
+        } else if execution.status != NodeExecutionStatus::Running {
+            return Err(OpenClawExecutionError::InvalidNodeState {
+                node_id: node_id.to_owned(),
+                status: execution.status,
+            });
+        }
+
+        let run_uuid = run_id.into_uuid();
+        let message_id = format!("run-{run_uuid}-node-{node_id}");
+        let context_id = format!("run-{run_uuid}");
+        let reply = self
+            .service
+            .invoke(&message_id, Some(&context_id), prompt)
+            .await?;
+        let output = serde_json::json!({
+            "provider": "openclaw-a2a",
+            "task_id": reply.task_id,
+            "context_id": reply.context_id,
+            "artifact": reply.output,
+        });
+        let completed = self
+            .repository
+            .complete_node(run_id, node_id, &output)
+            .await?;
+        completed
+            .output
+            .ok_or_else(|| OpenClawExecutionError::MissingOutput(node_id.to_owned()))
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum OpenClawExecutionError {
+    #[error("node execution not found: {0}")]
+    NodeNotFound(String),
+    #[error("node output is missing: {0}")]
+    MissingOutput(String),
+    #[error("node {node_id} is in invalid state {status:?}")]
+    InvalidNodeState {
+        node_id: String,
+        status: NodeExecutionStatus,
+    },
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    OpenClaw(#[from] autofactum_model_provider::openclaw_a2a::OpenClawA2aError),
+}
+
 fn node_input(
     node: &Node,
     executions: &HashMap<&str, &NodeExecutionRecord>,
@@ -398,6 +483,134 @@ mod tests {
                     event.kind == "node.started"
                         && event.payload.get("node_id") == Some(&json!("proposal"))
                 })
+                .count(),
+            1
+        );
+    }
+}
+
+#[cfg(test)]
+mod openclaw_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use autofactum_domain::{BlueprintVersionId, RunId};
+    use autofactum_model_provider::openclaw_a2a::OpenClawA2aService;
+    use autofactum_storage::{NewBlueprintVersion, NewRun, PgRunRepository};
+    use axum::{Json, Router, extract::State, routing::post};
+    use serde_json::{Value, json};
+    use sqlx::PgPool;
+
+    use super::OpenClawNodeExecutor;
+
+    #[derive(Clone)]
+    struct MockA2a {
+        calls: Arc<AtomicUsize>,
+    }
+
+    async fn send_message(State(state): State<MockA2a>, Json(body): Json<Value>) -> Json<Value> {
+        state.calls.fetch_add(1, Ordering::SeqCst);
+        let message = &body["params"]["message"];
+        let message_id = message["messageId"].as_str().unwrap();
+        let text = message["parts"][0]["text"].as_str().unwrap();
+        let output = if text == "Reply with exactly OPENCLAW_READY. Do not use tools." {
+            "OPENCLAW_READY".to_owned()
+        } else {
+            format!("artifact:{text}")
+        };
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": message_id,
+            "result": {"task": {
+                "id": format!("task-{message_id}"),
+                "contextId": message["contextId"].as_str().unwrap_or("probe-context"),
+                "status": {"state": "TASK_STATE_COMPLETED"},
+                "artifacts": [{"parts": [{"text": output}]}]
+            }}
+        }))
+    }
+
+    async fn mock_a2a() -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/a2a/v1", post(send_message))
+            .with_state(MockA2a {
+                calls: calls.clone(),
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}/a2a/v1"), calls)
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn completed_openclaw_node_is_not_called_or_recorded_twice(pool: PgPool) {
+        let (endpoint, calls) = mock_a2a().await;
+        let repository = PgRunRepository::new(pool);
+        let blueprint_id = BlueprintVersionId::new();
+        let run_id = RunId::new();
+        repository
+            .insert_blueprint_version(&NewBlueprintVersion {
+                id: blueprint_id,
+                name: "openclaw-test".into(),
+                version: "test".into(),
+                definition: json!({}),
+                content_sha256: [1; 32],
+            })
+            .await
+            .unwrap();
+        repository
+            .create_run(&NewRun {
+                id: run_id,
+                blueprint_version_id: blueprint_id,
+                input: json!({}),
+                input_sha256: [2; 32],
+            })
+            .await
+            .unwrap();
+        repository
+            .initialize_nodes(run_id, &["investigate".into()])
+            .await
+            .unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let service =
+            OpenClawA2aService::new(repository.clone(), directory.path().join("openclaw-token"));
+        service
+            .configure(
+                endpoint,
+                "autofactum-runtime".into(),
+                "runtime-token".into(),
+            )
+            .await
+            .unwrap();
+        let executor = OpenClawNodeExecutor::new(repository.clone(), service);
+        let first = executor
+            .execute(run_id, "investigate", "inspect issue 24")
+            .await
+            .unwrap();
+        let retry = executor
+            .execute(run_id, "investigate", "inspect issue 24")
+            .await
+            .unwrap();
+        assert_eq!(first, retry);
+        assert_eq!(first["artifact"], "artifact:inspect issue 24");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let events = repository.load_events(run_id).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "node.started")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "node.succeeded")
                 .count(),
             1
         );

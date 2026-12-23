@@ -52,12 +52,37 @@ Disconnecting removes the local key and connection record. Complete the
 uninstall in GitHub using the link shown by Factory Floor if the App should also
 lose its GitHub-side installation grant.
 
-## AI provider connection
+## AI provider connections
 
-Configure OpenAI from the **AI provider** panel in Factory Floor. Autofactum
-verifies the credential, discovers available models, and persists the selected
-model without requiring startup arguments. Rotation and disconnect are handled
-from the same panel.
+For a self-hosted installation running beside OpenClaw, the preferred provider
+is **OpenClaw A2A**. It uses the existing OpenClaw model login rather than a
+separately billed OpenAI API key. Run the host-side preparation once:
+
+```bash
+export OPENCLAW_PROFILE='<gateway-profile>'
+./scripts/configure-openclaw-a2a.sh prepare
+```
+
+Restart the OpenClaw Gateway, then connect Autofactum after the updated stack is
+running:
+
+```bash
+export OPENCLAW_PROFILE='<gateway-profile>'
+export AUTOFACUM_URL='http://<factory-floor-host>:<port>'
+./scripts/configure-openclaw-a2a.sh connect
+```
+
+The preparation creates a dedicated `autofactum-runtime` agent with no tools,
+a dedicated A2A peer token, and a socket proxy bound only to Docker's bridge
+address. Autofactum never receives the Gateway owner token. The peer token is
+stored with mode `0600`; PostgreSQL stores only its fingerprint. Factory Floor
+shows connection readiness and supports rotation or disconnect through the
+**OpenClaw** provider panel.
+
+OpenAI API keys remain available as an optional fallback from the **OpenAI**
+provider panel. Autofactum verifies the credential, discovers available models,
+and persists the selected model without requiring startup arguments. Rotation
+and disconnect are handled from the same panel.
 
 The API key is written with mode `0600` under the service-owned
 `autofactum-state` volume. PostgreSQL stores only the provider name, API base
@@ -65,7 +90,7 @@ URL, selected model, and key fingerprint. The key is never returned by the API
 or written to logs, events, images, or the database. Tests use ephemeral mock
 credentials and never commit a key fixture.
 
-Because the browser submits the credential to Autofactum, use HTTPS or an
+Because the browser submits provider credentials to Autofactum, use HTTPS or an
 otherwise fully trusted management network before configuring a production
 credential.
 

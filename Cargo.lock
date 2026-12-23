@@ -103,6 +103,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -110,12 +111,16 @@ name = "autofactum-runtime"
 version = "0.1.0"
 dependencies = [
  "autofactum-domain",
+ "autofactum-model-provider",
  "autofactum-storage",
  "autofactum-workflow-schema",
+ "axum",
  "serde_json",
  "sha2",
  "sqlx",
+ "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

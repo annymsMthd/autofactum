@@ -4,7 +4,10 @@ use autofactum_domain::{BlueprintVersionId, RunId};
 use autofactum_github_adapter::{
     GithubOutputError, GithubSetupError, GithubSetupService, StoredGithubCredentialProvider,
 };
-use autofactum_model_provider::{ModelProviderError, ModelProviderService};
+use autofactum_model_provider::{
+    ModelProviderError, ModelProviderService,
+    openclaw_a2a::{OpenClawA2aError, OpenClawA2aService},
+};
 use autofactum_runtime::{FixtureScheduler, SchedulerError};
 use autofactum_storage::{NewBlueprintVersion, NewRun, PgRunRepository, StoreError};
 use autofactum_workflow_schema::Blueprint;
@@ -28,6 +31,7 @@ pub struct ApiState {
     github_setup: Arc<GithubSetupService>,
     github_credentials: Arc<StoredGithubCredentialProvider>,
     model_providers: Arc<ModelProviderService>,
+    openclaw_a2a: Arc<OpenClawA2aService>,
 }
 
 impl ApiState {
@@ -43,18 +47,29 @@ impl ApiState {
             repository.clone(),
             PathBuf::from("/var/lib/autofactum/secrets/openai-api-key"),
         );
+        let openclaw_a2a = OpenClawA2aService::new(
+            repository.clone(),
+            PathBuf::from("/var/lib/autofactum/secrets/openclaw-a2a-token"),
+        );
         Self {
             repository,
             pool,
             github_setup: Arc::new(github_setup),
             github_credentials: Arc::new(github_credentials),
             model_providers: Arc::new(model_providers),
+            openclaw_a2a: Arc::new(openclaw_a2a),
         }
     }
 
     #[must_use]
     pub fn with_model_provider_service(mut self, service: ModelProviderService) -> Self {
         self.model_providers = Arc::new(service);
+        self
+    }
+
+    #[must_use]
+    pub fn with_openclaw_a2a_service(mut self, service: OpenClawA2aService) -> Self {
+        self.openclaw_a2a = Arc::new(service);
         self
     }
 
@@ -83,6 +98,12 @@ pub fn router(state: ApiState) -> Router {
             get(github_settings).delete(disconnect_github),
         )
         .route("/v1/github/repositories", put(set_github_repositories))
+        .route(
+            "/v1/model-providers/openclaw",
+            get(openclaw_a2a_settings)
+                .put(configure_openclaw_a2a)
+                .delete(disconnect_openclaw_a2a),
+        )
         .route(
             "/v1/model-providers/openai",
             get(model_provider_settings)
@@ -126,7 +147,8 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
         json!({"status": settings.status})
     };
     let model_provider = state.model_providers.settings().await?;
-    let ready = model_provider.status != "invalid";
+    let openclaw = state.openclaw_a2a.settings().await?;
+    let ready = model_provider.status != "invalid" && openclaw.status != "invalid";
     let status = if ready {
         StatusCode::OK
     } else {
@@ -138,9 +160,40 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
             "status": if ready { "ready" } else { "not_ready" },
             "github": github,
             "model_provider": model_provider,
+            "openclaw": openclaw,
         })),
     )
         .into_response())
+}
+
+async fn openclaw_a2a_settings(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(serde_json::to_value(
+        state.openclaw_a2a.settings().await?,
+    )?))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfigureOpenClawA2aRequest {
+    endpoint: String,
+    agent_id: String,
+    token: String,
+}
+
+async fn configure_openclaw_a2a(
+    State(state): State<ApiState>,
+    Json(request): Json<ConfigureOpenClawA2aRequest>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(serde_json::to_value(
+        state
+            .openclaw_a2a
+            .configure(request.endpoint, request.agent_id, request.token)
+            .await?,
+    )?))
+}
+
+async fn disconnect_openclaw_a2a(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    state.openclaw_a2a.disconnect().await?;
+    openclaw_a2a_settings(State(state)).await
 }
 
 async fn model_provider_settings(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
@@ -452,6 +505,8 @@ enum ApiError {
     GithubOutput(#[from] GithubOutputError),
     #[error(transparent)]
     ModelProvider(#[from] ModelProviderError),
+    #[error(transparent)]
+    OpenClawA2a(#[from] OpenClawA2aError),
 }
 
 impl From<autofactum_workflow_schema::ValidationError> for ApiError {
@@ -483,6 +538,16 @@ impl IntoResponse for ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
             Self::ModelProvider(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::OpenClawA2a(
+                OpenClawA2aError::EmptyCredential
+                | OpenClawA2aError::InvalidRequest
+                | OpenClawA2aError::InvalidEndpoint,
+            ) => StatusCode::BAD_REQUEST,
+            Self::OpenClawA2a(OpenClawA2aError::NotConfigured) => StatusCode::NOT_FOUND,
+            Self::OpenClawA2a(OpenClawA2aError::AuthenticationRejected) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            Self::OpenClawA2a(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Store(_) | Self::Scheduler(_) | Self::Database(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -600,6 +665,34 @@ mod tests {
         let ready = response_json(ready).await;
         assert_eq!(ready["github"]["status"], "not_configured");
         assert_eq!(ready["model_provider"]["status"], "not_configured");
+        assert_eq!(ready["openclaw"]["status"], "not_configured");
+
+        let openclaw_settings = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/model-providers/openclaw")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(openclaw_settings.status(), StatusCode::OK);
+        let openclaw_settings = response_json(openclaw_settings).await;
+        assert_eq!(openclaw_settings["status"], "not_configured");
+
+        let invalid_openclaw = app
+            .clone()
+            .oneshot(
+                Request::put("/v1/model-providers/openclaw")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"endpoint": "invalid", "agent_id": "", "token": ""}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid_openclaw.status(), StatusCode::BAD_REQUEST);
 
         let model_provider_settings = app
             .clone()

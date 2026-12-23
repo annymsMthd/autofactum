@@ -1,3 +1,5 @@
+pub mod openclaw_a2a;
+
 use std::{
     fs::OpenOptions,
     io::Write,
