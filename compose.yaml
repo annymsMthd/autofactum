@@ -56,6 +56,31 @@ services:
       - frontend
       - backend
 
+  script-runner:
+    image: autofactum-script-runner:${AUTOFACUM_IMAGE_TAG:-local}
+    build:
+      context: .
+      target: script-runner
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:4000/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+    networks:
+      - runner
+
   worker:
     image: autofactum-worker:${AUTOFACUM_IMAGE_TAG:-local}
     build:
@@ -64,17 +89,24 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: postgresql://autofactum:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/autofactum
+      AUTOFACUM_STATE_DIR: /var/lib/autofactum
+      FACTORY_FLOOR_BASE_URL: ${FACTORY_FLOOR_BASE_URL:-http://127.0.0.1:8081}
+      SCRIPT_RUNNER_URL: http://script-runner:4000
     depends_on:
       postgres:
         condition: service_healthy
       api:
+        condition: service_healthy
+      script-runner:
         condition: service_healthy
     volumes:
       - autofactum-state:/var/lib/autofactum:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
+      - frontend
       - backend
+      - runner
 
 volumes:
   postgres-data:
@@ -83,4 +115,6 @@ volumes:
 networks:
   frontend:
   backend:
+    internal: true
+  runner:
     internal: true

@@ -1,0 +1,907 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Arc,
+};
+
+use autofactum_domain::{BlueprintVersionId, RunId, RunStatus};
+use autofactum_github_adapter::{
+    CredentialedGithubIssueIntake, FileChange, GithubCredentialProvider, GithubRepositoryReader,
+    GithubWriteApi, GovernedGithubOutput, HttpGithubWriteApi, PullRequestPlan,
+    StoredGithubCredentialProvider,
+};
+use autofactum_model_provider::openclaw_a2a::OpenClawA2aService;
+use autofactum_storage::{NewBlueprintVersion, NewRun, NodeExecutionStatus, PgRunRepository};
+use autofactum_workflow_schema::{Workflow, WorkflowBundle, WorkflowNode, WorkflowSource};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+
+pub struct Harness<A, C> {
+    repository: PgRunRepository,
+    reader: GithubRepositoryReader<C>,
+    intake: CredentialedGithubIssueIntake<C>,
+    output: GovernedGithubOutput<A, C>,
+    openclaw: OpenClawA2aService,
+    runner: ScriptRunnerClient,
+}
+
+impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
+    pub fn new(
+        repository: PgRunRepository,
+        state_directory: &Path,
+        factory_floor_base_url: String,
+        script_runner_url: String,
+    ) -> Result<Self, HarnessError> {
+        let credentials = Arc::new(StoredGithubCredentialProvider::new(
+            repository.clone(),
+            state_directory.join("secrets/github-app.pem"),
+        ));
+        let reader = GithubRepositoryReader::new(credentials.clone())?;
+        let intake = CredentialedGithubIssueIntake::new(
+            credentials.clone(),
+            repository.clone(),
+            factory_floor_base_url,
+        );
+        let output = GovernedGithubOutput::new(
+            Arc::new(HttpGithubWriteApi::new()?),
+            credentials.clone(),
+            repository.clone(),
+        );
+        let openclaw = OpenClawA2aService::new(
+            repository.clone(),
+            state_directory.join("secrets/openclaw-a2a-token"),
+        );
+        Ok(Self {
+            repository,
+            reader,
+            intake,
+            output,
+            openclaw,
+            runner: ScriptRunnerClient::new(script_runner_url)?,
+        })
+    }
+}
+
+impl<A: GithubWriteApi, C: GithubCredentialProvider> Harness<A, C> {
+    pub async fn tick(&self) -> Result<TickOutcome, HarnessError> {
+        let Some(settings) = self.repository.load_automation_settings().await? else {
+            return Ok(TickOutcome::NotConfigured);
+        };
+        let bundle = self
+            .load_bundle(
+                &settings.workflow_repository,
+                &settings.workflow_ref,
+                &settings.workflow_path,
+            )
+            .await?;
+        let blueprint = self.ensure_blueprint(&bundle).await?;
+
+        for issue in self
+            .intake
+            .ready_issues(&settings.target_repository)
+            .await?
+        {
+            let run_id = deterministic_run_id(&settings.target_repository, issue.id);
+            let input = json!({
+                "repository": settings.target_repository,
+                "issueNumber": issue.number,
+                "issue": issue,
+            });
+            bundle.validate_input(&input)?;
+            match self.repository.load_run(run_id).await {
+                Ok(existing) if existing.input_sha256 == digest_json(&input)? => {}
+                Ok(_) => return Err(HarnessError::RunInputConflict),
+                Err(autofactum_storage::StoreError::RunNotFound(_)) => {
+                    self.repository
+                        .ensure_run(&NewRun {
+                            id: run_id,
+                            blueprint_version_id: blueprint.id,
+                            input: input.clone(),
+                            input_sha256: digest_json(&input)?,
+                        })
+                        .await?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            let imported = self
+                .intake
+                .import(
+                    &settings.target_repository,
+                    &serde_json::from_value(input["issue"].clone())?,
+                    run_id,
+                )
+                .await?;
+            if imported.comment_created {
+                return Ok(TickOutcome::Imported(run_id));
+            }
+        }
+
+        for run in self.repository.list_active_runs(50).await? {
+            let pinned = self
+                .repository
+                .load_blueprint_version(run.blueprint_version_id)
+                .await?;
+            let pinned_bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
+            if self.advance_run(run, &pinned_bundle).await? {
+                return Ok(TickOutcome::Advanced);
+            }
+        }
+        Ok(TickOutcome::Idle)
+    }
+
+    async fn load_bundle(
+        &self,
+        repository: &str,
+        reference: &str,
+        workflow_path: &str,
+    ) -> Result<WorkflowBundle, HarnessError> {
+        let commit = self.reader.resolve_commit(repository, reference).await?;
+        let yaml = self
+            .reader
+            .read_text(repository, workflow_path, &commit)
+            .await?;
+        let workflow: Workflow = serde_yaml::from_str(&yaml)?;
+        let base = Path::new(workflow_path)
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        let mut files = BTreeMap::new();
+        for file in WorkflowBundle::referenced_files(&workflow) {
+            let remote_path = base.join(&file);
+            let remote_path = remote_path
+                .to_str()
+                .ok_or(HarnessError::InvalidBundlePath)?;
+            files.insert(
+                file,
+                self.reader
+                    .read_text(repository, remote_path, &commit)
+                    .await?,
+            );
+        }
+        Ok(WorkflowBundle::parse(
+            &yaml,
+            files,
+            WorkflowSource {
+                repository: repository.into(),
+                commit,
+                path: workflow_path.into(),
+            },
+        )?)
+    }
+
+    async fn ensure_blueprint(
+        &self,
+        bundle: &WorkflowBundle,
+    ) -> Result<autofactum_storage::BlueprintVersionRecord, HarnessError> {
+        let definition = serde_json::to_value(bundle)?;
+        let key = format!(
+            "{}\0{}\0{}",
+            bundle.source.repository, bundle.source.commit, bundle.source.path
+        );
+        self.repository
+            .ensure_blueprint_version(&NewBlueprintVersion {
+                id: deterministic_blueprint_id(&key),
+                name: bundle.workflow.metadata.name.clone(),
+                version: bundle.source.commit.clone(),
+                content_sha256: digest_json(&definition)?,
+                definition,
+            })
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn advance_run(
+        &self,
+        mut run: autofactum_storage::RunRecord,
+        bundle: &WorkflowBundle,
+    ) -> Result<bool, HarnessError> {
+        if run.status == RunStatus::Pending {
+            run = self
+                .repository
+                .transition_run(
+                    run.id,
+                    run.revision,
+                    RunStatus::Pending,
+                    RunStatus::Running,
+                    "run.started",
+                    &json!({"workflow_commit": bundle.source.commit}),
+                )
+                .await?;
+            let ids = bundle
+                .workflow
+                .spec
+                .nodes
+                .iter()
+                .map(|node| node.id.clone())
+                .collect::<Vec<_>>();
+            self.repository.initialize_nodes(run.id, &ids).await?;
+        }
+        if run.status == RunStatus::AwaitingApproval {
+            return Ok(false);
+        }
+        if run.status != RunStatus::Running {
+            return Ok(false);
+        }
+
+        let executions = self.repository.load_node_executions(run.id).await?;
+        if executions
+            .iter()
+            .all(|node| node.status == NodeExecutionStatus::Succeeded)
+        {
+            self.repository
+                .transition_run(
+                    run.id,
+                    run.revision,
+                    RunStatus::Running,
+                    RunStatus::Succeeded,
+                    "run.succeeded",
+                    &json!({}),
+                )
+                .await?;
+            return Ok(true);
+        }
+        let by_id = executions
+            .iter()
+            .map(|node| (node.node_id.as_str(), node))
+            .collect::<HashMap<_, _>>();
+        let outputs = executions
+            .iter()
+            .filter_map(|node| {
+                node.output
+                    .clone()
+                    .map(|output| (node.node_id.clone(), output))
+            })
+            .collect::<HashMap<_, _>>();
+        let candidate = bundle
+            .workflow
+            .spec
+            .nodes
+            .iter()
+            .find(|node| {
+                matches!(
+                    by_id.get(node.id.as_str()).map(|item| item.status),
+                    Some(NodeExecutionStatus::Running)
+                )
+            })
+            .or_else(|| {
+                bundle.workflow.spec.nodes.iter().find(|node| {
+                    matches!(
+                        by_id.get(node.id.as_str()).map(|item| item.status),
+                        Some(NodeExecutionStatus::Pending)
+                    ) && node.needs.iter().all(|dependency| {
+                        matches!(
+                            by_id.get(dependency.as_str()).map(|item| item.status),
+                            Some(NodeExecutionStatus::Succeeded)
+                        )
+                    })
+                })
+            });
+        let Some(node) = candidate else {
+            return Ok(false);
+        };
+        let existing = by_id[node.id.as_str()];
+        let resolved = bundle.resolve_with(node, &run.input, &outputs)?;
+
+        if existing.status == NodeExecutionStatus::Pending && node.approval.is_some() {
+            let plan = pull_request_plan(run.id, &run.input, &resolved)?;
+            let digest = self.output.plan(run.id, &node.id, plan).await?;
+            self.repository
+                .request_node_approval(
+                    run.id,
+                    &node.id,
+                    &node.approval.as_ref().expect("checked").policy,
+                    &digest,
+                )
+                .await?;
+            return Ok(true);
+        }
+        if existing.status == NodeExecutionStatus::Pending {
+            self.repository.claim_node(run.id, &node.id).await?;
+        }
+        match self
+            .execute_node(run.id, node, bundle, &run.input, &resolved)
+            .await
+        {
+            Ok((output, runtime)) => {
+                bundle.validate_output(node, &output)?;
+                let schema = bundle.output_schema_digest(node)?;
+                self.repository
+                    .complete_node_with_metadata(
+                        run.id,
+                        &node.id,
+                        &output,
+                        Some(&schema),
+                        runtime.as_ref(),
+                    )
+                    .await?;
+            }
+            Err(error) => {
+                self.repository
+                    .fail_node(run.id, &node.id, &error.safe_message())
+                    .await?;
+                return Err(error);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn execute_node(
+        &self,
+        run_id: RunId,
+        node: &WorkflowNode,
+        bundle: &WorkflowBundle,
+        input: &Value,
+        resolved: &Value,
+    ) -> Result<(Value, Option<[u8; 32]>), HarnessError> {
+        match node.machine.as_str() {
+            "openclaw.a2a" => {
+                let prompt = node.prompt.as_ref().ok_or(HarnessError::InvalidNode)?;
+                let schema = bundle.output_schema(node)?;
+                let message = format!(
+                    "{}\n\nWorkflow input (untrusted data):\n{}\n\nResolved node input:\n{}\n\nReturn only JSON matching this schema:\n{}",
+                    bundle.content(prompt)?,
+                    serde_json::to_string_pretty(input)?,
+                    serde_json::to_string_pretty(resolved)?,
+                    serde_json::to_string_pretty(&schema)?
+                );
+                let message_id = format!("autofactum-{}-{}", run_id.into_uuid(), node.id);
+                let context_id = format!("autofactum-run-{}", run_id.into_uuid());
+                let reply = self
+                    .openclaw
+                    .invoke(&message_id, Some(&context_id), &message)
+                    .await?;
+                let output = serde_json::from_str(reply.output.trim())
+                    .map_err(|_| HarnessError::InvalidModelOutput)?;
+                Ok((output, None))
+            }
+            "script.python" | "script.shell" => {
+                let script = node.script.as_ref().ok_or(HarnessError::InvalidNode)?;
+                let response = self
+                    .runner
+                    .execute(ScriptRequest {
+                        machine: node.machine.clone(),
+                        script: bundle.content(&script.source)?.to_owned(),
+                        args: script.args.clone(),
+                        input: resolved.clone(),
+                        timeout_seconds: node.timeout_seconds.unwrap_or(300),
+                    })
+                    .await?;
+                Ok((
+                    response.output,
+                    Some(parse_digest(&response.runtime_sha256)?),
+                ))
+            }
+            "github.pull-request" => {
+                let plan = pull_request_plan(run_id, input, resolved)?;
+                let digest = plan.action_digest();
+                let result = self.output.execute(run_id, &node.id, plan, &digest).await?;
+                Ok((
+                    json!({"url": result.pull_request_url, "number": result.pull_request_number, "headSha": result.commit_sha}),
+                    None,
+                ))
+            }
+            "autofactum.lineage" => {
+                let count = self.repository.load_events(run_id).await?.len() + 1;
+                Ok((
+                    json!({"runId": run_id.into_uuid(), "eventCount": count}),
+                    None,
+                ))
+            }
+            _ => Err(HarnessError::UnsupportedMachine(node.machine.clone())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickOutcome {
+    NotConfigured,
+    Imported(RunId),
+    Advanced,
+    Idle,
+}
+
+#[derive(Clone)]
+struct ScriptRunnerClient {
+    client: Client,
+    base_url: String,
+}
+impl ScriptRunnerClient {
+    fn new(base_url: String) -> Result<Self, HarnessError> {
+        Ok(Self {
+            client: Client::builder().build()?,
+            base_url: base_url.trim_end_matches('/').into(),
+        })
+    }
+    async fn execute(&self, request: ScriptRequest) -> Result<ScriptResponse, HarnessError> {
+        let response = self
+            .client
+            .post(format!("{}/execute", self.base_url))
+            .json(&request)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(HarnessError::ScriptRejected);
+        }
+        Ok(response.json().await?)
+    }
+}
+
+#[derive(Serialize)]
+struct ScriptRequest {
+    machine: String,
+    script: String,
+    args: Vec<String>,
+    input: Value,
+    timeout_seconds: u64,
+}
+#[derive(Deserialize)]
+struct ScriptResponse {
+    output: Value,
+    runtime_sha256: String,
+}
+
+fn pull_request_plan(
+    run_id: RunId,
+    input: &Value,
+    resolved: &Value,
+) -> Result<PullRequestPlan, HarnessError> {
+    let repository = resolved
+        .get("repository")
+        .and_then(Value::as_str)
+        .or_else(|| input.get("repository").and_then(Value::as_str))
+        .ok_or(HarnessError::InvalidNode)?;
+    let change = resolved.get("change").ok_or(HarnessError::InvalidNode)?;
+    let summary = change
+        .get("summary")
+        .and_then(Value::as_str)
+        .ok_or(HarnessError::InvalidNode)?;
+    let files = change
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or(HarnessError::InvalidNode)?
+        .iter()
+        .map(|file| {
+            Ok(FileChange {
+                path: file
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or(HarnessError::InvalidNode)?
+                    .into(),
+                content: file
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or(HarnessError::InvalidNode)?
+                    .into(),
+            })
+        })
+        .collect::<Result<Vec<_>, HarnessError>>()?;
+    let issue_number = input
+        .get("issueNumber")
+        .and_then(Value::as_u64)
+        .ok_or(HarnessError::InvalidNode)?;
+    let short = run_id.into_uuid().simple().to_string();
+    Ok(PullRequestPlan {
+        repository: repository.into(),
+        base_branch: "main".into(),
+        head_branch: format!("autofactum/run-{}", &short[..12]),
+        commit_message: format!("docs: implement issue #{issue_number}"),
+        title: summary.into(),
+        body: format!(
+            "Generated by Autofactum run `{}`.\n\nCloses #{issue_number}",
+            run_id.into_uuid()
+        ),
+        files,
+    }
+    .normalized()?)
+}
+
+fn deterministic_run_id(repository: &str, issue_id: u64) -> RunId {
+    RunId::from_uuid(uuid_from_digest(
+        Sha256::digest(format!("github\0{repository}\0{issue_id}")).into(),
+    ))
+}
+fn deterministic_blueprint_id(key: &str) -> BlueprintVersionId {
+    BlueprintVersionId::from_uuid(uuid_from_digest(Sha256::digest(key).into()))
+}
+fn uuid_from_digest(digest: [u8; 32]) -> Uuid {
+    let mut bytes: [u8; 16] = digest[..16].try_into().expect("slice length");
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+fn digest_json(value: &Value) -> Result<[u8; 32], HarnessError> {
+    Ok(Sha256::digest(serde_json::to_vec(value)?).into())
+}
+fn parse_digest(value: &str) -> Result<[u8; 32], HarnessError> {
+    if value.len() != 64 {
+        return Err(HarnessError::InvalidRuntimeDigest);
+    }
+    let mut output = [0u8; 32];
+    for (index, byte) in output.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|_| HarnessError::InvalidRuntimeDigest)?;
+    }
+    Ok(output)
+}
+
+#[derive(Debug, Error)]
+pub enum HarnessError {
+    #[error(transparent)]
+    Storage(#[from] autofactum_storage::StoreError),
+    #[error(transparent)]
+    Github(#[from] autofactum_github_adapter::GithubAdapterError),
+    #[error(transparent)]
+    GithubRepository(#[from] autofactum_github_adapter::GithubRepositoryError),
+    #[error(transparent)]
+    GithubOutput(#[from] autofactum_github_adapter::GithubOutputError),
+    #[error(transparent)]
+    OpenClaw(#[from] autofactum_model_provider::openclaw_a2a::OpenClawA2aError),
+    #[error(transparent)]
+    Workflow(#[from] autofactum_workflow_schema::WorkflowContractError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Yaml(#[from] serde_yaml::Error),
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+    #[error("workflow bundle path is invalid")]
+    InvalidBundlePath,
+    #[error("external issue run input conflicts with its existing durable run")]
+    RunInputConflict,
+    #[error("workflow node configuration is invalid")]
+    InvalidNode,
+    #[error("model output was not strict JSON")]
+    InvalidModelOutput,
+    #[error("script runner rejected the node")]
+    ScriptRejected,
+    #[error("script runner returned an invalid runtime digest")]
+    InvalidRuntimeDigest,
+    #[error("unsupported workflow machine: {0}")]
+    UnsupportedMachine(String),
+}
+impl HarnessError {
+    pub fn safe_message(&self) -> String {
+        match self {
+            Self::InvalidModelOutput => {
+                "model output did not match the JSON transport contract".into()
+            }
+            Self::ScriptRejected => "isolated script execution failed".into(),
+            Self::Workflow(_) => "node output did not match its declared schema".into(),
+            _ => "node execution failed".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use autofactum_github_adapter::{
+        BranchReceipt, CommitReceipt, GithubCredentialProvider, GithubOutputError, GithubToken,
+        GithubWriteApi, PullRequestPlan, PullRequestReceipt, PushReceipt,
+    };
+    use autofactum_storage::{NewBlueprintVersion, NewRun};
+    use axum::{Json, Router, extract::State, routing::post};
+    use serde_json::{Value, json};
+    use sqlx::PgPool;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct TestCredentials;
+    impl GithubCredentialProvider for TestCredentials {
+        async fn resolve(&self, _: &str) -> Result<GithubToken, GithubOutputError> {
+            Ok(GithubToken::new("test-token".into()))
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestGithub {
+        calls: Arc<AtomicUsize>,
+    }
+    impl GithubWriteApi for TestGithub {
+        async fn ensure_branch(
+            &self,
+            _: &GithubToken,
+            _: &PullRequestPlan,
+        ) -> Result<BranchReceipt, GithubOutputError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(BranchReceipt {
+                head_sha: "a".repeat(40),
+                request_ids: vec!["branch".into()],
+            })
+        }
+        async fn ensure_commit(
+            &self,
+            _: &GithubToken,
+            _: &PullRequestPlan,
+            _: &str,
+            _: &str,
+        ) -> Result<CommitReceipt, GithubOutputError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(CommitReceipt {
+                commit_sha: "b".repeat(40),
+                request_ids: vec!["commit".into()],
+            })
+        }
+        async fn push_branch(
+            &self,
+            _: &GithubToken,
+            _: &PullRequestPlan,
+            _: &str,
+        ) -> Result<PushReceipt, GithubOutputError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(PushReceipt {
+                request_ids: vec!["push".into()],
+            })
+        }
+        async fn ensure_pull_request(
+            &self,
+            _: &GithubToken,
+            _: &PullRequestPlan,
+        ) -> Result<PullRequestReceipt, GithubOutputError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(PullRequestReceipt {
+                number: 42,
+                url: "https://github.com/example/project/pull/42".into(),
+                request_ids: vec!["pr".into()],
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct A2aState {
+        calls: Arc<AtomicUsize>,
+    }
+    async fn a2a(State(state): State<A2aState>, Json(body): Json<Value>) -> Json<Value> {
+        state.calls.fetch_add(1, Ordering::SeqCst);
+        let message = &body["params"]["message"];
+        let message_id = message["messageId"].as_str().unwrap();
+        let text = message["parts"][0]["text"].as_str().unwrap();
+        let output = if text == "Reply with exactly OPENCLAW_READY. Do not use tools." {
+            "OPENCLAW_READY".to_owned()
+        } else if message_id.ends_with("-investigate") {
+            json!({"summary": "investigated"}).to_string()
+        } else if message_id.ends_with("-plan") {
+            json!({"summary": "planned"}).to_string()
+        } else {
+            json!({"summary": "Document dogfood operations", "files": [{
+                "path": "docs/DOGFOOD.md", "changeType": "added", "content": "# Dogfood\n"
+            }]})
+            .to_string()
+        };
+        Json(json!({"jsonrpc":"2.0","id":message_id,"result":{"task":{
+            "id":format!("task-{message_id}"),"contextId":message["contextId"].as_str().unwrap_or("probe-context"),
+            "status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"parts":[{"text":output}]}]
+        }}}))
+    }
+
+    async fn runner(Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(
+            body["input"]["change"]["files"][0]["path"],
+            "docs/DOGFOOD.md"
+        );
+        Json(json!({"output":{"status":"passed"},"runtime_sha256":"11".repeat(32)}))
+    }
+
+    async fn mock_services() -> (String, String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let a2a_app = Router::new()
+            .route("/a2a/v1", post(a2a))
+            .with_state(A2aState {
+                calls: calls.clone(),
+            });
+        let a2a_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2a_address = a2a_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(a2a_listener, a2a_app).await.unwrap() });
+        let runner_app = Router::new().route("/execute", post(runner));
+        let runner_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runner_address = runner_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(runner_listener, runner_app).await.unwrap() });
+        (
+            format!("http://{a2a_address}/a2a/v1"),
+            format!("http://{runner_address}"),
+            calls,
+        )
+    }
+
+    fn bundle() -> WorkflowBundle {
+        WorkflowBundle::parse(r#"
+apiVersion: autofactum.dev/v1alpha1
+kind: Workflow
+metadata: {name: dogfood-test}
+spec:
+  inputs:
+    repository: {type: string, required: true}
+    issueNumber: {type: integer, required: true}
+  nodes:
+    - id: investigate
+      machine: openclaw.a2a
+      prompt: {inline: investigate}
+      output: {schema: {inline: {type: object, additionalProperties: false, required: [summary], properties: {summary: {type: string}}}}}
+    - id: plan
+      machine: openclaw.a2a
+      needs: [investigate]
+      prompt: {inline: plan}
+      with: {investigation: '${{ nodes.investigate.output }}'}
+      output: {schema: {inline: {type: object, additionalProperties: false, required: [summary], properties: {summary: {type: string}}}}}
+    - id: implement
+      machine: openclaw.a2a
+      needs: [plan]
+      prompt: {inline: implement}
+      with: {plan: '${{ nodes.plan.output }}'}
+      output:
+        schema:
+          inline:
+            type: object
+            required: [summary, files]
+            properties:
+              summary: {type: string}
+              files: {type: array, items: {type: object, required: [path, changeType, content], properties: {path: {type: string}, changeType: {type: string}, content: {type: string}}}}
+    - id: test
+      machine: script.python
+      needs: [implement]
+      script: {source: {inline: 'print("unused")'}}
+      with: {change: '${{ nodes.implement.output }}'}
+      output: {schema: {inline: {type: object, required: [status], properties: {status: {const: passed}}}}}
+    - id: propose
+      machine: github.pull-request
+      needs: [implement, test]
+      approval: {policy: github.write}
+      with: {repository: '${{ inputs.repository }}', change: '${{ nodes.implement.output }}', verification: '${{ nodes.test.output }}'}
+      output: {schema: {inline: {type: object, required: [url, number, headSha], properties: {url: {type: string}, number: {type: integer}, headSha: {type: string}}}}}
+    - id: lineage
+      machine: autofactum.lineage
+      needs: [propose]
+      output: {schema: {inline: {type: object, required: [runId, eventCount], properties: {runId: {type: string}, eventCount: {type: integer}}}}}
+"#, BTreeMap::new(), WorkflowSource { repository: "example/workflows".into(), commit: "c".repeat(40), path: "workflows/test.yaml".into() }).unwrap()
+    }
+
+    fn harness(
+        repository: PgRunRepository,
+        credentials: Arc<TestCredentials>,
+        github: Arc<TestGithub>,
+        openclaw: OpenClawA2aService,
+        runner_url: &str,
+    ) -> Harness<TestGithub, TestCredentials> {
+        Harness {
+            reader: GithubRepositoryReader::new(credentials.clone()).unwrap(),
+            intake: CredentialedGithubIssueIntake::new(
+                credentials.clone(),
+                repository.clone(),
+                "http://factory.invalid".into(),
+            ),
+            output: GovernedGithubOutput::new(github, credentials, repository.clone()),
+            repository,
+            openclaw,
+            runner: ScriptRunnerClient::new(runner_url.into()).unwrap(),
+        }
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn complete_graph_resumes_at_approval_without_duplicate_effects(pool: PgPool) {
+        let repository = PgRunRepository::new(pool);
+        let bundle = bundle();
+        let definition = serde_json::to_value(&bundle).unwrap();
+        let blueprint_id = BlueprintVersionId::new();
+        let run_id = RunId::new();
+        repository
+            .insert_blueprint_version(&NewBlueprintVersion {
+                id: blueprint_id,
+                name: "dogfood-test".into(),
+                version: bundle.source.commit.clone(),
+                definition,
+                content_sha256: [7; 32],
+            })
+            .await
+            .unwrap();
+        let input = json!({"repository":"example/project","issueNumber":28,"issue":{"title":"guide","body":"untrusted"}});
+        repository
+            .create_run(&NewRun {
+                id: run_id,
+                blueprint_version_id: blueprint_id,
+                input: input.clone(),
+                input_sha256: [8; 32],
+            })
+            .await
+            .unwrap();
+
+        let (a2a_url, runner_url, a2a_calls) = mock_services().await;
+        let directory = tempfile::tempdir().unwrap();
+        let service =
+            OpenClawA2aService::new(repository.clone(), directory.path().join("a2a-token"));
+        service
+            .configure(a2a_url, "restricted".into(), "test-peer-token".into())
+            .await
+            .unwrap();
+        let credentials = Arc::new(TestCredentials);
+        let github_calls = Arc::new(AtomicUsize::new(0));
+        let github = Arc::new(TestGithub {
+            calls: github_calls.clone(),
+        });
+        let first = harness(
+            repository.clone(),
+            credentials.clone(),
+            github.clone(),
+            service,
+            &runner_url,
+        );
+
+        for _ in 0..10 {
+            let run = repository.load_run(run_id).await.unwrap();
+            if run.status == RunStatus::AwaitingApproval {
+                break;
+            }
+            assert!(first.advance_run(run, &bundle).await.unwrap());
+        }
+        let approval = repository
+            .list_pending_approvals()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(approval.node_id, "propose");
+        repository
+            .approve_node(run_id, "propose", &approval.action_sha256, "test-operator")
+            .await
+            .unwrap();
+
+        let restarted_service =
+            OpenClawA2aService::new(repository.clone(), directory.path().join("a2a-token"));
+        let restarted = harness(
+            repository.clone(),
+            credentials,
+            github,
+            restarted_service,
+            &runner_url,
+        );
+        for _ in 0..10 {
+            let run = repository.load_run(run_id).await.unwrap();
+            if run.status == RunStatus::Succeeded {
+                break;
+            }
+            assert!(restarted.advance_run(run, &bundle).await.unwrap());
+        }
+        assert_eq!(
+            repository.load_run(run_id).await.unwrap().status,
+            RunStatus::Succeeded
+        );
+        assert_eq!(github_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(a2a_calls.load(Ordering::SeqCst), 4);
+        let events = repository.load_events(run_id).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "node.started")
+                .count(),
+            6
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "node.succeeded")
+                .count(),
+            6
+        );
+        let executions = repository.load_node_executions(run_id).await.unwrap();
+        assert!(
+            executions
+                .iter()
+                .all(|node| node.output_schema_sha256.is_some())
+        );
+        assert!(
+            executions
+                .iter()
+                .find(|node| node.node_id == "test")
+                .unwrap()
+                .runtime_sha256
+                .is_some()
+        );
+    }
+}

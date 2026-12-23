@@ -5,7 +5,8 @@ WORKDIR /app
 COPY . .
 RUN cargo build --locked --release \
     --package autofactum-api \
-    --package autofactum-worker
+    --package autofactum-worker \
+    --package autofactum-script-runner
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
@@ -23,3 +24,16 @@ ENTRYPOINT ["/usr/local/bin/autofactum-api"]
 FROM runtime AS worker
 COPY --from=builder /app/target/release/autofactum-worker /usr/local/bin/autofactum-worker
 ENTRYPOINT ["/usr/local/bin/autofactum-worker"]
+
+FROM debian:bookworm-slim AS script-runner-runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash ca-certificates curl python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10002 --create-home runner
+USER runner
+
+FROM script-runner-runtime AS script-runner
+COPY --from=builder /app/target/release/autofactum-script-runner /usr/local/bin/autofactum-script-runner
+ENV BIND_ADDR=0.0.0.0:4000
+EXPOSE 4000
+ENTRYPOINT ["/usr/local/bin/autofactum-script-runner"]

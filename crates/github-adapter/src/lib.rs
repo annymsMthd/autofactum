@@ -1,10 +1,12 @@
 mod github_app;
 mod github_setup;
 mod output;
+mod repository;
 
 pub use github_app::*;
 pub use github_setup::*;
 pub use output::*;
+pub use repository::*;
 
 use std::sync::Arc;
 
@@ -273,6 +275,8 @@ pub enum GithubAdapterError {
     NotReady,
     #[error("GitHub issue number does not fit the storage model")]
     InvalidIssueNumber,
+    #[error(transparent)]
+    Credentials(#[from] GithubOutputError),
 }
 
 async fn ensure_success(

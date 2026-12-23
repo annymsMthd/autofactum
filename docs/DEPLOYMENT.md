@@ -174,3 +174,21 @@ backup first. Destructive schema rollback is never automatic.
 the images, applies migrations, confirms PostgreSQL is not published, checks
 restart behavior, performs a backup/restore round trip, exercises image-tag
 rollback, and removes the test environment.
+
+## Automation worker
+
+Factory Floor owns the issue-to-PR automation settings. In **Automation**, select
+the target repository, the workflow repository, the bundle-relative workflow
+path, and a Git reference. The worker resolves that reference to an immutable
+commit before creating a run and stores the complete resolved bundle with the
+run's blueprint version.
+
+Issues are imported only when they carry the `autofactum:ready` label. Node
+outputs are validated against their declared JSON Schemas before becoming
+available downstream. OpenClaw A2A nodes reuse deterministic message IDs,
+script nodes run in the secret-free `script-runner` service without network
+access, and GitHub writes pause for an exact-digest approval in Factory Floor.
+
+Set `FACTORY_FLOOR_BASE_URL` in the local ignored deployment environment to the
+operator-reachable Factory Floor origin so the idempotent issue comment links
+to the correct run. Do not commit deployment addresses or credentials.

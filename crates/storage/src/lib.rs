@@ -1,4 +1,5 @@
 use autofactum_domain::{BlueprintVersionId, RunId, RunStatus};
+use serde::Serialize;
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
 use thiserror::Error;
@@ -91,6 +92,14 @@ pub struct GithubAppConnectionRecord {
     pub pem_sha256: [u8; 32],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AutomationSettingsRecord {
+    pub target_repository: String,
+    pub workflow_repository: String,
+    pub workflow_path: String,
+    pub workflow_ref: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelProviderConnectionRecord {
     pub provider: String,
@@ -161,6 +170,8 @@ pub struct NodeExecutionRecord {
     pub status: NodeExecutionStatus,
     pub attempt: i32,
     pub output: Option<Value>,
+    pub output_schema_sha256: Option<[u8; 32]>,
+    pub runtime_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Error)]
@@ -196,6 +207,10 @@ pub enum StoreError {
     InvalidGithubConnection,
     #[error("database contained invalid model provider connection data")]
     InvalidModelProviderConnection,
+    #[error("blueprint version conflicts with different content")]
+    BlueprintVersionConflict,
+    #[error("run conflicts with a different blueprint or input")]
+    RunConflict,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +242,47 @@ impl PgRunRepository {
         .await?;
 
         Ok(())
+    }
+
+    pub async fn ensure_blueprint_version(
+        &self,
+        blueprint: &NewBlueprintVersion,
+    ) -> Result<BlueprintVersionRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO blueprint_versions
+                (id, name, version, definition, content_sha256)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(blueprint.id.into_uuid())
+        .bind(&blueprint.name)
+        .bind(&blueprint.version)
+        .bind(&blueprint.definition)
+        .bind(blueprint.content_sha256.as_slice())
+        .execute(&mut *transaction)
+        .await?;
+        let row = sqlx::query(
+            "SELECT id, name, version, definition, content_sha256
+             FROM blueprint_versions WHERE name = $1 AND version = $2",
+        )
+        .bind(&blueprint.name)
+        .bind(&blueprint.version)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let digest: Vec<u8> = row.try_get("content_sha256")?;
+        let record = BlueprintVersionRecord {
+            id: BlueprintVersionId::from_uuid(row.try_get("id")?),
+            name: row.try_get("name")?,
+            version: row.try_get("version")?,
+            definition: row.try_get("definition")?,
+            content_sha256: digest.try_into().map_err(|_| StoreError::InvalidDigest)?,
+        };
+        if record.content_sha256 != blueprint.content_sha256 {
+            return Err(StoreError::BlueprintVersionConflict);
+        }
+        transaction.commit().await?;
+        Ok(record)
     }
 
     pub async fn load_blueprint_version(
@@ -479,6 +535,68 @@ impl PgRunRepository {
         })
     }
 
+    pub async fn ensure_run(&self, run: &NewRun) -> Result<RunRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO workflow_runs
+                (id, blueprint_version_id, status, input, input_sha256, revision)
+             VALUES ($1, $2, 'pending', $3, $4, 1)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(run.id.into_uuid())
+        .bind(run.blueprint_version_id.into_uuid())
+        .bind(&run.input)
+        .bind(run.input_sha256.as_slice())
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected()
+            == 1;
+
+        if inserted {
+            sqlx::query(
+                "INSERT INTO run_events (run_id, sequence, kind, payload)
+                 VALUES ($1, 1, 'run.created', $2)",
+            )
+            .bind(run.id.into_uuid())
+            .bind(serde_json::json!({
+                "blueprint_version_id": run.blueprint_version_id,
+                "input_sha256": hex_digest(&run.input_sha256),
+            }))
+            .execute(&mut *transaction)
+            .await?;
+        }
+
+        let row = sqlx::query(
+            "SELECT id, blueprint_version_id, status, input, input_sha256, revision
+             FROM workflow_runs WHERE id = $1",
+        )
+        .bind(run.id.into_uuid())
+        .fetch_one(&mut *transaction)
+        .await?;
+        let record = decode_run(row)?;
+        if record.blueprint_version_id != run.blueprint_version_id
+            || record.input_sha256 != run.input_sha256
+        {
+            return Err(StoreError::RunConflict);
+        }
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    pub async fn list_active_runs(&self, limit: i64) -> Result<Vec<RunRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, blueprint_version_id, status, input, input_sha256, revision
+             FROM workflow_runs
+             WHERE status IN ('pending', 'running', 'awaiting_approval')
+             ORDER BY created_at, id
+             LIMIT $1",
+        )
+        .bind(limit.clamp(1, 100))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(decode_run).collect()
+    }
+
     pub async fn list_runs(&self, limit: i64) -> Result<Vec<RunRecord>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, blueprint_version_id, status, input, input_sha256, revision
@@ -619,7 +737,7 @@ impl PgRunRepository {
         run_id: RunId,
     ) -> Result<Vec<NodeExecutionRecord>, StoreError> {
         let rows = sqlx::query(
-            "SELECT run_id, node_id, status, attempt, output
+            "SELECT run_id, node_id, status, attempt, output, output_schema_sha256, runtime_sha256
              FROM node_executions
              WHERE run_id = $1
              ORDER BY node_id",
@@ -641,7 +759,7 @@ impl PgRunRepository {
             "UPDATE node_executions
              SET status = 'running', attempt = attempt + 1, updated_at = now()
              WHERE run_id = $1 AND node_id = $2 AND status = 'pending'
-             RETURNING run_id, node_id, status, attempt, output",
+             RETURNING run_id, node_id, status, attempt, output, output_schema_sha256, runtime_sha256",
         )
         .bind(run_id.into_uuid())
         .bind(node_id)
@@ -680,16 +798,31 @@ impl PgRunRepository {
         node_id: &str,
         output: &Value,
     ) -> Result<NodeExecutionRecord, StoreError> {
+        self.complete_node_with_metadata(run_id, node_id, output, None, None)
+            .await
+    }
+
+    pub async fn complete_node_with_metadata(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        output: &Value,
+        output_schema_sha256: Option<&[u8; 32]>,
+        runtime_sha256: Option<&[u8; 32]>,
+    ) -> Result<NodeExecutionRecord, StoreError> {
         let mut transaction = self.pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE node_executions
-             SET status = 'succeeded', output = $3, updated_at = now()
+             SET status = 'succeeded', output = $3, output_schema_sha256 = $4,
+                 runtime_sha256 = $5, updated_at = now()
              WHERE run_id = $1 AND node_id = $2 AND status = 'running'
-             RETURNING run_id, node_id, status, attempt, output",
+             RETURNING run_id, node_id, status, attempt, output, output_schema_sha256, runtime_sha256",
         )
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(output)
+        .bind(output_schema_sha256.map(|digest| digest.as_slice()))
+        .bind(runtime_sha256.map(|digest| digest.as_slice()))
         .fetch_optional(&mut *transaction)
         .await?;
 
@@ -712,11 +845,51 @@ impl PgRunRepository {
             run_id,
             sequence,
             "node.succeeded",
-            &serde_json::json!({"node_id": node_id, "output": output}),
+            &serde_json::json!({
+                "node_id": node_id,
+                "output": output,
+                "output_schema_sha256": output_schema_sha256.map(hex_digest),
+                "runtime_sha256": runtime_sha256.map(hex_digest),
+            }),
         )
         .await?;
         transaction.commit().await?;
         Ok(record)
+    }
+
+    pub async fn fail_node(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        error: &str,
+    ) -> Result<RunRecord, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE node_executions SET status = 'failed', updated_at = now()
+             WHERE run_id = $1 AND node_id = $2 AND status IN ('pending', 'running')",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "UPDATE workflow_runs SET status = 'failed', revision = revision + 1, updated_at = now()
+             WHERE id = $1 AND status IN ('pending', 'running')",
+        )
+        .bind(run_id.into_uuid())
+        .execute(&mut *transaction)
+        .await?;
+        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        insert_event(
+            &mut transaction,
+            run_id,
+            sequence,
+            "node.failed",
+            &serde_json::json!({"node_id": node_id, "error": error}),
+        )
+        .await?;
+        transaction.commit().await?;
+        self.load_run(run_id).await
     }
 
     pub async fn request_node_approval(
@@ -1022,6 +1195,50 @@ impl PgRunRepository {
         Ok(())
     }
 
+    pub async fn save_automation_settings(
+        &self,
+        settings: &AutomationSettingsRecord,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO automation_settings
+                (singleton, target_repository, workflow_repository, workflow_path, workflow_ref)
+             VALUES (true, $1, $2, $3, $4)
+             ON CONFLICT (singleton) DO UPDATE SET
+                target_repository = EXCLUDED.target_repository,
+                workflow_repository = EXCLUDED.workflow_repository,
+                workflow_path = EXCLUDED.workflow_path,
+                workflow_ref = EXCLUDED.workflow_ref,
+                updated_at = now()",
+        )
+        .bind(&settings.target_repository)
+        .bind(&settings.workflow_repository)
+        .bind(&settings.workflow_path)
+        .bind(&settings.workflow_ref)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_automation_settings(
+        &self,
+    ) -> Result<Option<AutomationSettingsRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT target_repository, workflow_repository, workflow_path, workflow_ref
+             FROM automation_settings WHERE singleton = true",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            Ok(AutomationSettingsRecord {
+                target_repository: row.try_get("target_repository")?,
+                workflow_repository: row.try_get("workflow_repository")?,
+                workflow_path: row.try_get("workflow_path")?,
+                workflow_ref: row.try_get("workflow_ref")?,
+            })
+        })
+        .transpose()
+    }
+
     pub async fn save_model_provider_connection(
         &self,
         provider: &str,
@@ -1096,7 +1313,7 @@ async fn load_node_in_transaction(
     node_id: &str,
 ) -> Result<NodeExecutionRecord, StoreError> {
     let row = sqlx::query(
-        "SELECT run_id, node_id, status, attempt, output
+        "SELECT run_id, node_id, status, attempt, output, output_schema_sha256, runtime_sha256
          FROM node_executions
          WHERE run_id = $1 AND node_id = $2",
     )
@@ -1193,7 +1410,15 @@ fn decode_node(row: sqlx::postgres::PgRow) -> Result<NodeExecutionRecord, StoreE
             .map_err(StoreError::InvalidNodeStatus)?,
         attempt: row.try_get("attempt")?,
         output: row.try_get("output")?,
+        output_schema_sha256: optional_digest(row.try_get("output_schema_sha256")?)?,
+        runtime_sha256: optional_digest(row.try_get("runtime_sha256")?)?,
     })
+}
+
+fn optional_digest(value: Option<Vec<u8>>) -> Result<Option<[u8; 32]>, StoreError> {
+    value
+        .map(|digest| digest.try_into().map_err(|_| StoreError::InvalidDigest))
+        .transpose()
 }
 
 fn decode_run(row: sqlx::postgres::PgRow) -> Result<RunRecord, StoreError> {
@@ -1226,7 +1451,7 @@ mod tests {
     #[test]
     fn embeds_all_migrations() {
         let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -1283,6 +1508,43 @@ mod tests {
         assert_eq!(events[0].kind, "run.created");
         assert_eq!(events[1].sequence, 2);
         assert_eq!(events[1].kind, "run.started");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn ensure_run_is_idempotent_and_rejects_conflicting_input(pool: PgPool) {
+        let repository = PgRunRepository::new(pool);
+        let blueprint_id = BlueprintVersionId::new();
+        let run_id = RunId::new();
+        repository
+            .insert_blueprint_version(&NewBlueprintVersion {
+                id: blueprint_id,
+                name: "idempotent-run".into(),
+                version: "test".into(),
+                definition: json!({}),
+                content_sha256: [9; 32],
+            })
+            .await
+            .unwrap();
+        let run = NewRun {
+            id: run_id,
+            blueprint_version_id: blueprint_id,
+            input: json!({"issue": 28}),
+            input_sha256: [10; 32],
+        };
+        let first = repository.ensure_run(&run).await.unwrap();
+        let replay = repository.ensure_run(&run).await.unwrap();
+        assert_eq!(first, replay);
+        assert_eq!(repository.load_events(run_id).await.unwrap().len(), 1);
+
+        let error = repository
+            .ensure_run(&NewRun {
+                input: json!({"issue": 29}),
+                input_sha256: [11; 32],
+                ..run
+            })
+            .await
+            .expect_err("conflicting replay is rejected");
+        assert!(matches!(error, StoreError::RunConflict));
     }
 
     #[sqlx::test(migrations = "./migrations")]

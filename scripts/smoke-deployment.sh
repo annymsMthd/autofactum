@@ -26,7 +26,29 @@ export AUTOFACUM_ENV_FILE="$ENV_FILE"
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" build
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --wait --wait-timeout 120
 
-curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured")' >/dev/null
+curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_configured")' >/dev/null
+
+RUNNER_CONTAINER=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" ps --quiet script-runner)
+RUNNER_PORT_BINDINGS=$(docker inspect "$RUNNER_CONTAINER" --format '{{json .HostConfig.PortBindings}}')
+if [[ $RUNNER_PORT_BINDINGS != "{}" && $RUNNER_PORT_BINDINGS != "null" ]]; then
+  echo "Script runner unexpectedly has a published host port: $RUNNER_PORT_BINDINGS" >&2
+  exit 1
+fi
+RUNNER_NETWORKS=$(docker inspect "$RUNNER_CONTAINER" --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}')
+test "$(wc -w <<<"$RUNNER_NETWORKS")" -eq 1
+
+docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T script-runner \
+  sh -c 'test ! -r /var/lib/autofactum/secrets/github-app.pem && test ! -r /var/lib/autofactum/secrets/openclaw-a2a-token'
+RUNNER_RESULT=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T worker \
+  curl --fail --silent --show-error -H 'content-type: application/json' \
+  --data '{"machine":"script.python","script":"import json,sys; print(json.dumps({\"echo\": json.load(sys.stdin)[\"value\"]}))","input":{"value":"isolated"},"timeout_seconds":10}' \
+  http://script-runner:4000/execute)
+test "$(jq -r '.output.echo' <<<"$RUNNER_RESULT")" = "isolated"
+if docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T script-runner \
+  curl --fail --silent --max-time 3 https://api.github.com >/dev/null 2>&1; then
+  echo "Script runner unexpectedly reached the public network" >&2
+  exit 1
+fi
 
 POSTGRES_CONTAINER=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" ps --quiet postgres)
 PORT_BINDINGS=$(docker inspect "$POSTGRES_CONTAINER" --format '{{json .HostConfig.PortBindings}}')
@@ -54,15 +76,16 @@ RESTORED=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exe
   --command 'SELECT value FROM deployment_smoke')
 test "$RESTORED" = "preserved"
 
-docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" restart api worker
+docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" restart api worker script-runner
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --wait --wait-timeout 120
-curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured")' >/dev/null
+curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_configured")' >/dev/null
 
 # Exercise the documented image-tag rollback mechanism without changing data.
 sed -i 's/AUTOFACUM_IMAGE_TAG=smoke-candidate/AUTOFACUM_IMAGE_TAG=smoke-known-good/' "$ENV_FILE"
 docker tag autofactum-api:smoke-candidate autofactum-api:smoke-known-good
 docker tag autofactum-worker:smoke-candidate autofactum-worker:smoke-known-good
+docker tag autofactum-script-runner:smoke-candidate autofactum-script-runner:smoke-known-good
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --no-build --wait --wait-timeout 120
-curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured")' >/dev/null
+curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_configured")' >/dev/null
 
 echo "deployment smoke test passed"

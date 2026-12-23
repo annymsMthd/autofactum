@@ -44,7 +44,7 @@
     input { width: 100%; background: #0c1219; border: 1px solid var(--line); border-radius: .55rem; color: var(--text); padding: .65rem; margin: .5rem 0; }
     .actions { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
     .actions button { text-align: center; }
-    .github-settings, .provider-settings { grid-column: 1 / -1; }
+    .github-settings, .automation-settings, .provider-settings { grid-column: 1 / -1; }
     .github-grid, .provider-grid { display: grid; grid-template-columns: minmax(14rem, .7fr) minmax(20rem, 1.3fr); gap: 1rem; }
     .repository-option { display: flex; align-items: center; gap: .55rem; padding: .45rem 0; color: var(--text); }
     .repository-option input { width: auto; margin: 0; }
@@ -85,6 +85,10 @@
       <h2>GitHub connection</h2>
       <div id="github" class="content"><div class="empty">Loading GitHub connection…</div></div>
     </section>
+    <section id="automation-settings" class="automation-settings">
+      <h2>Automation</h2>
+      <div id="automation" class="content"><div class="empty">Loading automation settings…</div></div>
+    </section>
     <section id="provider-settings" class="provider-settings">
       <h2>AI providers</h2>
       <div id="openclaw" class="content"><div class="empty">Loading OpenClaw connection…</div></div>
@@ -96,6 +100,7 @@
     const inspection = document.querySelector('#inspection');
     const approvals = document.querySelector('#approvals');
     const github = document.querySelector('#github');
+    const automation = document.querySelector('#automation');
     const openclaw = document.querySelector('#openclaw');
     const openai = document.querySelector('#openai');
     let selectedRun;
@@ -279,6 +284,70 @@
       github.append(grid);
     }
 
+    function automationInput(value, placeholder) {
+      const input = document.createElement('input');
+      input.value = value || '';
+      input.placeholder = placeholder;
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      return input;
+    }
+
+    async function saveAutomationSettings() {
+      const selects = automation.querySelectorAll('select');
+      const inputs = automation.querySelectorAll('input');
+      await api('/v1/automation/settings', {
+        method: 'PUT',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({
+          target_repository: selects[0].value,
+          workflow_repository: selects[1].value,
+          workflow_path: inputs[0].value.trim(),
+          workflow_ref: inputs[1].value.trim()
+        })
+      });
+      await Promise.all([loadAutomationSettings(), loadGithubSettings()]);
+    }
+
+    async function loadAutomationSettings() {
+      const [settings, githubSettings] = await Promise.all([
+        api('/v1/automation/settings'), api('/v1/github/settings')
+      ]);
+      automation.replaceChildren();
+      const grid = el('div', 'provider-grid');
+      const summary = el('div');
+      const row = el('div', 'row');
+      const configured = settings.status !== 'not_configured';
+      row.append(
+        el('strong', '', 'Issue-to-PR workflow'),
+        el('span', 'badge ' + (configured ? 'succeeded' : 'awaiting_approval'), configured ? 'ready' : 'not_configured')
+      );
+      summary.append(row, el('p', 'empty', 'Import ready issues and run a pinned workflow bundle through typed nodes and approval-gated writes.'));
+      const controls = el('div');
+      const target = document.createElement('select');
+      const workflows = document.createElement('select');
+      githubSettings.available_repositories.forEach(repository => {
+        for (const [select, selected] of [[target, settings.target_repository], [workflows, settings.workflow_repository]]) {
+          const option = document.createElement('option');
+          option.value = repository;
+          option.textContent = repository;
+          option.selected = repository === selected;
+          select.append(option);
+        }
+      });
+      controls.append(
+        el('label', 'id', 'Target repository'), target,
+        el('label', 'id', 'Workflow repository'), workflows,
+        el('label', 'id', 'Workflow path'), automationInput(settings.workflow_path || 'workflows/issue-to-pr.yaml', 'Workflow path'),
+        el('label', 'id', 'Workflow ref'), automationInput(settings.workflow_ref || 'main', 'Branch, tag, or commit')
+      );
+      const actions = el('div', 'github-actions');
+      actions.append(githubButton('Save automation', saveAutomationSettings, 'approve'));
+      summary.append(actions);
+      grid.append(summary, controls);
+      automation.append(grid);
+    }
+
     async function configureOpenClaw() {
       const fields = openclaw.querySelectorAll('input');
       const endpoint = fields[0] ? fields[0].value.trim() : '';
@@ -442,7 +511,7 @@
       window.alert(error.message);
     }
 
-    Promise.all([loadRuns(), loadApprovals(), loadGithubSettings(), loadOpenClawSettings(), loadOpenAiSettings()]).catch(showError);
+    Promise.all([loadRuns(), loadApprovals(), loadGithubSettings(), loadAutomationSettings(), loadOpenClawSettings(), loadOpenAiSettings()]).catch(showError);
     setInterval(() => Promise.all([loadRuns(), loadApprovals()]).catch(showError), 10000);
   </script>
 </body>

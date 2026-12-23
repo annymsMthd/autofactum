@@ -9,6 +9,7 @@ members = [
   "crates/storage",
   "crates/api",
   "crates/worker",
+  "crates/script-runner",
 ]
 
 [workspace.package]
@@ -22,15 +23,17 @@ anyhow = "1.0"
 axum = "0.8"
 base64 = "0.22"
 http-body-util = "0.1"
+jsonschema = { version = "0.37.1", default-features = false }
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml = "0.9.34"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "migrate", "macros", "uuid", "json"] }
 thiserror = "2.0"
 time = { version = "0.3", features = ["parsing"] }
-tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "sync", "process", "time", "io-util", "fs"] }
 tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1.19", features = ["serde", "v7"] }

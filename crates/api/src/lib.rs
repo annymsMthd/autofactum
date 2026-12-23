@@ -9,7 +9,9 @@ use autofactum_model_provider::{
     openclaw_a2a::{OpenClawA2aError, OpenClawA2aService},
 };
 use autofactum_runtime::{FixtureScheduler, SchedulerError};
-use autofactum_storage::{NewBlueprintVersion, NewRun, PgRunRepository, StoreError};
+use autofactum_storage::{
+    AutomationSettingsRecord, NewBlueprintVersion, NewRun, PgRunRepository, StoreError,
+};
 use autofactum_workflow_schema::Blueprint;
 use axum::{
     Json, Router,
@@ -94,6 +96,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/runs/{run_id}", get(get_run))
         .route("/v1/approvals", get(list_approvals))
         .route(
+            "/v1/automation/settings",
+            get(automation_settings).put(save_automation_settings),
+        )
+        .route(
             "/v1/github/settings",
             get(github_settings).delete(disconnect_github),
         )
@@ -148,6 +154,7 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
     };
     let model_provider = state.model_providers.settings().await?;
     let openclaw = state.openclaw_a2a.settings().await?;
+    let automation = state.repository.load_automation_settings().await?;
     let ready = model_provider.status != "invalid" && openclaw.status != "invalid";
     let status = if ready {
         StatusCode::OK
@@ -161,9 +168,71 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
             "github": github,
             "model_provider": model_provider,
             "openclaw": openclaw,
+            "automation": if automation.is_some() { json!({"status": "ready"}) } else { json!({"status": "not_configured"}) },
         })),
     )
         .into_response())
+}
+
+async fn automation_settings(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        match state.repository.load_automation_settings().await? {
+            Some(settings) => serde_json::to_value(settings)?,
+            None => json!({"status": "not_configured"}),
+        },
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveAutomationSettingsRequest {
+    target_repository: String,
+    workflow_repository: String,
+    workflow_path: String,
+    workflow_ref: String,
+}
+
+async fn save_automation_settings(
+    State(state): State<ApiState>,
+    Json(request): Json<SaveAutomationSettingsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let valid_repository = |value: &str| {
+        let parts = value.split('/').collect::<Vec<_>>();
+        parts.len() == 2
+            && parts.iter().all(|part| !part.is_empty())
+            && value
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || ".-_/".contains(character))
+    };
+    if !valid_repository(&request.target_repository)
+        || !valid_repository(&request.workflow_repository)
+        || request.workflow_path.is_empty()
+        || request.workflow_path.starts_with('/')
+        || request
+            .workflow_path
+            .split('/')
+            .any(|part| part == ".." || part.is_empty())
+        || request.workflow_ref.trim().is_empty()
+    {
+        return Err(ApiError::BadRequest("invalid automation settings".into()));
+    }
+    let github = state.github_setup.settings().await?;
+    let mut selected = github.repositories;
+    for repository in [&request.target_repository, &request.workflow_repository] {
+        if !selected.contains(repository) {
+            selected.push(repository.clone());
+        }
+    }
+    state.github_setup.set_repositories(selected).await?;
+    state
+        .repository
+        .save_automation_settings(&AutomationSettingsRecord {
+            target_repository: request.target_repository,
+            workflow_repository: request.workflow_repository,
+            workflow_path: request.workflow_path,
+            workflow_ref: request.workflow_ref,
+        })
+        .await?;
+    automation_settings(State(state)).await
 }
 
 async fn openclaw_a2a_settings(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
@@ -471,10 +540,11 @@ async fn decide_approval(
                 .repository
                 .load_blueprint_version(run.blueprint_version_id)
                 .await?;
-            let blueprint: Blueprint = serde_json::from_value(stored.definition)?;
-            FixtureScheduler::new(state.repository.clone())
-                .advance(run_id, &blueprint, false)
-                .await?;
+            if let Ok(blueprint) = serde_json::from_value::<Blueprint>(stored.definition) {
+                FixtureScheduler::new(state.repository.clone())
+                    .advance(run_id, &blueprint, false)
+                    .await?;
+            }
         }
         ApprovalDecision::Reject => {
             state
@@ -647,6 +717,9 @@ mod tests {
             std::str::from_utf8(&factory_floor_body)
                 .unwrap()
                 .contains("AI provider")
+                && std::str::from_utf8(&factory_floor_body)
+                    .unwrap()
+                    .contains("Automation")
         );
 
         let health = app
@@ -666,6 +739,22 @@ mod tests {
         assert_eq!(ready["github"]["status"], "not_configured");
         assert_eq!(ready["model_provider"]["status"], "not_configured");
         assert_eq!(ready["openclaw"]["status"], "not_configured");
+        assert_eq!(ready["automation"]["status"], "not_configured");
+
+        let automation_settings = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/automation/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(automation_settings.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(automation_settings).await["status"],
+            "not_configured"
+        );
 
         let openclaw_settings = app
             .clone()
