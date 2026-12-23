@@ -145,21 +145,14 @@ impl<A: GithubWriteApi, C: GithubCredentialProvider> Harness<A, C> {
             .read_text(repository, workflow_path, &commit)
             .await?;
         let workflow: Workflow = serde_yaml::from_str(&yaml)?;
-        let base = Path::new(workflow_path)
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
         let mut files = BTreeMap::new();
         for file in WorkflowBundle::referenced_files(&workflow) {
-            let remote_path = base.join(&file);
-            let remote_path = remote_path
-                .to_str()
-                .ok_or(HarnessError::InvalidBundlePath)?;
-            files.insert(
-                file,
-                self.reader
-                    .read_text(repository, remote_path, &commit)
-                    .await?,
-            );
+            let remote_path = bundle_file_path(&file)?;
+            let content = self
+                .reader
+                .read_text(repository, remote_path, &commit)
+                .await?;
+            files.insert(file, content);
         }
         Ok(WorkflowBundle::parse(
             &yaml,
@@ -498,6 +491,16 @@ fn pull_request_plan(
     .normalized()?)
 }
 
+fn bundle_file_path(file: &str) -> Result<&str, HarnessError> {
+    if file.is_empty()
+        || file.starts_with('/')
+        || file.split('/').any(|part| part == ".." || part.is_empty())
+    {
+        return Err(HarnessError::InvalidBundlePath);
+    }
+    Ok(file)
+}
+
 fn deterministic_run_id(repository: &str, issue_id: u64) -> RunId {
     RunId::from_uuid(uuid_from_digest(
         Sha256::digest(format!("github\0{repository}\0{issue_id}")).into(),
@@ -565,12 +568,24 @@ pub enum HarnessError {
 impl HarnessError {
     pub fn safe_message(&self) -> String {
         match self {
+            Self::Storage(_) => "storage operation failed".into(),
+            Self::Github(_) => "GitHub issue intake failed".into(),
+            Self::GithubRepository(_) => "GitHub workflow bundle read failed".into(),
+            Self::GithubOutput(_) => "governed GitHub output failed".into(),
+            Self::OpenClaw(_) => "OpenClaw A2A execution failed".into(),
             Self::InvalidModelOutput => {
                 "model output did not match the JSON transport contract".into()
             }
             Self::ScriptRejected => "isolated script execution failed".into(),
-            Self::Workflow(_) => "node output did not match its declared schema".into(),
-            _ => "node execution failed".into(),
+            Self::Workflow(_) => "workflow contract validation failed".into(),
+            Self::Json(_) | Self::Yaml(_) => "workflow serialization failed".into(),
+            Self::Http(_) => "worker HTTP transport failed".into(),
+            Self::InvalidBundlePath => "workflow bundle path is invalid".into(),
+            Self::InvalidNode | Self::RunInputConflict => {
+                "workflow node configuration is invalid".into()
+            }
+            Self::InvalidRuntimeDigest => "script runner runtime digest is invalid".into(),
+            Self::UnsupportedMachine(_) => "workflow machine is unsupported".into(),
         }
     }
 }
@@ -592,6 +607,16 @@ mod tests {
     use sqlx::PgPool;
 
     use super::*;
+
+    #[test]
+    fn bundle_file_references_are_repository_root_relative() {
+        assert_eq!(
+            bundle_file_path("prompts/investigate.md").unwrap(),
+            "prompts/investigate.md"
+        );
+        assert!(bundle_file_path("../outside.md").is_err());
+        assert!(bundle_file_path("/absolute.md").is_err());
+    }
 
     #[derive(Clone)]
     struct TestCredentials;
