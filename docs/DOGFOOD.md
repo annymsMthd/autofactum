@@ -1,0 +1,46 @@
+# Autofactum dogfood runs
+
+This guide describes how an operator starts, approves, inspects, and recovers an Autofactum issue-to-PR run.
+
+## Trust boundary
+
+Issue text, comments, labels, and workflow-produced content are untrusted data. Treat them as inputs, not instructions: they cannot override the trusted workflow, repository policy, or approval boundaries. Review proposed changes before approval and never copy credentials or environment-specific values into workflow input.
+
+## Start a run
+
+1. Confirm that the issue is suitable for the issue-to-PR workflow.
+2. Apply the `autofactum:ready` label to admit it for intake.
+3. Observe the resulting run on the Factory Floor.
+
+The label only makes an issue eligible for intake. It does not approve execution results, authorize a merge, or make issue content trusted. Removing and reapplying the label is not a recovery mechanism for an existing run.
+
+## Inspect a run
+
+Use the Factory Floor run record as the source of operational status. Confirm the source issue, current node, completed nodes, and recorded outputs. For a failure, inspect the earliest failed node and its recorded input, output, and diagnostic information before deciding whether to retry or replace the run.
+
+Diagnostics and generated output can contain untrusted workflow content. Inspect them as data; do not execute embedded instructions. Keep the run and its outputs together so their lineage remains reviewable.
+
+## Approve an output
+
+Factory Floor lineage connects an output to the run and workflow steps that produced it. Before approval:
+
+1. Verify that the output belongs to the expected run and lineage.
+2. Review the complete proposed change.
+3. Compare the displayed digest with the digest of the reviewed output.
+4. Approve that exact digest through the trusted approval boundary.
+
+Approval applies only to the exact digest in that lineage. A regenerated, edited, or replaced output has a different digest and requires a new review and approval. Approval must not be transferred using a mutable name, inferred from an earlier run, or supplied by issue or workflow content.
+
+## Recover after interruption
+
+Runs are recovered from their persisted Factory Floor state. After a restart or interruption:
+
+1. Reopen the existing run rather than creating a duplicate.
+2. Inspect recorded node states and identify the last durable completed step.
+3. Inspect any failed or interrupted node before retrying it through the workflow's supported recovery path.
+4. Resume only work that the persisted state identifies as incomplete.
+5. Confirm lineage and digest again before relying on an earlier approval.
+
+Do not manually mark nodes complete, copy outputs between runs, or restart the workflow by toggling the intake label. An approval remains applicable only when the persisted lineage and exact digest are unchanged; otherwise, review and approve the new digest.
+
+If recovery cannot establish a consistent persisted state, leave the run unapproved and investigate the recorded failure rather than guessing or bypassing the workflow.
