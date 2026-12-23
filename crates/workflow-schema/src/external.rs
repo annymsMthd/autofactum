@@ -145,16 +145,32 @@ pub enum SchemaSource {
 #[serde(deny_unknown_fields)]
 pub struct WorkflowApproval {
     pub policy: String,
-    #[serde(default = "default_required_approvals", rename = "requiredApprovals")]
+    #[serde(
+        default = "default_required_approvals",
+        rename = "requiredApprovals",
+        skip_serializing_if = "is_one"
+    )]
     pub required_approvals: u32,
-    #[serde(default, rename = "requireStatusChecks")]
+    #[serde(
+        default,
+        rename = "requireStatusChecks",
+        skip_serializing_if = "is_false"
+    )]
     pub require_status_checks: bool,
-    #[serde(default, rename = "allowDraft")]
+    #[serde(default, rename = "allowDraft", skip_serializing_if = "is_false")]
     pub allow_draft: bool,
 }
 
 const fn default_required_approvals() -> u32 {
     1
+}
+
+const fn is_one(value: &u32) -> bool {
+    *value == 1
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -469,7 +485,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Workflow, WorkflowBundle, WorkflowSource};
+    use super::{Workflow, WorkflowApproval, WorkflowBundle, WorkflowSource};
 
     fn bundle() -> WorkflowBundle {
         let workflow: Workflow = serde_yaml::from_str(
@@ -505,6 +521,27 @@ spec:
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn approval_defaults_preserve_legacy_bundle_serialization() {
+        let legacy: WorkflowApproval = serde_yaml::from_str("policy: github.write").unwrap();
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            json!({"policy": "github.write"})
+        );
+
+        let pull_request: WorkflowApproval = serde_yaml::from_str(
+            "policy: github.pull-request-review\nrequiredApprovals: 1\nrequireStatusChecks: true\nallowDraft: false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&pull_request).unwrap(),
+            json!({
+                "policy": "github.pull-request-review",
+                "requireStatusChecks": true
+            })
+        );
     }
 
     #[test]
