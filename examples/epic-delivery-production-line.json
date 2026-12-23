@@ -1,0 +1,128 @@
+{
+  "apiVersion": "autofactum.dev/production-line/v1alpha1",
+  "kind": "ProductionLine",
+  "metadata": {
+    "name": "epic-delivery",
+    "description": "Governed epic intake, reviewed ticket creation, dependency-aware delivery, integration audit, and completion approval."
+  },
+  "spec": {
+    "entryNode": "epic-intake",
+    "inputs": {"epic": "object"},
+    "auditPolicy": {
+      "enabled": true,
+      "workflow": {"repository": "autofactum/workflows", "path": "workflows/station-audit.yaml", "ref": "main"},
+      "mode": "blocking",
+      "improvementCycleLimit": 1,
+      "replayRequired": true
+    },
+    "nodes": [
+      {
+        "id": "epic-intake",
+        "type": "workflow.station",
+        "configVersion": "v1alpha1",
+        "inputs": {"epic": {"source": {"kind": "input", "name": "epic"}, "type": "object"}},
+        "outputs": {"context": "object"},
+        "executorId": "workflow.git",
+        "designerId": "station.workflow",
+        "config": {
+          "workflow": {"repository": "autofactum/workflows", "path": "workflows/epic-intake.yaml", "ref": "main"},
+          "retry": {"maxAttempts": 2, "backoffSeconds": 10},
+          "timeoutSeconds": 600,
+          "audit": {"mode": "inherit"}
+        }
+      },
+      {
+        "id": "ticket-planning",
+        "type": "workflow.station",
+        "configVersion": "v1alpha1",
+        "inputs": {"context": {"source": {"kind": "node", "node": "epic-intake", "output": "context"}, "type": "object"}},
+        "outputs": {"ticketDrafts": "array"},
+        "executorId": "workflow.git",
+        "designerId": "station.workflow",
+        "config": {
+          "workflow": {"repository": "autofactum/workflows", "path": "workflows/ticket-planning.yaml", "ref": "main"},
+          "retry": {"maxAttempts": 2, "backoffSeconds": 10},
+          "timeoutSeconds": 900,
+          "audit": {"mode": "inherit"}
+        }
+      },
+      {
+        "id": "ticket-review",
+        "type": "gate.exact-content-review",
+        "configVersion": "v1alpha1",
+        "inputs": {"ticketDrafts": {"source": {"kind": "node", "node": "ticket-planning", "output": "ticketDrafts"}, "type": "array"}},
+        "outputs": {"approvedTickets": "array"},
+        "executorId": "gate.exact-content-review",
+        "designerId": "gate.human-review",
+        "config": {"subject": {"node": "ticket-planning", "output": "ticketDrafts", "ordered": true, "digestAlgorithm": "sha256"}}
+      },
+      {
+        "id": "approved-issue-creation",
+        "type": "workflow.station",
+        "configVersion": "v1alpha1",
+        "inputs": {"approvedTickets": {"source": {"kind": "node", "node": "ticket-review", "output": "approvedTickets"}, "type": "array"}},
+        "outputs": {"workSet": "object"},
+        "executorId": "workflow.git",
+        "designerId": "station.workflow",
+        "config": {
+          "workflow": {"repository": "autofactum/workflows", "path": "workflows/create-approved-issues.yaml", "ref": "main"},
+          "retry": {"maxAttempts": 2, "backoffSeconds": 10},
+          "timeoutSeconds": 600,
+          "audit": {"mode": "inherit"}
+        }
+      },
+      {
+        "id": "ticket-delivery",
+        "type": "work-set.dependency-dispatcher",
+        "configVersion": "v1alpha1",
+        "inputs": {"workSet": {"source": {"kind": "node", "node": "approved-issue-creation", "output": "workSet"}, "type": "object"}},
+        "outputs": {"deliveryEvidence": "object"},
+        "executorId": "work-set.dependency-dispatcher",
+        "designerId": "dispatcher.work-set",
+        "config": {
+          "deliveryWorkflow": {"repository": "autofactum/workflows", "path": "workflows/factory-ticket-delivery.yaml", "ref": "main"},
+          "replanningWorkflow": {"repository": "autofactum/workflows", "path": "workflows/replan-remaining-tickets.yaml", "ref": "main"},
+          "workSet": {"idField": "ticketId", "dependenciesField": "needs"},
+          "reviewNode": "ticket-review",
+          "maxReplans": 1
+        }
+      },
+      {
+        "id": "integration-audit",
+        "type": "workflow.station",
+        "configVersion": "v1alpha1",
+        "inputs": {"deliveryEvidence": {"source": {"kind": "node", "node": "ticket-delivery", "output": "deliveryEvidence"}, "type": "object"}},
+        "outputs": {"integrationEvidence": "object", "correctiveTicketDrafts": "array"},
+        "executorId": "workflow.git",
+        "designerId": "station.workflow",
+        "config": {
+          "workflow": {"repository": "autofactum/workflows", "path": "workflows/epic-integration-audit.yaml", "ref": "main"},
+          "retry": {"maxAttempts": 1, "backoffSeconds": 0},
+          "timeoutSeconds": 1200,
+          "audit": {"mode": "disabled"}
+        }
+      },
+      {
+        "id": "completion-review",
+        "type": "gate.completion",
+        "configVersion": "v1alpha1",
+        "inputs": {"evidence": {"source": {"kind": "node", "node": "integration-audit", "output": "integrationEvidence"}, "type": "object"}},
+        "outputs": {"completion": "boolean"},
+        "executorId": "gate.completion",
+        "designerId": "gate.completion-review",
+        "config": {
+          "subject": {"node": "integration-audit", "output": "integrationEvidence", "ordered": true, "digestAlgorithm": "sha256"},
+          "closeEpicAfterApproval": true
+        }
+      }
+    ],
+    "edges": [
+      {"from": "epic-intake", "to": "ticket-planning"},
+      {"from": "ticket-planning", "to": "ticket-review"},
+      {"from": "ticket-review", "to": "approved-issue-creation"},
+      {"from": "approved-issue-creation", "to": "ticket-delivery"},
+      {"from": "ticket-delivery", "to": "integration-audit"},
+      {"from": "integration-audit", "to": "completion-review"}
+    ]
+  }
+}

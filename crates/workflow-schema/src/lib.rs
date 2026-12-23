@@ -1,6 +1,8 @@
 mod external;
+mod production_line;
 
 pub use external::*;
+pub use production_line::*;
 
 use std::collections::HashSet;
 
@@ -56,7 +58,6 @@ impl Blueprint {
         if self.nodes.is_empty() {
             return Err(ValidationError::Empty);
         }
-
         let mut ids = HashSet::new();
         for node in &self.nodes {
             if !ids.insert(node.id.as_str()) {
