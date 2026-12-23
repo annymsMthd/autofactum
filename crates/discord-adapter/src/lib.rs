@@ -898,3 +898,11 @@ mod tests {
         assert!(validate_connection_id("production-discord").is_ok());
     }
 }
+
+mod trusted_reactions;
+
+pub use trusted_reactions::{
+    DiscordHumanIdentity, DiscordIdentityLink, DiscordReactionPort, DiscordReactionService,
+    DiscordReactionUser, DiscordReactionWatch, ReactionPollOutcome, RecentDiscordInteraction,
+    TrustError, VerifiedDiscordHuman,
+};

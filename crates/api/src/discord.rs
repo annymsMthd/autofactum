@@ -1,15 +1,17 @@
 use std::{path::PathBuf, sync::Arc};
 
 use autofactum_discord_adapter::{
-    ConfigureDiscordConnection, DiscordConnectionService, DiscordError, HttpDiscordApi,
+    ConfigureDiscordConnection, DiscordConnectionService, DiscordError, DiscordReactionService,
+    HttpDiscordApi, MessageDestination, TrustError,
 };
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -18,6 +20,7 @@ use uuid::Uuid;
 pub struct DiscordApiState {
     pool: PgPool,
     service: Arc<DiscordConnectionService<HttpDiscordApi>>,
+    trust: Arc<DiscordReactionService<HttpDiscordApi>>,
 }
 
 impl DiscordApiState {
@@ -25,6 +28,11 @@ impl DiscordApiState {
         let api = HttpDiscordApi::new().map_err(anyhow::Error::msg)?;
         Ok(Self {
             service: Arc::new(DiscordConnectionService::new(
+                pool.clone(),
+                api.clone(),
+                secret_directory.clone(),
+            )),
+            trust: Arc::new(DiscordReactionService::new(
                 pool.clone(),
                 api,
                 secret_directory,
@@ -84,6 +92,21 @@ pub fn router(state: DiscordApiState) -> Router {
             post(rotate_connection),
         )
         .route("/v1/runs/{run_id}/deliveries", get(run_deliveries))
+        .route("/v1/discord/humans", get(list_humans).post(create_human))
+        .route("/v1/discord/identity-links", get(list_identity_links))
+        .route(
+            "/v1/discord/humans/{human_id}/discord/{user_id}",
+            put(link_identity).delete(revoke_identity),
+        )
+        .route(
+            "/v1/discord/humans/{human_id}/discord/{user_id}/reverify",
+            post(reverify_identity),
+        )
+        .route(
+            "/v1/discord/reaction-watches",
+            get(list_reaction_watches).post(create_reaction_watch),
+        )
+        .route("/v1/discord/interactions", get(list_interactions))
         .with_state(state)
 }
 
@@ -217,6 +240,120 @@ async fn set_lifecycle(
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CreateHumanRequest {
+    display_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct IdentityLinkRequest {
+    connection: String,
+    guild_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ReactionWatchRequest {
+    connection: String,
+    guild_id: String,
+    channel_id: String,
+    #[serde(default)]
+    thread_id: Option<String>,
+    message_id: String,
+}
+
+async fn list_humans(State(state): State<DiscordApiState>) -> Result<Json<Value>, DiscordApiError> {
+    Ok(Json(json!({"humans": state.trust.list_humans().await?})))
+}
+
+async fn create_human(
+    State(state): State<DiscordApiState>,
+    Json(request): Json<CreateHumanRequest>,
+) -> Result<(StatusCode, Json<Value>), DiscordApiError> {
+    let id = state.trust.create_human(&request.display_name).await?;
+    Ok((StatusCode::CREATED, Json(json!({"id": id}))))
+}
+
+async fn list_identity_links(
+    State(state): State<DiscordApiState>,
+) -> Result<Json<Value>, DiscordApiError> {
+    Ok(Json(json!({"links": state.trust.list_links().await?})))
+}
+
+async fn link_identity(
+    State(state): State<DiscordApiState>,
+    Path((human_id, user_id)): Path<(String, String)>,
+    Json(request): Json<IdentityLinkRequest>,
+) -> Result<Json<Value>, DiscordApiError> {
+    let human_id = parse_uuid(&human_id)?;
+    state
+        .trust
+        .link(human_id, &request.connection, &request.guild_id, &user_id)
+        .await?;
+    Ok(Json(json!({"status": "active"})))
+}
+
+async fn reverify_identity(
+    State(state): State<DiscordApiState>,
+    Path((human_id, user_id)): Path<(String, String)>,
+    Json(request): Json<IdentityLinkRequest>,
+) -> Result<Json<Value>, DiscordApiError> {
+    let human_id = parse_uuid(&human_id)?;
+    state
+        .trust
+        .reverify(human_id, &request.connection, &request.guild_id, &user_id)
+        .await?;
+    Ok(Json(json!({"status": "active"})))
+}
+
+async fn revoke_identity(
+    State(state): State<DiscordApiState>,
+    Path((human_id, user_id)): Path<(String, String)>,
+) -> Result<Json<Value>, DiscordApiError> {
+    state.trust.revoke(parse_uuid(&human_id)?, &user_id).await?;
+    Ok(Json(json!({"status": "revoked"})))
+}
+
+async fn list_reaction_watches(
+    State(state): State<DiscordApiState>,
+) -> Result<Json<Value>, DiscordApiError> {
+    Ok(Json(json!({"watches": state.trust.list_watches().await?})))
+}
+
+async fn create_reaction_watch(
+    State(state): State<DiscordApiState>,
+    Json(request): Json<ReactionWatchRequest>,
+) -> Result<(StatusCode, Json<Value>), DiscordApiError> {
+    let id = state
+        .trust
+        .create_watch(
+            &request.connection,
+            MessageDestination {
+                guild_id: request.guild_id,
+                channel_id: request.channel_id,
+                thread_id: request.thread_id.filter(|value| !value.is_empty()),
+            },
+            &request.message_id,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(json!({"id": id}))))
+}
+
+async fn list_interactions(
+    State(state): State<DiscordApiState>,
+) -> Result<Json<Value>, DiscordApiError> {
+    Ok(Json(json!({
+        "interactions": state.trust.recent_interactions(100).await?
+    })))
+}
+
+fn parse_uuid(value: &str) -> Result<Uuid, DiscordApiError> {
+    Uuid::parse_str(value)
+        .map_err(|_| DiscordApiError::BadRequest("human identity identifier is invalid".into()))
+}
+
 async fn run_deliveries(
     State(state): State<DiscordApiState>,
     Path(run_id): Path<String>,
@@ -264,6 +401,8 @@ pub enum DiscordApiError {
     Conflict(String),
     #[error(transparent)]
     Discord(#[from] DiscordError),
+    #[error(transparent)]
+    Trust(#[from] TrustError),
     #[error("Discord persistence failed")]
     Database(#[from] sqlx::Error),
     #[error("Discord response encoding failed")]
@@ -276,6 +415,20 @@ impl IntoResponse for DiscordApiError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Discord(DiscordError::NotConfigured) => StatusCode::NOT_FOUND,
+            Self::Trust(TrustError::IdentityNotFound | TrustError::ProviderObjectNotFound) => {
+                StatusCode::NOT_FOUND
+            }
+            Self::Trust(TrustError::IdentityConflict | TrustError::WatchConflict) => {
+                StatusCode::CONFLICT
+            }
+            Self::Trust(TrustError::AutomationIdentity) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Trust(
+                TrustError::InvalidInput
+                | TrustError::ProviderIdentityMismatch
+                | TrustError::DestinationNotAllowed
+                | TrustError::MessageRejected,
+            ) => StatusCode::BAD_REQUEST,
+            Self::Trust(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Discord(
                 DiscordError::EmptyCredential
                 | DiscordError::InvalidConnectionId

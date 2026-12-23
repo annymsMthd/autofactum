@@ -39,3 +39,25 @@ A delivery retry reuses its stable run/node/attempt idempotency key. Delivery li
 ## Rollback
 
 Rollback with the documented immutable image-tag procedure. Keep the PostgreSQL database and `autofactum-state` volume intact. The lifecycle migration is additive and should not be reversed during an application rollback. Never delete `provider_deliveries` to roll back this feature. A deliberately disconnected credential must be explicitly reconfigured if service is restored later.
+
+## Trusted human identities
+
+An operator creates an internal human identity and supplies an immutable Discord user ID, connection, and guild. Autofactum resolves that exact guild member through the configured bot. Trust becomes active only when Discord returns the same immutable ID and does not classify the account as a bot or system identity.
+
+Display names, nicknames, avatars, issue text, workflow input, message content, and ordinary request-body actor fields are never authorization keys. Verification provenance, connection, guild, timestamp, lifecycle state, and immutable provider subject are persisted. Existing pre-migration links remain `verification_required` until explicitly reverified.
+
+Revocation immediately makes a link ineligible while preserving history. Reverification obtains fresh provider evidence. A revoked link is never restored by polling; reactivation requires an explicit management operation.
+
+## Exact-message reaction polling
+
+A trusted controller registers a reaction watch with an exact connection, allowlisted guild/channel/optional-thread destination, and immutable message ID. Registration verifies the message and seeds ✅ and ❌ through Discord REST. No public webhook or Gateway session is used.
+
+The worker rechecks the allowlist and exact message, paginates reacting users for both emoji, and records each tuple of connection, message ID, emoji, and immutable Discord user ID once. PostgreSQL uniqueness makes polling safe across retries, concurrent workers, and restarts.
+
+Only an active provider-verified link produces a trusted interaction. Unlinked, revoked, bot, system, bridge, webhook, and automation identities produce sanitized non-secret outcomes. The bot's own seeded reactions are ignored as automation.
+
+This layer records provider evidence only. It does not satisfy `gate.human-approval`, create an approval attestation, resume a Production Line, or execute a merge.
+
+Credentials, authorization headers, message content, mutable profile fields, and raw Discord response bodies must never enter events or logs. Diagnostics use sanitized outcomes such as `trusted`, `unlinked`, `revoked`, `provider_automation`, `destination_not_allowed`, and `message_rejected`.
+
+Migration 0013 is additive and must not be reversed during application rollback. Do not delete identity, verification, watch, delivery, or interaction rows. Historical evidence remains non-authoritative to older application versions.

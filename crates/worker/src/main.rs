@@ -3,7 +3,7 @@ mod discord_worker;
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::Context;
-use autofactum_discord_adapter::HttpDiscordApi;
+use autofactum_discord_adapter::{DiscordReactionService, HttpDiscordApi, ReactionPollOutcome};
 use autofactum_worker::{Harness, TickOutcome};
 use discord_worker::{DiscordTickOutcome, DiscordWorker};
 
@@ -27,15 +27,28 @@ async fn main() -> anyhow::Result<()> {
         factory_floor_base_url,
         script_runner_url,
     )?;
+    let discord_api = HttpDiscordApi::new()?;
+    let secret_directory = state_directory.join("secrets");
     let discord = DiscordWorker::new(
         repository,
-        pool,
-        HttpDiscordApi::new()?,
-        state_directory.join("secrets"),
+        pool.clone(),
+        discord_api.clone(),
+        secret_directory.clone(),
     );
+    let reactions = DiscordReactionService::new(pool, discord_api, secret_directory);
 
     println!("autofactum worker ready");
     loop {
+        match reactions.poll_once().await {
+            Ok(ReactionPollOutcome::Advanced) => continue,
+            Ok(ReactionPollOutcome::Idle) => {}
+            Err(error) => {
+                eprintln!("Discord reaction poll failed: {error}");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            }
+        }
+
         match discord.tick().await {
             Ok(DiscordTickOutcome::Advanced) => continue,
             Ok(DiscordTickOutcome::Busy) => {
