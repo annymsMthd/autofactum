@@ -82,6 +82,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "autofactum-discord-adapter"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "autofactum-domain"
 version = "0.1.0"
 dependencies = [

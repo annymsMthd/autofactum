@@ -1,0 +1,900 @@
+use std::{
+    collections::BTreeSet,
+    fs::OpenOptions,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row};
+use thiserror::Error;
+
+const DISCORD_API_ORIGIN: &str = "https://discord.com/api/v10";
+
+#[derive(Clone)]
+pub struct DiscordCredential(String);
+
+impl DiscordCredential {
+    fn new(value: String) -> Result<Self, DiscordError> {
+        if value.trim().is_empty() {
+            return Err(DiscordError::EmptyCredential);
+        }
+        Ok(Self(value))
+    }
+
+    fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for DiscordCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DiscordCredential([REDACTED])")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MessageDestination {
+    pub guild_id: String,
+    pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
+impl MessageDestination {
+    fn validate(&self) -> Result<(), DiscordError> {
+        snowflake(&self.guild_id)?;
+        snowflake(&self.channel_id)?;
+        if let Some(thread_id) = self.thread_id.as_deref() {
+            snowflake(thread_id)?;
+        }
+        Ok(())
+    }
+
+    fn target_id(&self) -> &str {
+        self.thread_id.as_deref().unwrap_or(&self.channel_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendMessageRequest {
+    pub destination: MessageDestination,
+    pub content: String,
+    pub reply_to_message_id: Option<String>,
+    pub idempotency_key: String,
+}
+
+impl SendMessageRequest {
+    fn validate(&self) -> Result<(), DiscordError> {
+        self.destination.validate()?;
+        if self.content.is_empty() || self.content.chars().count() > 2_000 {
+            return Err(DiscordError::InvalidMessage);
+        }
+        if self.idempotency_key.trim().is_empty() {
+            return Err(DiscordError::InvalidMessage);
+        }
+        if let Some(message_id) = self.reply_to_message_id.as_deref() {
+            snowflake(message_id)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageReceipt {
+    pub provider: &'static str,
+    pub provider_message_id: String,
+}
+
+#[allow(async_fn_in_trait)]
+pub trait MessageDeliveryPort: Send + Sync {
+    async fn send_message(
+        &self,
+        credential: &DiscordCredential,
+        request: &SendMessageRequest,
+    ) -> Result<MessageReceipt, DiscordError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDiscordApplication {
+    pub application_id: String,
+    pub public_key: [u8; 32],
+}
+
+#[allow(async_fn_in_trait)]
+pub trait DiscordControlPort: Send + Sync {
+    async fn verify_credential(
+        &self,
+        credential: &DiscordCredential,
+    ) -> Result<VerifiedDiscordApplication, DiscordError>;
+
+    async fn verify_destination(
+        &self,
+        credential: &DiscordCredential,
+        destination: &MessageDestination,
+    ) -> Result<(), DiscordError>;
+}
+
+#[derive(Clone)]
+pub struct HttpDiscordApi {
+    client: Client,
+    base_url: String,
+}
+
+impl HttpDiscordApi {
+    pub fn new() -> Result<Self, DiscordError> {
+        Ok(Self {
+            client: Client::builder()
+                .user_agent("autofactum/0.1")
+                .build()
+                .map_err(|_| DiscordError::Http)?,
+            base_url: DISCORD_API_ORIGIN.into(),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_base_url(base_url: String) -> Result<Self, DiscordError> {
+        Ok(Self {
+            client: Client::builder()
+                .user_agent("autofactum/0.1")
+                .build()
+                .map_err(|_| DiscordError::Http)?,
+            base_url,
+        })
+    }
+
+    async fn get<T: for<'de> Deserialize<'de>>(
+        &self,
+        credential: &DiscordCredential,
+        path: &str,
+    ) -> Result<T, DiscordError> {
+        let response = self
+            .client
+            .get(format!("{}{path}", self.base_url.trim_end_matches('/')))
+            .header("authorization", format!("Bot {}", credential.expose()))
+            .send()
+            .await
+            .map_err(|_| DiscordError::Http)?;
+        decode_response(response).await
+    }
+}
+
+impl DiscordControlPort for HttpDiscordApi {
+    async fn verify_credential(
+        &self,
+        credential: &DiscordCredential,
+    ) -> Result<VerifiedDiscordApplication, DiscordError> {
+        let user: CurrentUser = self.get(credential, "/users/@me").await?;
+        if !user.bot {
+            return Err(DiscordError::CredentialRejected);
+        }
+        let application: CurrentApplication =
+            self.get(credential, "/oauth2/applications/@me").await?;
+        snowflake(&application.id)?;
+        Ok(VerifiedDiscordApplication {
+            application_id: application.id,
+            public_key: decode_public_key(&application.verify_key)?,
+        })
+    }
+
+    async fn verify_destination(
+        &self,
+        credential: &DiscordCredential,
+        destination: &MessageDestination,
+    ) -> Result<(), DiscordError> {
+        destination.validate()?;
+        let channel: DiscordChannel = self
+            .get(credential, &format!("/channels/{}", destination.channel_id))
+            .await?;
+        if channel.id != destination.channel_id
+            || channel.guild_id.as_deref() != Some(destination.guild_id.as_str())
+            || !matches!(channel.kind, 0 | 5 | 15 | 16)
+        {
+            return Err(DiscordError::DestinationRejected);
+        }
+
+        if let Some(thread_id) = destination.thread_id.as_deref() {
+            let thread: DiscordChannel = self
+                .get(credential, &format!("/channels/{thread_id}"))
+                .await?;
+            if thread.id != thread_id
+                || thread.guild_id.as_deref() != Some(destination.guild_id.as_str())
+                || thread.parent_id.as_deref() != Some(destination.channel_id.as_str())
+                || !matches!(thread.kind, 10..=12)
+            {
+                return Err(DiscordError::DestinationRejected);
+            }
+        } else if matches!(channel.kind, 15 | 16) {
+            return Err(DiscordError::DestinationRejected);
+        }
+        Ok(())
+    }
+}
+
+impl MessageDeliveryPort for HttpDiscordApi {
+    async fn send_message(
+        &self,
+        credential: &DiscordCredential,
+        request: &SendMessageRequest,
+    ) -> Result<MessageReceipt, DiscordError> {
+        request.validate()?;
+        let nonce = stable_nonce(&request.idempotency_key);
+        let mut body = serde_json::json!({
+            "content": request.content,
+            "nonce": nonce,
+            "enforce_nonce": true,
+            "allowed_mentions": {"parse": []},
+        });
+        if let Some(message_id) = request.reply_to_message_id.as_deref() {
+            body["message_reference"] = serde_json::json!({
+                "message_id": message_id,
+                "channel_id": request.destination.target_id(),
+                "guild_id": request.destination.guild_id,
+                "fail_if_not_exists": true,
+            });
+        }
+        let response = self
+            .client
+            .post(format!(
+                "{}/channels/{}/messages",
+                self.base_url.trim_end_matches('/'),
+                request.destination.target_id()
+            ))
+            .header("authorization", format!("Bot {}", credential.expose()))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| DiscordError::Http)?;
+        let message: CreatedMessage = decode_response(response).await?;
+        snowflake(&message.id)?;
+        Ok(MessageReceipt {
+            provider: "discord",
+            provider_message_id: message.id,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionStatus {
+    Ready,
+    Invalid,
+    NotConfigured,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DiscordConnectionSettings {
+    pub id: String,
+    pub status: ConnectionStatus,
+    pub application_id: Option<String>,
+    pub destinations: Vec<MessageDestination>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigureDiscordConnection {
+    pub bot_token: String,
+    pub destinations: Vec<MessageDestination>,
+}
+
+#[derive(Clone)]
+pub struct DiscordConnectionService<A> {
+    pool: PgPool,
+    api: A,
+    secret_directory: PathBuf,
+}
+
+impl<A: DiscordControlPort> DiscordConnectionService<A> {
+    #[must_use]
+    pub fn new(pool: PgPool, api: A, secret_directory: PathBuf) -> Self {
+        Self {
+            pool,
+            api,
+            secret_directory,
+        }
+    }
+
+    pub async fn configure(
+        &self,
+        connection_id: &str,
+        configuration: ConfigureDiscordConnection,
+    ) -> Result<DiscordConnectionSettings, DiscordError> {
+        validate_connection_id(connection_id)?;
+        if configuration.destinations.is_empty() {
+            return Err(DiscordError::EmptyDestinationAllowlist);
+        }
+        let destinations = configuration
+            .destinations
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        if destinations.is_empty() {
+            return Err(DiscordError::EmptyDestinationAllowlist);
+        }
+        let credential = DiscordCredential::new(configuration.bot_token)?;
+        let application = self.api.verify_credential(&credential).await?;
+        for destination in &destinations {
+            destination.validate()?;
+            self.api
+                .verify_destination(&credential, destination)
+                .await?;
+        }
+
+        let fingerprint: [u8; 32] = Sha256::digest(credential.expose().as_bytes()).into();
+        let secret_path = self.secret_path(connection_id);
+        let previous = std::fs::read(&secret_path).ok();
+        write_secret_atomically(&secret_path, credential.expose().as_bytes())?;
+
+        let result = self
+            .persist_configuration(connection_id, &application, &fingerprint, &destinations)
+            .await;
+        if let Err(error) = result {
+            restore_secret(&secret_path, previous.as_deref())?;
+            return Err(error);
+        }
+        self.settings(connection_id).await
+    }
+
+    async fn persist_configuration(
+        &self,
+        connection_id: &str,
+        application: &VerifiedDiscordApplication,
+        fingerprint: &[u8; 32],
+        destinations: &BTreeSet<MessageDestination>,
+    ) -> Result<(), DiscordError> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO discord_connections
+                (id, application_id, public_key, bot_token_sha256)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (id) DO UPDATE SET
+                application_id = EXCLUDED.application_id,
+                public_key = EXCLUDED.public_key,
+                bot_token_sha256 = EXCLUDED.bot_token_sha256,
+                updated_at = now()",
+        )
+        .bind(connection_id)
+        .bind(&application.application_id)
+        .bind(application.public_key.as_slice())
+        .bind(fingerprint.as_slice())
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("DELETE FROM discord_connection_destinations WHERE connection_id = $1")
+            .bind(connection_id)
+            .execute(&mut *transaction)
+            .await?;
+        for destination in destinations {
+            sqlx::query(
+                "INSERT INTO discord_connection_destinations
+                    (connection_id, guild_id, channel_id, thread_id)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(connection_id)
+            .bind(&destination.guild_id)
+            .bind(&destination.channel_id)
+            .bind(destination.thread_id.as_deref().unwrap_or(""))
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub async fn settings(
+        &self,
+        connection_id: &str,
+    ) -> Result<DiscordConnectionSettings, DiscordError> {
+        validate_connection_id(connection_id)?;
+        let row = sqlx::query(
+            "SELECT application_id, bot_token_sha256
+             FROM discord_connections WHERE id = $1",
+        )
+        .bind(connection_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(DiscordConnectionSettings {
+                id: connection_id.into(),
+                status: ConnectionStatus::NotConfigured,
+                application_id: None,
+                destinations: Vec::new(),
+            });
+        };
+        let application_id: String = row.try_get("application_id")?;
+        let expected: Vec<u8> = row.try_get("bot_token_sha256")?;
+        let destinations = self.load_destinations(connection_id).await?;
+        let status = match std::fs::read(self.secret_path(connection_id)) {
+            Ok(secret)
+                if expected.as_slice() == <[u8; 32]>::from(Sha256::digest(&secret)).as_slice() =>
+            {
+                ConnectionStatus::Ready
+            }
+            _ => ConnectionStatus::Invalid,
+        };
+        Ok(DiscordConnectionSettings {
+            id: connection_id.into(),
+            status,
+            application_id: Some(application_id),
+            destinations,
+        })
+    }
+
+    pub async fn credential(&self, connection_id: &str) -> Result<DiscordCredential, DiscordError> {
+        let settings = self.settings(connection_id).await?;
+        match settings.status {
+            ConnectionStatus::Ready => {}
+            ConnectionStatus::NotConfigured => return Err(DiscordError::NotConfigured),
+            ConnectionStatus::Invalid => return Err(DiscordError::InvalidStoredCredential),
+        }
+        let value = std::fs::read_to_string(self.secret_path(connection_id))
+            .map_err(|_| DiscordError::SecretStorage)?;
+        DiscordCredential::new(value)
+    }
+
+    pub async fn destination_allowed(
+        &self,
+        connection_id: &str,
+        destination: &MessageDestination,
+    ) -> Result<bool, DiscordError> {
+        validate_connection_id(connection_id)?;
+        destination.validate()?;
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM discord_connection_destinations
+                WHERE connection_id = $1 AND guild_id = $2 AND channel_id = $3
+                  AND thread_id = $4
+             )",
+        )
+        .bind(connection_id)
+        .bind(&destination.guild_id)
+        .bind(&destination.channel_id)
+        .bind(destination.thread_id.as_deref().unwrap_or(""))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(allowed)
+    }
+
+    pub async fn disconnect(&self, connection_id: &str) -> Result<(), DiscordError> {
+        validate_connection_id(connection_id)?;
+        sqlx::query("DELETE FROM discord_connections WHERE id = $1")
+            .bind(connection_id)
+            .execute(&self.pool)
+            .await?;
+        let path = self.secret_path(connection_id);
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|_| DiscordError::SecretStorage)?;
+        }
+        Ok(())
+    }
+
+    async fn load_destinations(
+        &self,
+        connection_id: &str,
+    ) -> Result<Vec<MessageDestination>, DiscordError> {
+        let rows = sqlx::query(
+            "SELECT guild_id, channel_id, thread_id
+             FROM discord_connection_destinations
+             WHERE connection_id = $1
+             ORDER BY guild_id, channel_id, thread_id",
+        )
+        .bind(connection_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let thread_id: String = row.try_get("thread_id")?;
+                Ok(MessageDestination {
+                    guild_id: row.try_get("guild_id")?,
+                    channel_id: row.try_get("channel_id")?,
+                    thread_id: (!thread_id.is_empty()).then_some(thread_id),
+                })
+            })
+            .collect()
+    }
+
+    fn secret_path(&self, connection_id: &str) -> PathBuf {
+        self.secret_directory
+            .join(format!("discord-{connection_id}-bot-token"))
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum DiscordError {
+    #[error("Discord credential is empty")]
+    EmptyCredential,
+    #[error("Discord connection identifier is invalid")]
+    InvalidConnectionId,
+    #[error("Discord destination identifier is invalid")]
+    InvalidDestination,
+    #[error("Discord destination allowlist is empty")]
+    EmptyDestinationAllowlist,
+    #[error("Discord credential was rejected")]
+    CredentialRejected,
+    #[error("Discord destination was rejected")]
+    DestinationRejected,
+    #[error("Discord connection is not configured")]
+    NotConfigured,
+    #[error("stored Discord credential is invalid")]
+    InvalidStoredCredential,
+    #[error("Discord message is invalid")]
+    InvalidMessage,
+    #[error("Discord request was rejected with status {0}")]
+    RequestRejected(u16),
+    #[error("Discord returned an invalid response")]
+    InvalidResponse,
+    #[error("Discord request failed")]
+    Http,
+    #[error("Discord secret storage failed")]
+    SecretStorage,
+    #[error("Discord persistence failed")]
+    Database(#[from] sqlx::Error),
+}
+
+#[derive(Deserialize)]
+struct CurrentUser {
+    #[serde(default)]
+    bot: bool,
+}
+
+#[derive(Deserialize)]
+struct CurrentApplication {
+    id: String,
+    verify_key: String,
+}
+
+#[derive(Deserialize)]
+struct DiscordChannel {
+    id: String,
+    #[serde(rename = "type")]
+    kind: u8,
+    guild_id: Option<String>,
+    parent_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreatedMessage {
+    id: String,
+}
+
+async fn decode_response<T: for<'de> Deserialize<'de>>(
+    response: reqwest::Response,
+) -> Result<T, DiscordError> {
+    if response.status() == StatusCode::UNAUTHORIZED || response.status() == StatusCode::FORBIDDEN {
+        return Err(DiscordError::CredentialRejected);
+    }
+    if !response.status().is_success() {
+        return Err(DiscordError::RequestRejected(response.status().as_u16()));
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| DiscordError::InvalidResponse)
+}
+
+fn validate_connection_id(value: &str) -> Result<(), DiscordError> {
+    let mut bytes = value.bytes();
+    if !(1..=64).contains(&value.len())
+        || !bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(DiscordError::InvalidConnectionId);
+    }
+    Ok(())
+}
+
+fn snowflake(value: &str) -> Result<(), DiscordError> {
+    if (1..=20).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err(DiscordError::InvalidDestination)
+    }
+}
+
+fn decode_public_key(value: &str) -> Result<[u8; 32], DiscordError> {
+    if value.len() != 64 {
+        return Err(DiscordError::InvalidResponse);
+    }
+    let mut key = [0_u8; 32];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|_| DiscordError::InvalidResponse)?;
+    }
+    Ok(key)
+}
+
+fn stable_nonce(idempotency_key: &str) -> String {
+    let digest = Sha256::digest(idempotency_key.as_bytes());
+    digest[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn restore_secret(path: &Path, previous: Option<&[u8]>) -> Result<(), DiscordError> {
+    if let Some(previous) = previous {
+        write_secret_atomically(path, previous)
+    } else if path.exists() {
+        std::fs::remove_file(path).map_err(|_| DiscordError::SecretStorage)
+    } else {
+        Ok(())
+    }
+}
+
+fn write_secret_atomically(path: &Path, value: &[u8]) -> Result<(), DiscordError> {
+    let parent = path.parent().ok_or(DiscordError::SecretStorage)?;
+    std::fs::create_dir_all(parent).map_err(|_| DiscordError::SecretStorage)?;
+    let temporary = path.with_extension("tmp");
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|_| DiscordError::SecretStorage)?;
+    file.write_all(value)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| DiscordError::SecretStorage)?;
+    std::fs::rename(&temporary, path).map_err(|_| DiscordError::SecretStorage)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| DiscordError::SecretStorage)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{
+        Json, Router,
+        extract::{Path, State},
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    use serde_json::{Value, json};
+    use sqlx::PgPool;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct MockControl {
+        destinations: Arc<Mutex<Vec<MessageDestination>>>,
+    }
+
+    impl DiscordControlPort for MockControl {
+        async fn verify_credential(
+            &self,
+            credential: &DiscordCredential,
+        ) -> Result<VerifiedDiscordApplication, DiscordError> {
+            if credential.expose().starts_with("valid-") {
+                Ok(VerifiedDiscordApplication {
+                    application_id: "123456789".into(),
+                    public_key: [7; 32],
+                })
+            } else {
+                Err(DiscordError::CredentialRejected)
+            }
+        }
+
+        async fn verify_destination(
+            &self,
+            _: &DiscordCredential,
+            destination: &MessageDestination,
+        ) -> Result<(), DiscordError> {
+            self.destinations.lock().unwrap().push(destination.clone());
+            Ok(())
+        }
+    }
+
+    fn destination(thread: Option<&str>) -> MessageDestination {
+        MessageDestination {
+            guild_id: "111".into(),
+            channel_id: "222".into(),
+            thread_id: thread.map(str::to_owned),
+        }
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn configures_rotates_and_disconnects_without_persisting_token(pool: PgPool) {
+        let directory = tempfile::tempdir().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let service = DiscordConnectionService::new(
+            pool.clone(),
+            MockControl {
+                destinations: calls.clone(),
+            },
+            directory.path().join("secrets"),
+        );
+        let first = "valid-first-runtime-token".to_owned();
+        let rotated = "valid-rotated-runtime-token".to_owned();
+        let scopes = vec![destination(None), destination(Some("333"))];
+
+        let settings = service
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: first.clone(),
+                    destinations: scopes.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(settings.status, ConnectionStatus::Ready);
+        assert_eq!(settings.application_id.as_deref(), Some("123456789"));
+        assert_eq!(settings.destinations, scopes);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert!(
+            service
+                .destination_allowed("production", &destination(None))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !service
+                .destination_allowed(
+                    "production",
+                    &MessageDestination {
+                        guild_id: "111".into(),
+                        channel_id: "999".into(),
+                        thread_id: None,
+                    },
+                )
+                .await
+                .unwrap()
+        );
+
+        let secret_path = directory
+            .path()
+            .join("secrets/discord-production-bot-token");
+        assert_eq!(std::fs::read_to_string(&secret_path).unwrap(), first);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&secret_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let persisted: String = sqlx::query_scalar(
+            "SELECT row_to_json(discord_connections)::text
+             FROM discord_connections WHERE id = 'production'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!persisted.contains(&first));
+
+        service
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: rotated.clone(),
+                    destinations: vec![destination(Some("333"))],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&secret_path).unwrap(), rotated);
+        assert!(
+            !service
+                .destination_allowed("production", &destination(None))
+                .await
+                .unwrap()
+        );
+        std::fs::write(&secret_path, "tampered").unwrap();
+        assert_eq!(
+            service.settings("production").await.unwrap().status,
+            ConnectionStatus::Invalid
+        );
+
+        service.disconnect("production").await.unwrap();
+        assert!(!secret_path.exists());
+        assert_eq!(
+            service.settings("production").await.unwrap().status,
+            ConnectionStatus::NotConfigured
+        );
+    }
+
+    #[derive(Clone)]
+    struct HttpState {
+        seen: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn current_user(headers: HeaderMap) -> Json<Value> {
+        assert_eq!(headers["authorization"], "Bot valid-http-token");
+        Json(json!({"id":"999","bot":true}))
+    }
+
+    async fn application() -> Json<Value> {
+        Json(json!({"id":"123456789","verify_key":"07".repeat(32)}))
+    }
+
+    async fn channel(Path(id): Path<String>) -> Json<Value> {
+        match id.as_str() {
+            "222" => Json(json!({"id":"222","type":0,"guild_id":"111","parent_id":null})),
+            "333" => Json(json!({"id":"333","type":11,"guild_id":"111","parent_id":"222"})),
+            _ => Json(json!({"id":id,"type":0,"guild_id":"999","parent_id":null})),
+        }
+    }
+
+    async fn create_message(
+        State(state): State<HttpState>,
+        Path(channel): Path<String>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        assert_eq!(channel, "333");
+        assert_eq!(headers["authorization"], "Bot valid-http-token");
+        assert_eq!(body["content"], "deployment complete");
+        assert_eq!(body["enforce_nonce"], true);
+        assert_eq!(body["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(body["nonce"].as_str().unwrap().len(), 24);
+        state.seen.lock().unwrap().push(body);
+        Json(json!({"id":"444"}))
+    }
+
+    #[tokio::test]
+    async fn http_adapter_verifies_scope_and_returns_typed_receipt() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/users/@me", get(current_user))
+            .route("/oauth2/applications/@me", get(application))
+            .route("/channels/{id}", get(channel))
+            .route("/channels/{id}/messages", post(create_message))
+            .with_state(HttpState { seen: seen.clone() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = HttpDiscordApi::with_base_url(format!("http://{address}")).unwrap();
+        let credential = DiscordCredential::new("valid-http-token".into()).unwrap();
+        let scope = destination(Some("333"));
+
+        let verified = api.verify_credential(&credential).await.unwrap();
+        assert_eq!(verified.application_id, "123456789");
+        api.verify_destination(&credential, &scope).await.unwrap();
+        let receipt = api
+            .send_message(
+                &credential,
+                &SendMessageRequest {
+                    destination: scope,
+                    content: "deployment complete".into(),
+                    reply_to_message_id: None,
+                    idempotency_key: "run/node/1".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            receipt,
+            MessageReceipt {
+                provider: "discord",
+                provider_message_id: "444".into(),
+            }
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn credentials_are_redacted_and_connection_ids_cannot_escape_secret_directory() {
+        let credential = DiscordCredential::new("do-not-print".into()).unwrap();
+        assert_eq!(format!("{credential:?}"), "DiscordCredential([REDACTED])");
+        assert!(validate_connection_id("../escape").is_err());
+        assert!(validate_connection_id("/absolute").is_err());
+        assert!(validate_connection_id("production-discord").is_ok());
+    }
+}
