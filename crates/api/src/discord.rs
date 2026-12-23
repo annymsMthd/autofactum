@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use serde::Deserialize;
@@ -79,7 +79,6 @@ impl DiscordApiState {
 
 pub fn router(state: DiscordApiState) -> Router {
     Router::new()
-        .route("/discord", get(factory_floor_discord))
         .route("/v1/discord/connections", get(list_connections))
         .route(
             "/v1/discord/connections/{connection_id}",
@@ -108,10 +107,6 @@ pub fn router(state: DiscordApiState) -> Router {
         )
         .route("/v1/discord/interactions", get(list_interactions))
         .with_state(state)
-}
-
-async fn factory_floor_discord() -> Html<&'static str> {
-    Html(include_str!("../assets/discord.html"))
 }
 
 async fn list_connections(
@@ -456,16 +451,6 @@ impl IntoResponse for DiscordApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn management_page_uses_api_field_names_and_handles_text_errors() {
-        let page = include_str!("../assets/discord.html");
-        assert!(page.contains("['guildId','Guild ID']"));
-        assert!(page.contains("['channelId','Channel ID']"));
-        assert!(page.contains("['threadId','Thread ID (optional)']"));
-        assert!(page.contains("response.text()"));
-        assert!(!page.contains("['guild_id','Guild ID']"));
-    }
 
     #[sqlx::test(migrations = "../storage/migrations")]
     async fn disconnected_tombstone_is_distinct_from_never_configured(pool: PgPool) {

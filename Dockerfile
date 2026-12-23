@@ -1,5 +1,12 @@
 # syntax=docker/dockerfile:1.7
 
+FROM node:22-bookworm-slim AS frontend-builder
+WORKDIR /app/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
 FROM rust:1.92.0-bookworm AS builder
 WORKDIR /app
 COPY . .
@@ -17,6 +24,7 @@ USER autofactum
 
 FROM runtime AS api
 COPY --from=builder /app/target/release/autofactum-api /usr/local/bin/autofactum-api
+COPY --from=frontend-builder /app/frontend/dist /opt/autofactum/ui
 ENV BIND_ADDR=0.0.0.0:3000
 EXPOSE 3000
 ENTRYPOINT ["/usr/local/bin/autofactum-api"]

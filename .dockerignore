@@ -5,3 +5,6 @@ target
 backups
 .DS_Store
 secrets
+frontend/node_modules
+frontend/dist
+frontend/coverage

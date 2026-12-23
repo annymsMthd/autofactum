@@ -73,3 +73,7 @@ Before accepting a pull-request decision, the worker reloads GitHub state and re
 A rejected decision fails the gate and run. An approved decision resumes the run, but does **not** merge the pull request. Merge remains a separate executor with its own identity, exact-head revalidation, checks policy, and idempotent receipt.
 
 If a worker crashes after reserving a Discord delivery but before persisting its receipt, Autofactum records `delivery_outcome_uncertain` and does not resend automatically. Resolve the uncertain provider state before retrying to avoid duplicate approval requests.
+
+## Frontend route
+
+Discord operations are served by the shared Factory Floor React application at `/discord`. Direct navigation and browser refresh return the SPA entry point, while all credential verification and storage remain server-side through the existing same-origin `/v1/discord/*` API. The bot token remains only in component memory until submission; the application does not write it to browser storage. The legacy embedded Discord HTML page is not maintained in parallel.

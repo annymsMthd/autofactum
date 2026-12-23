@@ -37,4 +37,5 @@ thiserror = "2.0"
 time = { version = "0.3", features = ["parsing"] }
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "sync", "process", "time", "io-util", "fs"] }
 tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs"] }
 uuid = { version = "1.19", features = ["serde", "v7"] }

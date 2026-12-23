@@ -20,13 +20,14 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header::HOST},
-    response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post, put},
+    response::{IntoResponse, Redirect, Response},
+    routing::{any, get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -39,6 +40,7 @@ pub struct ApiState {
     model_providers: Arc<ModelProviderService>,
     openclaw_a2a: Arc<OpenClawA2aService>,
     discord: discord::DiscordApiState,
+    ui_directory: PathBuf,
 }
 
 impl ApiState {
@@ -77,7 +79,14 @@ impl ApiState {
             model_providers: Arc::new(model_providers),
             openclaw_a2a: Arc::new(openclaw_a2a),
             discord,
+            ui_directory: PathBuf::from("/opt/autofactum/ui"),
         }
+    }
+
+    #[must_use]
+    pub fn with_ui_directory(mut self, directory: PathBuf) -> Self {
+        self.ui_directory = directory;
+        self
     }
 
     #[must_use]
@@ -106,8 +115,10 @@ impl ApiState {
 
 pub fn router(state: ApiState) -> Router {
     let discord = discord::router(state.discord.clone());
+    let index = state.ui_directory.join("index.html");
+    let assets = ServeDir::new(state.ui_directory.join("assets"));
+    let spa = ServeFile::new(index);
     Router::new()
-        .route("/", get(factory_floor))
         .route("/health", get(health))
         .route("/ready", get(readiness))
         .route("/v1/runs", get(list_runs).post(create_run))
@@ -167,8 +178,11 @@ pub fn router(state: ApiState) -> Router {
             "/v1/runs/{run_id}/approvals/{node_id}",
             post(decide_approval),
         )
+        .route("/v1/{*unmatched}", any(api_not_found))
+        .nest_service("/assets", assets)
         .with_state(state)
         .merge(discord)
+        .fallback_service(spa)
 }
 
 pub async fn serve(state: ApiState, address: SocketAddr) -> anyhow::Result<()> {
@@ -177,12 +191,15 @@ pub async fn serve(state: ApiState, address: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn factory_floor() -> Html<&'static str> {
-    Html(include_str!("../assets/factory-floor.html"))
-}
-
 async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
+}
+
+async fn api_not_found() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error": "API route not found"})),
+    )
 }
 
 async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> {
@@ -944,52 +961,56 @@ mod tests {
 
     #[sqlx::test(migrations = "../storage/migrations")]
     async fn run_lifecycle_is_available_through_http(pool: PgPool) {
-        let app = router(ApiState::new(pool));
+        let ui = tempfile::tempdir().unwrap();
+        std::fs::create_dir(ui.path().join("assets")).unwrap();
+        std::fs::write(
+            ui.path().join("index.html"),
+            r#"<!doctype html><div id="root">Factory Floor SPA</div><script type="module" src="/assets/index-test.js"></script>"#,
+        )
+        .unwrap();
+        std::fs::write(ui.path().join("assets/index-test.js"), "export {};").unwrap();
+        let app = router(ApiState::new(pool).with_ui_directory(ui.path().into()));
 
-        let factory_floor = app
+        for route in ["/", "/discord", "/runs/example"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(route).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "route {route}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(
+                std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("Factory Floor SPA")
+            );
+        }
+        let asset = app
             .clone()
-            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/assets/index-test.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        assert_eq!(factory_floor.status(), StatusCode::OK);
-        let factory_floor_body = factory_floor
-            .into_body()
-            .collect()
+        assert_eq!(asset.status(), StatusCode::OK);
+        let missing_asset = app
+            .clone()
+            .oneshot(
+                Request::get("/assets/missing.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
-            .unwrap()
-            .to_bytes();
-        assert!(
-            std::str::from_utf8(&factory_floor_body)
-                .unwrap()
-                .contains("Factory Floor")
-        );
-        assert!(
-            std::str::from_utf8(&factory_floor_body)
-                .unwrap()
-                .contains("GitHub connection")
-        );
-        assert!(
-            std::str::from_utf8(&factory_floor_body)
-                .unwrap()
-                .contains("AI provider")
-                && std::str::from_utf8(&factory_floor_body)
-                    .unwrap()
-                    .contains("Automation")
-        );
-        assert!(
-            std::str::from_utf8(&factory_floor_body)
-                .unwrap()
-                .contains("data.pull_request_gates.forEach")
-                && std::str::from_utf8(&factory_floor_body)
-                    .unwrap()
-                    .contains("(data.discord_human_gates || []).forEach")
-                && std::str::from_utf8(&factory_floor_body)
-                    .unwrap()
-                    .contains("(data.github_merges || []).forEach")
-                && std::str::from_utf8(&factory_floor_body)
-                    .unwrap()
-                    .contains("GitHub PR review")
-        );
+            .unwrap();
+        assert_eq!(missing_asset.status(), StatusCode::NOT_FOUND);
+        let missing_api = app
+            .clone()
+            .oneshot(Request::get("/v1/not-a-route").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(missing_api.status(), StatusCode::NOT_FOUND);
 
         let health = app
             .clone()

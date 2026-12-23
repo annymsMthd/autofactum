@@ -64,11 +64,21 @@ MIGRATIONS=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" e
 test "$MIGRATIONS" -ge 16
 
 FACTORY_FLOOR=$(curl --fail --silent "http://127.0.0.1:$PORT/")
-grep -q 'Create merge App' <<<"$FACTORY_FLOOR"
-if grep -q 'Private key PEM' <<<"$FACTORY_FLOOR"; then
+ASSET_PATH=$(sed -n 's/.*src="\(\/assets\/[^"]*\)".*/\1/p' <<<"$FACTORY_FLOOR")
+test -n "$ASSET_PATH"
+FACTORY_ASSET=$(curl --fail --silent "http://127.0.0.1:$PORT$ASSET_PATH")
+grep -q 'Create merge App' <<<"$FACTORY_ASSET"
+if grep -q 'Private key PEM' <<<"$FACTORY_ASSET"; then
   echo "Factory Floor unexpectedly exposes merge private-key entry" >&2
   exit 1
 fi
+DISCORD_ROUTE=$(curl --fail --silent "http://127.0.0.1:$PORT/discord")
+test "$DISCORD_ROUTE" = "$FACTORY_FLOOR"
+curl --fail --silent "http://127.0.0.1:$PORT/health" | jq -e '.status == "ok"' >/dev/null
+test "$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:$PORT/v1/not-a-route")" = "404"
+test "$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:$PORT/assets/missing.js")" = "404"
+API_CONTAINER=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" ps --quiet api)
+docker exec "$API_CONTAINER" sh -c 'test -f /opt/autofactum/ui/index.html && test ! -d /opt/autofactum/ui/node_modules && ! command -v node && ! command -v npm'
 
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
   psql --username autofactum --dbname autofactum --command \

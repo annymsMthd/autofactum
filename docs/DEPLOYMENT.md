@@ -236,3 +236,11 @@ The merge identity must be distinct from the approving human and from the pull-r
 A provider timeout after submission is treated as an uncertain outcome. The worker records that state and reconciles using read-only pull-request state; it never blindly submits a second merge request. Operators can inspect expected/observed heads, attestation, request/receipt identifiers, merge commit, mismatch reason, and timestamps in Factory Floor. If GitHub cannot prove that the exact head merged, keep the execution failed or uncertain and investigate provider state before retrying with a new governed run.
 
 Application rollback preserves migration 15, attestations, merge reservations, and receipts. Rolling back Autofactum cannot undo a merge already accepted by GitHub. Revert the merged commit through the normal protected GitHub process when source rollback is required.
+
+## Factory Floor frontend assets
+
+Factory Floor and Discord operations are routes in one React, strict TypeScript, and Vite application. The production Docker build runs `npm ci` from the committed lockfile, executes the Vite production build, and copies only the generated immutable assets into `/opt/autofactum/ui` in the API image. The runtime image contains neither Node.js nor `node_modules`. A missing frontend build output fails the image build rather than falling back to stale embedded HTML.
+
+Axum serves hashed files under `/assets/` and the SPA entry point for application routes such as `/` and `/discord`, including direct refreshes. Explicit `/health`, `/ready`, and `/v1/*` routes take precedence; unknown API routes and missing assets return `404` rather than the SPA. The development Vite proxy is local-only and does not add permissive production CORS behavior.
+
+Frontend rollback uses the same immutable `AUTOFACUM_IMAGE_TAG` procedure as the API because the matching UI assets are packaged in that image. Keep PostgreSQL and `autofactum-state` intact. After rollback, verify `/ready`, load `/discord` directly, and confirm the entry point references a resolvable hashed asset.
