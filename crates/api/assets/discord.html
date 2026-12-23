@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Discord · Factory Floor</title>
+  <style>
+    :root{color-scheme:dark;font-family:system-ui,sans-serif;background:#081018;color:#e7edf4}body{max-width:1050px;margin:0 auto;padding:2rem}a{color:#75baff}section{border:1px solid #263747;border-radius:.8rem;padding:1rem;margin:1rem 0;background:#101a24}.row{display:flex;gap:.7rem;align-items:center;flex-wrap:wrap}input,button{background:#0b141d;color:#e7edf4;border:1px solid #385069;border-radius:.45rem;padding:.6rem}input{min-width:12rem}button{cursor:pointer}.danger{border-color:#9b3b45}.badge{padding:.25rem .55rem;border-radius:999px;background:#33485b}.ready{background:#245c42}.invalid{background:#783b42}.rotating{background:#715b25}.disconnected,.not_configured{background:#3c4650}.destination{display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:.5rem;margin:.5rem 0}pre{white-space:pre-wrap;overflow:auto;background:#071018;padding:.8rem;border-radius:.5rem}@media(max-width:700px){.destination{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+  <a href="/">← Factory Floor</a>
+  <h1>Discord connections</h1>
+  <p>Bot tokens are submitted once and stored only in the protected service volume. Destination IDs are exact allowlist entries.</p>
+  <section>
+    <div class="row"><label>Connection <input id="connection" value="production" autocomplete="off"></label><span id="status" class="badge not_configured">not_configured</span></div>
+    <p id="identity"></p>
+    <label>Bot token <input id="token" type="password" autocomplete="new-password" placeholder="Masked bot token"></label>
+    <div id="destinations"></div>
+    <div class="row"><button id="add">Add destination</button><button id="configure">Verify and connect</button><button id="rotate">Verify and rotate</button><button id="disconnect" class="danger">Disconnect</button></div>
+  </section>
+  <section>
+    <h2>Delivery lineage</h2>
+    <div class="row"><input id="run" placeholder="Run UUID" autocomplete="off"><button id="load-lineage">Load lineage</button></div>
+    <div id="lineage"><p>No run selected.</p></div>
+  </section>
+<script>
+const byId=id=>document.getElementById(id);
+const api=async(path,options)=>{const response=await fetch(path,options);const body=await response.json();if(!response.ok)throw new Error(body.error||response.statusText);return body};
+function destination(value={}){const row=document.createElement('div');row.className='destination';for(const [name,label] of [['guild_id','Guild ID'],['channel_id','Channel ID'],['thread_id','Thread ID (optional)']]){const input=document.createElement('input');input.dataset.name=name;input.placeholder=label;input.value=value[name]||'';input.inputMode='numeric';row.append(input)}const remove=document.createElement('button');remove.textContent='Remove';remove.onclick=()=>row.remove();row.append(remove);byId('destinations').append(row)}
+function values(){return [...document.querySelectorAll('.destination')].map(row=>{const fields={};row.querySelectorAll('input').forEach(input=>fields[input.dataset.name]=input.value.trim());if(!fields.thread_id)delete fields.thread_id;return fields})}
+function connection(){const value=byId('connection').value.trim();if(!value)throw new Error('Connection name is required.');return encodeURIComponent(value)}
+async function load(){const settings=await api('/v1/discord/connections/'+connection());byId('status').textContent=settings.status;byId('status').className='badge '+settings.status;byId('identity').textContent=settings.application_id?'Bot application '+settings.application_id:'';byId('destinations').replaceChildren();(settings.destinations||[]).forEach(destination);if(!settings.destinations?.length)destination()}
+async function save(rotate){const token=byId('token');if(!token.value)throw new Error('Bot token is required.');const path='/v1/discord/connections/'+connection()+(rotate?'/rotate':'');await api(path,{method:rotate?'POST':'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({bot_token:token.value,destinations:values()})});token.value='';await load()}
+async function disconnect(){if(!confirm('Disconnect this Discord connection and remove its local secret? Historical delivery lineage will remain.'))return;await api('/v1/discord/connections/'+connection(),{method:'DELETE'});byId('token').value='';await load()}
+async function lineage(){const run=byId('run').value.trim();const data=await api('/v1/runs/'+encodeURIComponent(run)+'/deliveries');const root=byId('lineage');root.replaceChildren();if(!data.deliveries.length){root.textContent='No deliveries recorded.';return}data.deliveries.forEach(delivery=>{const pre=document.createElement('pre');pre.textContent=JSON.stringify(delivery,null,2);root.append(pre)})}
+const show=error=>alert(error.message);
+byId('add').onclick=()=>destination();byId('configure').onclick=()=>save(false).catch(show);byId('rotate').onclick=()=>save(true).catch(show);byId('disconnect').onclick=()=>disconnect().catch(show);byId('load-lineage').onclick=()=>lineage().catch(show);byId('connection').onchange=()=>load().catch(show);destination();load().catch(()=>{});
+</script>
+</body>
+</html>

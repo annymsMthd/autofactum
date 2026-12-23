@@ -63,6 +63,7 @@ name = "autofactum-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "autofactum-discord-adapter",
  "autofactum-domain",
  "autofactum-github-adapter",
  "autofactum-model-provider",
@@ -75,6 +76,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
+ "tempfile",
  "thiserror",
  "tokio",
  "tower",

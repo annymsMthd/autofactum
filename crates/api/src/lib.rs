@@ -1,5 +1,7 @@
 use std::{net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc};
 
+pub mod discord;
+
 use autofactum_domain::{BlueprintVersionId, RunId};
 use autofactum_github_adapter::{
     GithubOutputError, GithubSetupError, GithubSetupService, StoredGithubCredentialProvider,
@@ -34,6 +36,7 @@ pub struct ApiState {
     github_credentials: Arc<StoredGithubCredentialProvider>,
     model_providers: Arc<ModelProviderService>,
     openclaw_a2a: Arc<OpenClawA2aService>,
+    discord: discord::DiscordApiState,
 }
 
 impl ApiState {
@@ -53,6 +56,11 @@ impl ApiState {
             repository.clone(),
             PathBuf::from("/var/lib/autofactum/secrets/openclaw-a2a-token"),
         );
+        let discord = discord::DiscordApiState::new(
+            pool.clone(),
+            PathBuf::from("/var/lib/autofactum/secrets"),
+        )
+        .expect("Discord HTTP client must initialize");
         Self {
             repository,
             pool,
@@ -60,6 +68,7 @@ impl ApiState {
             github_credentials: Arc::new(github_credentials),
             model_providers: Arc::new(model_providers),
             openclaw_a2a: Arc::new(openclaw_a2a),
+            discord,
         }
     }
 
@@ -88,6 +97,7 @@ impl ApiState {
 }
 
 pub fn router(state: ApiState) -> Router {
+    let discord = discord::router(state.discord.clone());
     Router::new()
         .route("/", get(factory_floor))
         .route("/health", get(health))
@@ -128,6 +138,7 @@ pub fn router(state: ApiState) -> Router {
             post(decide_approval),
         )
         .with_state(state)
+        .merge(discord)
 }
 
 pub async fn serve(state: ApiState, address: SocketAddr) -> anyhow::Result<()> {
@@ -155,7 +166,11 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
     let model_provider = state.model_providers.settings().await?;
     let openclaw = state.openclaw_a2a.settings().await?;
     let automation = state.repository.load_automation_settings().await?;
-    let ready = model_provider.status != "invalid" && openclaw.status != "invalid";
+    let discord = state.discord.readiness().await?;
+    let discord_status = discord["status"].as_str().unwrap_or("invalid");
+    let ready = model_provider.status != "invalid"
+        && openclaw.status != "invalid"
+        && !matches!(discord_status, "invalid" | "rotating");
     let status = if ready {
         StatusCode::OK
     } else {
@@ -168,6 +183,7 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
             "github": github,
             "model_provider": model_provider,
             "openclaw": openclaw,
+            "discord": discord,
             "automation": if automation.is_some() { json!({"status": "ready"}) } else { json!({"status": "not_configured"}) },
         })),
     )
@@ -594,6 +610,8 @@ enum ApiError {
     ModelProvider(#[from] ModelProviderError),
     #[error(transparent)]
     OpenClawA2a(#[from] OpenClawA2aError),
+    #[error(transparent)]
+    Discord(#[from] discord::DiscordApiError),
 }
 
 impl From<autofactum_workflow_schema::ValidationError> for ApiError {
@@ -635,7 +653,7 @@ impl IntoResponse for ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
             Self::OpenClawA2a(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Store(_) | Self::Scheduler(_) | Self::Database(_) => {
+            Self::Store(_) | Self::Scheduler(_) | Self::Database(_) | Self::Discord(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
@@ -764,6 +782,7 @@ mod tests {
         assert_eq!(ready["github"]["status"], "not_configured");
         assert_eq!(ready["model_provider"]["status"], "not_configured");
         assert_eq!(ready["openclaw"]["status"], "not_configured");
+        assert_eq!(ready["discord"]["status"], "not_configured");
         assert_eq!(ready["automation"]["status"], "not_configured");
 
         let automation_settings = app
