@@ -44,8 +44,8 @@
     input { width: 100%; background: #0c1219; border: 1px solid var(--line); border-radius: .55rem; color: var(--text); padding: .65rem; margin: .5rem 0; }
     .actions { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
     .actions button { text-align: center; }
-    .github-settings { grid-column: 1 / -1; }
-    .github-grid { display: grid; grid-template-columns: minmax(14rem, .7fr) minmax(20rem, 1.3fr); gap: 1rem; }
+    .github-settings, .provider-settings { grid-column: 1 / -1; }
+    .github-grid, .provider-grid { display: grid; grid-template-columns: minmax(14rem, .7fr) minmax(20rem, 1.3fr); gap: 1rem; }
     .repository-option { display: flex; align-items: center; gap: .55rem; padding: .45rem 0; color: var(--text); }
     .repository-option input { width: auto; margin: 0; }
     .github-actions { display: flex; gap: .5rem; margin-top: .8rem; }
@@ -85,12 +85,17 @@
       <h2>GitHub connection</h2>
       <div id="github" class="content"><div class="empty">Loading GitHub connection…</div></div>
     </section>
+    <section id="provider-settings" class="provider-settings">
+      <h2>AI provider</h2>
+      <div id="openai" class="content"><div class="empty">Loading AI provider…</div></div>
+    </section>
   </main>
   <script>
     const runs = document.querySelector('#runs');
     const inspection = document.querySelector('#inspection');
     const approvals = document.querySelector('#approvals');
     const github = document.querySelector('#github');
+    const openai = document.querySelector('#openai');
     let selectedRun;
 
     const el = (name, className, text) => {
@@ -272,11 +277,102 @@
       github.append(grid);
     }
 
+    async function configureOpenAi() {
+      const input = openai.querySelector('input[type="password"]');
+      const apiKey = input ? input.value.trim() : '';
+      if (!apiKey) throw new Error('OpenAI API key is required.');
+      await api('/v1/model-providers/openai', {
+        method: 'PUT',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({api_key: apiKey})
+      });
+      input.value = '';
+      await loadOpenAiSettings();
+    }
+
+    async function saveOpenAiModel() {
+      const select = openai.querySelector('select');
+      if (!select || !select.value) throw new Error('Select an OpenAI model.');
+      await api('/v1/model-providers/openai/model', {
+        method: 'PUT',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({model: select.value})
+      });
+      await loadOpenAiSettings();
+    }
+
+    async function disconnectOpenAi() {
+      if (!window.confirm('Remove the OpenAI credential from Autofactum?')) return;
+      await api('/v1/model-providers/openai', {method: 'DELETE'});
+      await loadOpenAiSettings();
+    }
+
+    function openAiKeyInput() {
+      const input = document.createElement('input');
+      input.type = 'password';
+      input.placeholder = 'OpenAI API key';
+      input.autocomplete = 'new-password';
+      input.spellcheck = false;
+      return input;
+    }
+
+    async function loadOpenAiSettings() {
+      const settings = await api('/v1/model-providers/openai');
+      openai.replaceChildren();
+      const grid = el('div', 'provider-grid');
+      const summary = el('div');
+      const row = el('div', 'row');
+      row.append(
+        el('strong', '', 'OpenAI'),
+        el('span', 'badge ' + (settings.status === 'ready' ? 'succeeded' : 'awaiting_approval'), settings.status)
+      );
+      summary.append(row);
+      const controls = el('div');
+      const actions = el('div', 'github-actions');
+
+      if (settings.status === 'not_configured') {
+        summary.append(el('p', 'empty', 'Add an API key. Autofactum verifies it before storing it in the protected service volume.'));
+        controls.append(openAiKeyInput());
+        actions.append(githubButton('Verify and connect', configureOpenAi, 'approve'));
+      } else {
+        if (settings.status === 'invalid') {
+          summary.append(el('p', 'failed', 'The stored credential or selected model could not be verified. Rotate the key or disconnect.'));
+        } else {
+          summary.append(el('p', 'id', 'Selected model: ' + settings.selected_model));
+        }
+        const select = document.createElement('select');
+        select.style.width = '100%';
+        select.style.padding = '.65rem';
+        select.style.margin = '.5rem 0';
+        select.style.background = '#0c1219';
+        select.style.color = 'var(--text)';
+        select.style.border = '1px solid var(--line)';
+        select.style.borderRadius = '.55rem';
+        settings.available_models.forEach(model => {
+          const option = document.createElement('option');
+          option.value = model;
+          option.textContent = model;
+          option.selected = model === settings.selected_model;
+          select.append(option);
+        });
+        if (settings.available_models.length) {
+          controls.append(el('label', 'id', 'Model'), select);
+          actions.append(githubButton('Save model', saveOpenAiModel, 'approve'));
+        }
+        controls.append(el('label', 'id', 'Rotate API key'), openAiKeyInput());
+        actions.append(githubButton('Verify and rotate', configureOpenAi));
+        actions.append(githubButton('Disconnect', disconnectOpenAi, 'reject'));
+      }
+      summary.append(actions);
+      grid.append(summary, controls);
+      openai.append(grid);
+    }
+
     function showError(error) {
       window.alert(error.message);
     }
 
-    Promise.all([loadRuns(), loadApprovals(), loadGithubSettings()]).catch(showError);
+    Promise.all([loadRuns(), loadApprovals(), loadGithubSettings(), loadOpenAiSettings()]).catch(showError);
     setInterval(() => Promise.all([loadRuns(), loadApprovals()]).catch(showError), 10000);
   </script>
 </body>

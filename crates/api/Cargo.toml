@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 autofactum-domain = { path = "../domain" }
 autofactum-github-adapter = { path = "../github-adapter" }
+autofactum-model-provider = { path = "../model-provider" }
 autofactum-runtime = { path = "../runtime" }
 autofactum-storage = { path = "../storage" }
 autofactum-workflow-schema = { path = "../workflow-schema" }

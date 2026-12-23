@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/domain",
   "crates/github-adapter",
+  "crates/model-provider",
   "crates/workflow-schema",
   "crates/runtime",
   "crates/storage",

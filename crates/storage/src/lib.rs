@@ -91,6 +91,14 @@ pub struct GithubAppConnectionRecord {
     pub pem_sha256: [u8; 32],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelProviderConnectionRecord {
+    pub provider: String,
+    pub base_url: String,
+    pub selected_model: String,
+    pub secret_sha256: [u8; 32],
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunRecord {
     pub id: RunId,
@@ -186,6 +194,8 @@ pub enum StoreError {
     ProviderOperationConflict,
     #[error("database contained invalid GitHub connection data")]
     InvalidGithubConnection,
+    #[error("database contained invalid model provider connection data")]
+    InvalidModelProviderConnection,
 }
 
 #[derive(Debug, Clone)]
@@ -1011,6 +1021,63 @@ impl PgRunRepository {
             .await?;
         Ok(())
     }
+
+    pub async fn save_model_provider_connection(
+        &self,
+        provider: &str,
+        base_url: &str,
+        selected_model: &str,
+        secret_sha256: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO model_provider_connections
+                (provider, base_url, selected_model, secret_sha256)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (provider) DO UPDATE SET
+                base_url = EXCLUDED.base_url,
+                selected_model = EXCLUDED.selected_model,
+                secret_sha256 = EXCLUDED.secret_sha256,
+                updated_at = now()",
+        )
+        .bind(provider)
+        .bind(base_url)
+        .bind(selected_model)
+        .bind(secret_sha256.as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_model_provider_connection(
+        &self,
+        provider: &str,
+    ) -> Result<Option<ModelProviderConnectionRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT provider, base_url, selected_model, secret_sha256
+             FROM model_provider_connections WHERE provider = $1",
+        )
+        .bind(provider)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            let digest: Vec<u8> = row.try_get("secret_sha256")?;
+            Ok(ModelProviderConnectionRecord {
+                provider: row.try_get("provider")?,
+                base_url: row.try_get("base_url")?,
+                selected_model: row.try_get("selected_model")?,
+                secret_sha256: digest.try_into().map_err(|_| StoreError::InvalidDigest)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn delete_model_provider_connection(&self, provider: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM model_provider_connections WHERE provider = $1")
+            .bind(provider)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 pub async fn connect_and_migrate(database_url: &str) -> Result<PgPool, sqlx::Error> {
@@ -1159,7 +1226,7 @@ mod tests {
     #[test]
     fn embeds_all_migrations() {
         let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[sqlx::test(migrations = "./migrations")]

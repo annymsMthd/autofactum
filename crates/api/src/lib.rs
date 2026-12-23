@@ -4,6 +4,7 @@ use autofactum_domain::{BlueprintVersionId, RunId};
 use autofactum_github_adapter::{
     GithubOutputError, GithubSetupError, GithubSetupService, StoredGithubCredentialProvider,
 };
+use autofactum_model_provider::{ModelProviderError, ModelProviderService};
 use autofactum_runtime::{FixtureScheduler, SchedulerError};
 use autofactum_storage::{NewBlueprintVersion, NewRun, PgRunRepository, StoreError};
 use autofactum_workflow_schema::Blueprint;
@@ -26,6 +27,7 @@ pub struct ApiState {
     pool: PgPool,
     github_setup: Arc<GithubSetupService>,
     github_credentials: Arc<StoredGithubCredentialProvider>,
+    model_providers: Arc<ModelProviderService>,
 }
 
 impl ApiState {
@@ -37,12 +39,23 @@ impl ApiState {
             .expect("GitHub setup HTTP client must initialize");
         let github_credentials =
             StoredGithubCredentialProvider::new(repository.clone(), secret_path);
+        let model_providers = ModelProviderService::new(
+            repository.clone(),
+            PathBuf::from("/var/lib/autofactum/secrets/openai-api-key"),
+        );
         Self {
             repository,
             pool,
             github_setup: Arc::new(github_setup),
             github_credentials: Arc::new(github_credentials),
+            model_providers: Arc::new(model_providers),
         }
+    }
+
+    #[must_use]
+    pub fn with_model_provider_service(mut self, service: ModelProviderService) -> Self {
+        self.model_providers = Arc::new(service);
+        self
     }
 
     #[must_use]
@@ -70,6 +83,13 @@ pub fn router(state: ApiState) -> Router {
             get(github_settings).delete(disconnect_github),
         )
         .route("/v1/github/repositories", put(set_github_repositories))
+        .route(
+            "/v1/model-providers/openai",
+            get(model_provider_settings)
+                .put(configure_openai)
+                .delete(disconnect_openai),
+        )
+        .route("/v1/model-providers/openai/model", put(set_openai_model))
         .route("/v1/github/setup/start", post(start_github_setup))
         .route("/v1/github/setup/callback", get(complete_github_manifest))
         .route(
@@ -97,7 +117,7 @@ async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
-async fn readiness(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> {
     sqlx::query("SELECT 1").execute(&state.pool).await?;
     let settings = state.github_setup.local_settings().await?;
     let github = if settings.status == "ready" {
@@ -105,7 +125,63 @@ async fn readiness(State(state): State<ApiState>) -> Result<Json<Value>, ApiErro
     } else {
         json!({"status": settings.status})
     };
-    Ok(Json(json!({"status": "ready", "github": github})))
+    let model_provider = state.model_providers.settings().await?;
+    let ready = model_provider.status != "invalid";
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    Ok((
+        status,
+        Json(json!({
+            "status": if ready { "ready" } else { "not_ready" },
+            "github": github,
+            "model_provider": model_provider,
+        })),
+    )
+        .into_response())
+}
+
+async fn model_provider_settings(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(serde_json::to_value(
+        state.model_providers.settings().await?,
+    )?))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfigureOpenAiRequest {
+    api_key: String,
+}
+
+async fn configure_openai(
+    State(state): State<ApiState>,
+    Json(request): Json<ConfigureOpenAiRequest>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(serde_json::to_value(
+        state
+            .model_providers
+            .configure_openai(request.api_key)
+            .await?,
+    )?))
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectOpenAiModelRequest {
+    model: String,
+}
+
+async fn set_openai_model(
+    State(state): State<ApiState>,
+    Json(request): Json<SelectOpenAiModelRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state.model_providers.set_model(&request.model).await?;
+    model_provider_settings(State(state)).await
+}
+
+async fn disconnect_openai(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    state.model_providers.disconnect().await?;
+    model_provider_settings(State(state)).await
 }
 
 async fn github_settings(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
@@ -374,6 +450,8 @@ enum ApiError {
     GithubSetup(#[from] GithubSetupError),
     #[error(transparent)]
     GithubOutput(#[from] GithubOutputError),
+    #[error(transparent)]
+    ModelProvider(#[from] ModelProviderError),
 }
 
 impl From<autofactum_workflow_schema::ValidationError> for ApiError {
@@ -397,6 +475,14 @@ impl IntoResponse for ApiError {
             Self::GithubSetup(GithubSetupError::NotConfigured) => StatusCode::NOT_FOUND,
             Self::GithubSetup(GithubSetupError::InstallationRequired) => StatusCode::CONFLICT,
             Self::GithubSetup(_) | Self::GithubOutput(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ModelProvider(
+                ModelProviderError::EmptyCredential | ModelProviderError::ModelUnavailable,
+            ) => StatusCode::BAD_REQUEST,
+            Self::ModelProvider(ModelProviderError::NotConfigured) => StatusCode::NOT_FOUND,
+            Self::ModelProvider(ModelProviderError::VerificationRejected(_)) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            Self::ModelProvider(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Store(_) | Self::Scheduler(_) | Self::Database(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -492,6 +578,11 @@ mod tests {
                 .unwrap()
                 .contains("GitHub connection")
         );
+        assert!(
+            std::str::from_utf8(&factory_floor_body)
+                .unwrap()
+                .contains("AI provider")
+        );
 
         let health = app
             .clone()
@@ -508,6 +599,32 @@ mod tests {
         assert_eq!(ready.status(), StatusCode::OK);
         let ready = response_json(ready).await;
         assert_eq!(ready["github"]["status"], "not_configured");
+        assert_eq!(ready["model_provider"]["status"], "not_configured");
+
+        let model_provider_settings = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/model-providers/openai")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(model_provider_settings.status(), StatusCode::OK);
+        let model_provider_settings = response_json(model_provider_settings).await;
+        assert_eq!(model_provider_settings["status"], "not_configured");
+
+        let empty_model_provider = app
+            .clone()
+            .oneshot(
+                Request::put("/v1/model-providers/openai")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"api_key": ""}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_model_provider.status(), StatusCode::BAD_REQUEST);
 
         let github_settings = app
             .clone()

@@ -42,6 +42,7 @@ dependencies = [
  "anyhow",
  "autofactum-domain",
  "autofactum-github-adapter",
+ "autofactum-model-provider",
  "autofactum-runtime",
  "autofactum-storage",
  "autofactum-workflow-schema",
@@ -86,6 +87,22 @@ dependencies = [
  "time",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "autofactum-model-provider"
+version = "0.1.0"
+dependencies = [
+ "autofactum-storage",
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
