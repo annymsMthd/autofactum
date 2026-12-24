@@ -8,7 +8,7 @@ use std::{
     process::Command,
 };
 
-use autofactum_script_runner::{CandidateCredential, router};
+use autofactum_script_runner::{CandidateCredential, CandidateProfile, router};
 use serde_json::json;
 
 fn token(root: &Path) -> PathBuf {
@@ -128,6 +128,38 @@ async fn candidate_tcp_rejects_unauthorized_before_deserializing() {
             .await,
         StatusCode::NOT_FOUND
     );
+    for (auth, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(&good), StatusCode::OK),
+    ] {
+        let mut request = Request::get("/execute-candidate");
+        if let Some(auth) = auth {
+            request = request.header(AUTHORIZATION, auth);
+        }
+        assert_eq!(
+            client.status(request.body(Body::empty()).unwrap()).await,
+            expected
+        );
+    }
+    for profile in [CandidateProfile::Build, CandidateProfile::Browser] {
+        let mut request = payload.clone();
+        request["profile"] = json!(profile.identity());
+        request["binding"] = json!({
+            "candidate_sha256": "a".repeat(64),
+            "runtime_sha256": "b".repeat(64),
+        });
+        assert_eq!(
+            client
+                .status(
+                    Request::post("/execute-candidate")
+                        .header(AUTHORIZATION, &good)
+                        .body(Body::from(request.to_string()))
+                        .unwrap()
+                )
+                .await,
+            StatusCode::BAD_REQUEST
+        );
+    }
     server.abort();
 }
 

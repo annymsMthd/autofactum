@@ -2,6 +2,7 @@
 
 use super::*;
 use autofactum_github_adapter::{FileChange, GithubPullRequestResult, PullRequestPlan};
+use autofactum_script_runner::CandidateProfileIdentity;
 mod evidence;
 mod github;
 pub(super) use evidence::evidence_digest;
@@ -40,11 +41,43 @@ pub struct CandidateTestReceipt {
     candidate: CandidateReceipt,
     test_node: String,
     runtime_sha256: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution: Option<TestExecutionBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestExecutionBinding {
+    profile: CandidateProfileIdentity,
+    command_sha256: [u8; 32],
 }
 
 impl CandidateTestReceipt {
-    pub(crate) fn matches_test(&self, candidate: &CandidateReceipt, node: &str) -> bool {
-        &self.candidate == candidate && self.test_node == node
+    pub(crate) fn bind_execution(
+        &mut self,
+        profile: CandidateProfileIdentity,
+        command_sha256: [u8; 32],
+    ) {
+        self.execution = Some(TestExecutionBinding {
+            profile,
+            command_sha256,
+        });
+    }
+
+    pub(crate) fn matches_test(
+        &self,
+        candidate: &CandidateReceipt,
+        node: &str,
+        profile: &CandidateProfileIdentity,
+        command_sha256: &[u8; 32],
+        runtime_sha256: &[u8; 32],
+    ) -> bool {
+        &self.candidate == candidate
+            && self.test_node == node
+            && &self.runtime_sha256 == runtime_sha256
+            && self.execution.as_ref().is_some_and(|binding| {
+                &binding.profile == profile && &binding.command_sha256 == command_sha256
+            })
     }
 
     pub(crate) fn runtime_sha256(&self) -> &[u8; 32] {
@@ -67,6 +100,10 @@ impl ArtifactPullRequest {
 
     pub fn candidate(&self) -> &CandidateReceipt {
         &self.test.candidate
+    }
+
+    pub(crate) fn runtime_sha256(&self) -> &[u8; 32] {
+        self.test.runtime_sha256()
     }
 
     pub fn modes(&self) -> &BTreeMap<String, String> {
@@ -214,6 +251,7 @@ impl VerifiedCandidate {
             candidate: self.receipt.clone(),
             test_node: test_node.into(),
             runtime_sha256,
+            execution: None,
         })
     }
 

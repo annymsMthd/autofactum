@@ -10,6 +10,7 @@ use artifact_staging::{
     ArtifactStagingStore, CandidateTestReceipt, HandoffError, TrustedArtifactSource,
     VerifiedCandidate, check_source, inspect_source,
 };
+use autofactum_script_runner::CandidateProfileIdentity;
 use autofactum_workflow_schema::{
     ArtifactError, ArtifactGuard, ArtifactPolicy, ImplementationArtifact, InspectedArtifactBase,
     LegacyTextChange, PreparedImplementationArtifact, WorkspaceAccess,
@@ -23,6 +24,7 @@ pub(super) const MAX_MANIFEST_BYTES: usize = 24 * 1024 * 1024;
 /// never issue data, resolved inputs, workflow output, or a receipt from a caller.
 pub(super) struct ArtifactTestGrant {
     pub run_id: RunId,
+    pub profile: CandidateProfileIdentity,
     pub blueprint_sha256: [u8; 32],
     pub repository: String,
     pub inspected_base: String,
@@ -190,6 +192,8 @@ impl<A, C> Harness<A, C> {
         let request_sha256 = digest_json(&serde_json::to_value(ScriptRequest::from_node(
             test, &bundle, &resolved,
         )?)?)?;
+        let runner_identity = self.runner.candidate_identity(&grant.profile).await?;
+        let runtime_sha256 = parse_digest(&runner_identity.runtime_sha256)?;
         let recovering = tested.status == NodeExecutionStatus::Succeeded;
         let recorded = self
             .repository
@@ -249,7 +253,8 @@ impl<A, C> Harness<A, C> {
         .await
         .map_err(|_| HarnessError::ArtifactIntakeDenied)??;
         let intake_sha256 = digest_json(&json!({
-            "version": 1,
+            "version": 2,
+            "runner": runner_identity,
             "run": run_id,
             "run_input": run.input_sha256,
             "blueprint": pinned.content_sha256,
@@ -307,10 +312,16 @@ impl<A, C> Harness<A, C> {
                 .as_ref()
                 .ok_or(HarnessError::ArtifactIntakeDenied)?;
             bundle.validate_output(test, output)?;
-            if receipt.version != 1
+            if receipt.version != 2
                 || receipt.intake_sha256 != intake_sha256
                 || receipt.output_sha256 != digest_json(output)?
-                || !receipt.test.matches_test(candidate.receipt(), &test.id)
+                || !receipt.test.matches_test(
+                    candidate.receipt(),
+                    &test.id,
+                    &grant.profile,
+                    &request_sha256,
+                    &runtime_sha256,
+                )
                 || tested.output_schema_sha256 != Some(schema)
                 || tested.runtime_sha256.as_ref() != Some(receipt.test.runtime_sha256())
             {
@@ -323,7 +334,7 @@ impl<A, C> Harness<A, C> {
             .claim_candidate_test(run_id, &test.id)
             .await?;
         let result = self
-            .test_verified_candidate_local(
+            .test_verified_candidate_bound(
                 candidate.clone(),
                 scratch,
                 LocalCandidateTest {
@@ -333,6 +344,7 @@ impl<A, C> Harness<A, C> {
                     input: &run.input,
                     resolved: &resolved,
                 },
+                runner_identity,
             )
             .await;
         let (output, test_receipt) = match result {
@@ -351,7 +363,7 @@ impl<A, C> Harness<A, C> {
             .map_err(|_| HarnessError::ArtifactIntakeDenied)?
             .map_err(HandoffError::from)?;
         let receipt = DurableTest {
-            version: 1,
+            version: 2,
             intake_sha256,
             output_sha256: digest_json(&output)?,
             test: test_receipt,
@@ -374,7 +386,9 @@ impl<A, C> Harness<A, C> {
 mod tests {
     mod publication_fixture;
     use super::*;
-    use autofactum_script_runner::{CandidateRequest, CandidateResponse, SourceFile};
+    use autofactum_script_runner::{
+        CandidateProfile, CandidateRequest, CandidateResponse, CandidateRunnerIdentity, SourceFile,
+    };
     use axum::{Json, Router, extract::State, routing::post};
     use sqlx::PgPool;
     use std::{
@@ -434,6 +448,8 @@ mod tests {
         policy: Arc<Policy>,
         requests: Arc<AtomicUsize>,
         reject_test: Arc<AtomicBool>,
+        drift_runtime: Arc<AtomicBool>,
+        forge_response: Arc<AtomicBool>,
         address: String,
     }
 
@@ -488,8 +504,21 @@ spec:
             let database = PgRunRepository::new(pool);
             let requests = Arc::new(AtomicUsize::new(0));
             let reject_test = Arc::new(AtomicBool::new(false));
+            let drift_runtime = Arc::new(AtomicBool::new(false));
+            let forge_response = Arc::new(AtomicBool::new(false));
+            let identity_state = drift_runtime.clone();
+            #[derive(Clone)]
+            struct TestRunner {
+                requests: Arc<AtomicUsize>,
+                reject_test: Arc<AtomicBool>,
+                forge_response: Arc<AtomicBool>,
+            }
             async fn runner(
-                State((requests, reject_test)): State<(Arc<AtomicUsize>, Arc<AtomicBool>)>,
+                State(TestRunner {
+                    requests,
+                    reject_test,
+                    forge_response,
+                }): State<TestRunner>,
                 headers: axum::http::HeaderMap,
                 Json(request): Json<CandidateRequest>,
             ) -> Json<CandidateResponse> {
@@ -500,7 +529,19 @@ spec:
                     serde_json::to_value(&request.source).unwrap(),
                     json!([expected])
                 );
+                assert_eq!(request.profile, Some(CandidateProfileIdentity::default()));
+                assert_eq!(
+                    request.binding.as_ref().unwrap().runtime_sha256,
+                    "c".repeat(64)
+                );
+                assert_eq!(request.binding.as_ref().unwrap().candidate_sha256.len(), 64);
                 Json(CandidateResponse {
+                    profile: CandidateProfileIdentity::default(),
+                    request_sha256: if forge_response.load(Ordering::SeqCst) {
+                        "d".repeat(64)
+                    } else {
+                        request.digest().unwrap()
+                    },
                     runtime_sha256: "c".repeat(64),
                     source_sha256: request.source_digest().unwrap(),
                     output: if reject_test.load(Ordering::SeqCst) {
@@ -511,14 +552,33 @@ spec:
                 })
             }
             let app = Router::new()
-                .route("/execute-candidate", post(runner))
-                .with_state((requests.clone(), reject_test.clone()));
+                .route(
+                    "/execute-candidate",
+                    post(runner).get(move |headers: axum::http::HeaderMap| async move {
+                        assert!(headers["authorization"] == format!("Bearer {}", "a".repeat(64)));
+                        let digest = if identity_state.load(Ordering::SeqCst) {
+                            "d"
+                        } else {
+                            "c"
+                        };
+                        Json(CandidateRunnerIdentity {
+                            profile: CandidateProfileIdentity::default(),
+                            runtime_sha256: digest.repeat(64),
+                        })
+                    }),
+                )
+                .with_state(TestRunner {
+                    requests: requests.clone(),
+                    reject_test: reject_test.clone(),
+                    forge_response: forge_response.clone(),
+                });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = format!("http://{}", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let policy = Arc::new(Policy(AtomicBool::new(true)));
             let grant = ArtifactTestGrant {
                 evidence: None,
+                profile: CandidateProfileIdentity::default(),
                 run_id: RunId::new(),
                 blueprint_sha256: digest_json(&serde_json::to_value(&bundle).unwrap()).unwrap(),
                 repository: REPOSITORY.into(),
@@ -534,6 +594,8 @@ spec:
                 policy,
                 requests,
                 reject_test,
+                drift_runtime,
+                forge_response,
                 address,
             }
         }
@@ -591,6 +653,7 @@ spec:
                 .unwrap();
             let input = json!({"repository": REPOSITORY, "issueNumber": 80, "issue": {
                 "testReceipt": {"status": "passed"},
+                "profile": {"name": "build", "version": 1},
                 "inspectedBase": "f".repeat(40),
                 "textPaths": ["*"],
             }});
@@ -762,6 +825,17 @@ spec:
             ("blueprintSha256", json!("b".repeat(64))),
             ("inspectedBase", json!("c".repeat(40))),
             ("secretPatterns", json!([])),
+            ("profile", json!(null)),
+            ("profile", json!(CandidateProfile::Build.identity())),
+            ("profile", json!(CandidateProfile::Browser.identity())),
+            (
+                "profile",
+                json!({"name": "unknown", "version": 1, "policySha256": "a".repeat(64)}),
+            ),
+            (
+                "profile",
+                json!({"name": "lightweight", "version": 1, "policySha256": "a".repeat(64)}),
+            ),
         ] {
             let mut invalid = grant.clone();
             invalid[key] = value;
@@ -831,6 +905,23 @@ spec:
         let receipt = fixture.execute().await.unwrap();
         fixture.legacy_held().await;
         assert_eq!(fixture.execute().await.unwrap(), receipt);
+        fixture.drift_runtime.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            fixture.execute().await,
+            Err(HarnessError::Storage(
+                autofactum_storage::StoreError::CandidateTestIntakeConflict
+            ))
+        ));
+        fixture.drift_runtime.store(false, Ordering::SeqCst);
+        let mut drift = fixture.grant.profile.clone();
+        drift.version += 1;
+        fixture.grant.profile = drift;
+        assert!(matches!(
+            fixture.execute().await,
+            Err(HarnessError::ArtifactIntakeDenied)
+        ));
+        fixture.grant.profile = CandidateProfileIdentity::default();
+        assert_eq!(fixture.execute().await.unwrap(), receipt);
         assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
         fixture.policy.0.store(false, Ordering::SeqCst);
         assert!(matches!(
@@ -882,6 +973,40 @@ spec:
         ));
         assert!(!staged.join("published").exists());
         fs::rename(staged.join("lost"), staged.join("published")).unwrap();
+        let stored = fixture
+            .database
+            .load_candidate_test_receipt(run, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        for bad in [
+            {
+                let mut changed = stored.clone();
+                changed["test"]["execution"]["profile"] = json!(CandidateProfile::Build.identity());
+                changed
+            },
+            {
+                let mut changed = stored.clone();
+                changed["test"]["execution"]["command_sha256"] = json!(vec![0; 32]);
+                changed
+            },
+            {
+                let mut unbound = stored.clone();
+                unbound["version"] = json!(1);
+                unbound["test"].as_object_mut().unwrap().remove("execution");
+                unbound
+            },
+        ] {
+            sqlx::query("UPDATE candidate_test_receipts SET receipt = $1")
+                .bind(bad)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(matches!(
+                fixture.execute().await,
+                Err(HarnessError::ArtifactIntakeDenied)
+            ));
+        }
         sqlx::query("DELETE FROM candidate_test_receipts")
             .execute(&pool)
             .await
@@ -910,6 +1035,20 @@ spec:
                 .count(),
             0
         );
+        let mut forged_profile = fixture.structured();
+        forged_profile["profile"] = json!(CandidateProfile::Build.identity());
+        sqlx::query("UPDATE node_executions SET output = $1 WHERE node_id = 'implement'")
+            .bind(forged_profile)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fixture.execute().await,
+            Err(HarnessError::ArtifactManifest(
+                ArtifactError::MalformedManifest
+            ))
+        ));
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
         sqlx::query("UPDATE node_executions SET output = $1 WHERE node_id = 'implement'")
             .bind(fixture.structured())
             .execute(&pool)
@@ -973,6 +1112,28 @@ spec:
         );
         fixture.grant.inspected_base = old_base;
         fixture.execute().await.unwrap();
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn artifact_scheduler_forged_runner_request_digest_cannot_pass(pool: PgPool) {
+        let fixture = Fixture::new(pool).await;
+        fixture.init(fixture.structured()).await;
+        fixture.forge_response.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            fixture.execute().await,
+            Err(HarnessError::Candidate(HandoffError::TestFailed))
+        ));
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+        assert!(
+            fixture
+                .database
+                .load_candidate_test_receipt(fixture.grant.run_id, "test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(fixture.execute().await.is_err());
         assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
     }
 

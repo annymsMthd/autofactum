@@ -16,16 +16,17 @@ const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 mod candidate;
 mod credential;
+mod profiles;
 pub use candidate::{
-    CandidateRequest, CandidateResponse, MAX_CANDIDATE_REQUEST_BYTES, MAX_SOURCE_BYTES,
-    MAX_SOURCE_FILES, SourceFile,
+    CandidateRequest, CandidateRequestBinding, CandidateResponse, CandidateRunnerIdentity,
+    MAX_CANDIDATE_REQUEST_BYTES, MAX_SOURCE_BYTES, MAX_SOURCE_FILES, SourceFile,
 };
 pub use credential::CandidateCredential;
+pub use profiles::{CandidateProfile, CandidateProfileIdentity};
 
 #[derive(Clone)]
 struct RunnerState {
     runtime_sha256: Arc<String>,
-    candidate_runtime: Option<Arc<String>>,
     candidate_credential: Option<CandidateCredential>,
     candidate_slot: Arc<tokio::sync::Semaphore>,
 }
@@ -51,10 +52,10 @@ struct ExecuteResponse {
 pub fn router(candidate_credential: Option<CandidateCredential>) -> anyhow::Result<Router> {
     let enable_candidate = candidate_credential.is_some();
     let digest = runtime_digest()?;
+    if enable_candidate {
+        candidate::runtime_digest(&digest)?;
+    }
     let state = RunnerState {
-        candidate_runtime: enable_candidate
-            .then(|| candidate::runtime_digest(&digest).map(Arc::new))
-            .transpose()?,
         runtime_sha256: Arc::new(digest),
         candidate_credential,
         candidate_slot: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -63,9 +64,9 @@ pub fn router(candidate_credential: Option<CandidateCredential>) -> anyhow::Resu
     if enable_candidate {
         app = app.route(
             "/execute-candidate",
-            axum::routing::post(candidate::execute).layer(axum::extract::DefaultBodyLimit::max(
-                MAX_CANDIDATE_REQUEST_BYTES,
-            )),
+            get(candidate::identity).post(candidate::execute).layer(
+                axum::extract::DefaultBodyLimit::max(MAX_CANDIDATE_REQUEST_BYTES),
+            ),
         );
     } else {
         app = app.route("/execute", axum::routing::post(execute));

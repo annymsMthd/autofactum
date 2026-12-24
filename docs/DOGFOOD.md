@@ -765,3 +765,41 @@ The fixture verifies recovery without duplicate submission, foreign Run and
 repository denial, stale PR head and changed test rejection, absence of the
 screenshot from both Git object stores, expired-attempt cleanup, and retention
 of published evidence. The API and review UI are verified locally only; live authenticated retrieval and UI dogfood remain open.
+
+### Candidate profile admission (#90)
+
+The operator-only exact-Run grant may omit `profile` (Lightweight) or pin the
+runner's exact `profile` object (`name`, `version`, `policySha256`). Obtain it
+from the authenticated loopback `GET /execute-candidate` on the candidate
+runner. It does not itself confer access. Do not put a profile in issue input or
+producer output. Unknown, unavailable or mismatched identities are rejected;
+there is no expanded pool or profile fallback. Lightweight keeps its existing
+per-process 256 MiB virtual memory cap and other limits.
+
+A versioned profile and the current runner fingerprint are checked before
+dispatch, on receipt recovery, and before PR publication. The fingerprint
+covers the runner executable and the Bash, Python, Bubblewrap and prlimit
+binaries, not the entire host image. The request digest binds the candidate,
+command and runner identity; the runtime fingerprint and resolved command
+digest are persisted with the exact candidate test receipt. Upgrade the
+worker and dedicated runner together. Old producer bindings, candidate-test
+receipts and their approvals are not migrated or reused: start a newly
+authorized and reviewed Run, or reconcile an uncertain prior PR without
+resubmitting it. Keep expanded pools disabled; revoking a grant blocks reuse
+and publication.
+
+The non-runnable Build v1 definition is in
+`crates/script-runner/src/build-profile-v1.json`. It records the #80 local
+isolated trial at `/tmp/autofactum-profile80.wj3dTC/build.log`: 1 CPU,
+768 MiB RAM, zero swap, 96 tasks, 8 GiB per-process address space, 512 MiB
+work tmpfs, 16 MiB shared memory, and a 140 s inner deadline. The single observed
+offline install/format/lint/typecheck/test/build run peaked at 571,129,856
+bytes and 45 tasks, with no OOM; it used Node 24.24.0 and npm 11.21.3, **not**
+the Node 22 line pinned by CI. The JSON records the trial image ID, driver and
+lockfile digests, and Node distribution pin (GNU tar of the installation's
+`.` with `--sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf -`).
+These pins describe the measured trial, not a deployed or approved toolchain.
+Build stays denied until effective controls, dependency provisioning and
+cleanup are enforced and tested. Browser has no runnable policy. The #80
+deployment canary, rendered browser interaction, and reviewed live proof
+remain outstanding.

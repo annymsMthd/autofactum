@@ -613,7 +613,7 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             "script.python" | "script.shell" => {
                 let (output, runtime) = self
                     .runner
-                    .execute_script(ScriptRequest::from_node(node, bundle, resolved)?, None)
+                    .execute_script(ScriptRequest::from_node(node, bundle, resolved)?)
                     .await?;
                 Ok((output, Some(runtime)))
             }
@@ -665,17 +665,7 @@ impl ScriptRunnerClient {
     async fn execute_script(
         &self,
         request: ScriptRequest,
-        source: Option<Vec<autofactum_script_runner::SourceFile>>,
     ) -> Result<(Value, [u8; 32]), HarnessError> {
-        if let Some(source) = source {
-            #[cfg(unix)]
-            return self.execute_candidate_script(request, source).await;
-            #[cfg(not(unix))]
-            {
-                let _ = source;
-                return Err(HarnessError::ScriptRejected);
-            }
-        }
         let response = self.execute(request).await?;
         Ok((response.output, parse_digest(&response.runtime_sha256)?))
     }

@@ -19,6 +19,8 @@ const MAX_GRANT_BYTES: usize = 64 * 1024;
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct GrantFile {
     run_id: RunId,
+    #[serde(default)]
+    profile: CandidateProfileIdentity,
     run_input_sha256: String,
     blueprint_sha256: String,
     repository: String,
@@ -166,6 +168,9 @@ impl CandidateProvision {
         else {
             return Ok(None);
         };
+        if !file.profile.is_admitted() {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
         let blueprint_sha256 = digest_json(&serde_json::to_value(bundle)?)?;
         let settings = db.load_automation_settings().await?;
         let app = db.load_github_app_connection().await?;
@@ -197,7 +202,7 @@ impl CandidateProvision {
         }
         let evidence = self.evidence.clone();
         tokio::task::spawn_blocking(move || {
-            let binding = digest_json(&json!({"purpose": "candidate-producer/v1", "grant": file}))?;
+            let binding = digest_json(&json!({"purpose": "candidate-producer/v2", "grant": file}))?;
             let local_repository = file.local_repository.canonicalize().map_err(denied)?;
             if local_repository != file.local_repository || !local_repository.is_dir() {
                 return Err(HarnessError::ArtifactIntakeDenied);
@@ -238,6 +243,7 @@ impl CandidateProvision {
             Ok(Some((
                 ArtifactTestGrant {
                     run_id: id,
+                    profile: file.profile,
                     blueprint_sha256,
                     repository: file.repository.clone(),
                     inspected_base: file.inspected_base,

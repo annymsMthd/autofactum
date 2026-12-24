@@ -122,6 +122,7 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
             .await?;
         let provider = AuthorizedProvider {
             provider: &self.exact_output,
+            runner: &self.runner,
             provision,
             database: &self.repository,
             run,
@@ -175,6 +176,7 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
 
 struct AuthorizedProvider<'a, P> {
     provider: &'a P,
+    runner: &'a ScriptRunnerClient,
     provision: &'a CandidateProvision,
     database: &'a PgRunRepository,
     run: &'a RunRecord,
@@ -199,6 +201,16 @@ impl<P: ArtifactPrProvider> AuthorizedProvider<'_, P> {
                 .await
                 .map_err(|_| HandoffError::ApprovalMismatch)?
                 != action.approval_digest()
+        {
+            return Err(HandoffError::ApprovalMismatch);
+        }
+        let identity = self
+            .runner
+            .candidate_identity(&grant.profile)
+            .await
+            .map_err(|_| HandoffError::ApprovalMismatch)?;
+        if &parse_digest(&identity.runtime_sha256).map_err(|_| HandoffError::ApprovalMismatch)?
+            != action.runtime_sha256()
         {
             return Err(HandoffError::ApprovalMismatch);
         }

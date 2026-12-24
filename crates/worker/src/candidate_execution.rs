@@ -1,8 +1,9 @@
 use super::*;
 use artifact_staging::{CandidateTestReceipt, HandoffError, VerifiedCandidate};
 use autofactum_script_runner::{
-    CandidateCredential, CandidateRequest, CandidateResponse, MAX_CANDIDATE_REQUEST_BYTES,
-    MAX_SOURCE_BYTES, MAX_SOURCE_FILES, SourceFile,
+    CandidateCredential, CandidateProfileIdentity, CandidateRequest, CandidateRequestBinding,
+    CandidateResponse, CandidateRunnerIdentity, MAX_CANDIDATE_REQUEST_BYTES, MAX_SOURCE_BYTES,
+    MAX_SOURCE_FILES, SourceFile,
 };
 use autofactum_workflow_schema::WorkspaceAccess;
 use std::time::Duration;
@@ -24,6 +25,22 @@ impl<A, C> Harness<A, C> {
         candidate: VerifiedCandidate,
         scratch_root: &Path,
         context: LocalCandidateTest<'_>,
+    ) -> Result<(Value, CandidateTestReceipt), HarnessError> {
+        let identity = self
+            .runner
+            .candidate_identity(&CandidateProfileIdentity::default())
+            .await
+            .map_err(|_| HandoffError::TestFailed)?;
+        self.test_verified_candidate_bound(candidate, scratch_root, context, identity)
+            .await
+    }
+
+    pub(super) async fn test_verified_candidate_bound(
+        &self,
+        candidate: VerifiedCandidate,
+        scratch_root: &Path,
+        context: LocalCandidateTest<'_>,
+        identity: CandidateRunnerIdentity,
     ) -> Result<(Value, CandidateTestReceipt), HarnessError> {
         let LocalCandidateTest {
             run_id,
@@ -54,13 +71,16 @@ impl<A, C> Harness<A, C> {
         }
         let mut output = None;
         let request = ScriptRequest::from_node(node, bundle, resolved)?;
+        let command_sha256 = digest_json(&serde_json::to_value(&request)?)?;
+        let candidate_sha256 =
+            hex_digest(digest_json(&serde_json::to_value(candidate.receipt())?)?);
         let runner = self.runner.clone();
         let runtime = tokio::runtime::Handle::current();
         let scratch_root = scratch_root.to_owned();
         let bundle = bundle.clone();
         let node = node.clone();
         tokio::task::spawn_blocking(move || {
-            let receipt = candidate.test_snapshot(
+            let mut receipt = candidate.test_snapshot(
                 &scratch_root,
                 &node.id,
                 Some((MAX_SOURCE_FILES, MAX_SOURCE_BYTES)),
@@ -74,7 +94,12 @@ impl<A, C> Harness<A, C> {
                         })
                         .collect::<Result<Vec<_>, HandoffError>>()?;
                     let (value, digest) = runtime
-                        .block_on(runner.execute_script(request, Some(source)))
+                        .block_on(runner.execute_candidate_script(
+                            request,
+                            source,
+                            &identity,
+                            candidate_sha256,
+                        ))
                         .map_err(|_| HandoffError::TestFailed)?;
                     bundle
                         .validate_output(&node, &value)
@@ -83,6 +108,7 @@ impl<A, C> Harness<A, C> {
                     Ok(digest)
                 },
             )?;
+            receipt.bind_execution(identity.profile, command_sha256);
             Ok((output.ok_or(HandoffError::TestFailed)?, receipt))
         })
         .await
@@ -144,11 +170,49 @@ impl CandidateTransport {
     }
 }
 
+fn hex_digest(digest: [u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 impl ScriptRunnerClient {
+    pub(super) async fn candidate_identity(
+        &self,
+        profile: &CandidateProfileIdentity,
+    ) -> Result<CandidateRunnerIdentity, HarnessError> {
+        if !profile.is_admitted() {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        let transport = self
+            .candidate
+            .as_ref()
+            .ok_or(HarnessError::ScriptRejected)?;
+        let identity: CandidateRunnerIdentity = serde_json::from_slice(
+            &candidate_body(
+                transport
+                    .client
+                    .get(transport.url.clone())
+                    .timeout(Duration::from_secs(15))
+                    .header(
+                        reqwest::header::AUTHORIZATION,
+                        transport.credential.authorization(),
+                    ),
+                2048,
+            )
+            .await?,
+        )?;
+        if &identity.profile != profile {
+            return Err(HarnessError::ScriptRejected);
+        }
+        parse_digest(&identity.runtime_sha256)?;
+        Ok(identity)
+    }
+
     pub(super) async fn execute_candidate_script(
         &self,
         request: ScriptRequest,
         source: Vec<SourceFile>,
+        identity: &CandidateRunnerIdentity,
+        candidate_sha256: String,
     ) -> Result<(Value, [u8; 32]), HarnessError> {
         let transport = self
             .candidate
@@ -159,6 +223,11 @@ impl ScriptRunnerClient {
         }
         let timeout = Duration::from_secs(request.timeout_seconds + 30);
         let request = CandidateRequest {
+            profile: Some(identity.profile.clone()),
+            binding: Some(CandidateRequestBinding {
+                candidate_sha256,
+                runtime_sha256: identity.runtime_sha256.clone(),
+            }),
             machine: request.machine,
             script: request.script,
             args: request.args,
@@ -166,42 +235,59 @@ impl ScriptRunnerClient {
             timeout_seconds: request.timeout_seconds,
             source,
         };
-        let expected = request.source_digest()?;
+        let expected_source = request.source_digest()?;
+        let expected_request = request.digest()?;
         let body = serde_json::to_vec(&request)?;
         if body.len() > MAX_CANDIDATE_REQUEST_BYTES {
             return Err(HarnessError::ScriptRejected);
         }
-        let mut response = transport
-            .client
-            .post(transport.url.clone())
-            .timeout(timeout)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                transport.credential.authorization(),
-            )
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|_| HarnessError::ScriptRejected)?;
-        if !response.status().is_success() {
-            return Err(HarnessError::ScriptRejected);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| HarnessError::ScriptRejected)?
-        {
-            if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
-                return Err(HarnessError::ScriptRejected);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = candidate_body(
+            transport
+                .client
+                .post(transport.url.clone())
+                .timeout(timeout)
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    transport.credential.authorization(),
+                )
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body),
+            2 * 1024 * 1024,
+        )
+        .await?;
         let response: CandidateResponse = serde_json::from_slice(&bytes)?;
-        if response.source_sha256 != expected {
+        if response.source_sha256 != expected_source
+            || response.request_sha256 != expected_request
+            || response.profile != identity.profile
+            || response.runtime_sha256 != identity.runtime_sha256
+        {
             return Err(HarnessError::ScriptRejected);
         }
         Ok((response.output, parse_digest(&response.runtime_sha256)?))
     }
+}
+
+async fn candidate_body(
+    request: reqwest::RequestBuilder,
+    limit: usize,
+) -> Result<Vec<u8>, HarnessError> {
+    let mut response = request
+        .send()
+        .await
+        .map_err(|_| HarnessError::ScriptRejected)?;
+    if !response.status().is_success() {
+        return Err(HarnessError::ScriptRejected);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| HarnessError::ScriptRejected)?
+    {
+        if bytes.len() + chunk.len() > limit {
+            return Err(HarnessError::ScriptRejected);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
