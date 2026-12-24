@@ -16,17 +16,11 @@ case "$mode" in
     run=$2
     artifact=$3
     digest=$4
-    "${compose[@]}" up -d --no-build api >&2
+    "${compose[@]}" up -d --pull never --no-build ingress >&2
     "${compose[@]}" exec -T api sh -s < "$(dirname "$0")/check-runtime.sh"
-    addr=$("${compose[@]}" port api 3000)
+    "${compose[@]}" exec -T ingress sh -s < "$(dirname "$0")/check-runtime.sh"
+    addr=$("${compose[@]}" port ingress 8443)
     [[ $addr == 127.0.0.1:* ]]
-    curl --noproxy '*' --fail --silent --show-error --retry 20 --retry-connrefused \
-      --retry-delay 1 --max-time 5 "http://$addr/health" >/dev/null
-    # Integration readiness intentionally cannot be green with simulated
-    # credentials. Prove connectivity to the actual fixture Run separately.
-    curl --noproxy '*' --fail --silent --show-error --max-time 5 \
-      "http://$addr/v1/runs/$run" |
-      python3 -c 'import json, sys; payload = json.load(sys.stdin); assert payload["id"] == sys.argv[1] and payload["status"] == "succeeded"' "$run"
     "${compose[@]}" exec -T api sh -ec '
       test ! -e /evidence/intake
       test ! -e "$3/private"
@@ -37,12 +31,7 @@ case "$mode" in
       done
       test "$(sha256sum "/evidence/published/$1/$2" | cut -d" " -f1)" = "$2"
     ' sh "$artifact" "$digest" "$REHEARSAL_ROOT"
-    for route in "review-evidence" "review-evidence/review.png" "review-evidence/80/$5/review.png"; do
-      headers=$(curl --noproxy '*' --silent --show-error --max-time 5 -D - -o /dev/null \
-        "http://$addr/v1/runs/$run/$route")
-      grep -Eq '^HTTP/[^ ]+ 404 ' <<< "$headers"
-      grep -Eiq '^cache-control: private, no-store' <<< "$headers"
-    done
+    python3 "$(dirname "$0")/verify-https.py" "$addr" "$run" "$digest" "$5" "$REHEARSAL_DATABASE" "${compose[@]}"
     ;;
   *)
     echo "expected worker or api" >&2

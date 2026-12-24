@@ -33,14 +33,28 @@ services:
       context: "${REHEARSAL_ROOT:?}/images"
       dockerfile: "${REHEARSAL_DOCKERFILE:?}"
       target: api
+      network: none
     environment:
       <<: *database
       AUTOFACUM_CANDIDATE_EVIDENCE_DOWNLOAD_ROOT: /evidence
-    networks: [private, loopback_ports]
-    ports: ["127.0.0.1::3000"]
+      NO_PROXY: 127.0.0.1
     volumes:
       - "${REHEARSAL_ROOT:?}/api-root:/evidence:ro"
       - "${REHEARSAL_ROOT:?}/evidence/published:/evidence/published:ro"
+
+      - "${REHEARSAL_ROOT:?}/app-key:/rehearsal-key:ro"
+      - "${REHEARSAL_ROOT:?}/pr:/rehearsal-pr:ro"
+
+  ingress:
+    <<: *runtime
+    image: nginx:stable@sha256:0ad9e58f00f6a0d92f8c0a2a32285366a0ee948d9f91aee4a2c965a5516c59d5
+    environment: {}
+    entrypoint: [nginx, -g, "daemon off;", -c, /rehearsal/nginx.conf]
+    depends_on: [api]
+    networks: [private, loopback_ports]
+    ports: ["127.0.0.1::8443"]
+    volumes:
+      - "${REHEARSAL_ROOT:?}/tls:/rehearsal:ro"
 
   worker:
     <<: *runtime
@@ -50,6 +64,9 @@ services:
       context: "${REHEARSAL_ROOT:?}/images"
       dockerfile: "${REHEARSAL_DOCKERFILE:?}"
       target: worker
+      args:
+        WORKER_RUNTIME: "${REHEARSAL_WORKER_RUNTIME:?}"
+      network: none
     environment:
       <<: *database
       AUTOFACUM_CANDIDATE_EVIDENCE_ROOT: "${REHEARSAL_ROOT:?}/evidence"

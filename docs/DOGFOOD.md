@@ -1312,7 +1312,14 @@ credentials.
 
 #### Disposable Docker deployment rehearsal (#87)
 
-From a trusted Linux amd64 Docker/cgroup-v2 operator checkout, run:
+From a trusted Linux amd64 Docker/cgroup-v2 operator checkout, preload the
+pinned Build/Browser, Nginx and PostgreSQL images, the local
+`debian:bookworm-slim` API base, and a trusted Debian Bookworm worker base
+with `git`, `tesseract-ocr` and `tesseract-ocr-eng` already installed.
+Tag the worker base `autofactum-docker-review-runtime:local` or set
+`AUTOFACTUM_REHEARSAL_WORKER_RUNTIME` to its local image reference.
+Preparing those inputs is separate; the rehearsal builds with networking
+disabled and does not pull service images. Then run:
 
 ```sh
 AUTOFACTUM_PREFLIGHT_NODE=/tmp/trusted-disposable-node-copy \
@@ -1324,18 +1331,16 @@ AUTOFACUM_EVIDENCE_TESSDATA=/usr/share/tesseract-ocr/5/tessdata \
 
 The pinned Build/Browser images, Node distribution, npm cache and private
 operator lock requirements above still apply. The host coordinator needs
-real English Tesseract on its own trusted runtime; the disposable worker
-image separately installs Git, Tesseract and English data. The rehearsal
-builds fresh API and worker binaries from the current checkout (requires
-the offline Cargo cache and `strip`), and packages them using the separate
-Compose file and Dockerfile. Image setup may fetch public base images and
-Debian packages; it does not fetch candidate dependencies. It creates a
-unique Compose project, loopback-only HTTP and TCP PostgreSQL endpoints,
-random DB credentials and mode-0700 disposable roots. It does not use the
+real English Tesseract on its own trusted runtime. The rehearsal builds fresh
+API and worker binaries from the current checkout (requires the offline
+Cargo cache and `strip`), and packages them using the separate Compose file
+and Dockerfile. The rehearsal also needs OpenSSL and Python 3 on the host.
+It creates a unique Compose project, loopback-only HTTPS and TCP PostgreSQL
+endpoints, random DB credentials and mode-0700 disposable roots. It does not use the
 default Compose stack or a host/production database. The API sees only
 the published evidence subtree through read-only binds. The worker has
-private writable mounts and no Docker socket. Both services check effective
-cgroup-v2 limits (1 CPU, 512 MiB RAM, zero swap, 128 tasks), read-only root,
+private writable mounts and no Docker socket. The API, worker CLI and HTTPS
+ingress check effective cgroup-v2 limits (1 CPU, 512 MiB RAM, zero swap, 128 tasks), read-only root,
 64 MiB restricted tmpfs, seccomp, no capabilities and no new privileges.
 
 Only the trusted host coordinator can start the pinned offline Build and
@@ -1349,20 +1354,30 @@ scheduler logic and simulated A2A and GitHub, including stale-digest
 approval denial, changed/revoked evidence bindings, lost PR acknowledgement
 and exact PR readback. A throwaway reviewer records the correct manual
 approval in the fixture; this does not bypass or replace the real gate.
-The deployed API returns the completed Run over loopback HTTP, sees the
-exact published bytes through the read-only mount and denies anonymous
-requests with private/no-store responses. Full integration readiness is
-not expected with simulated credentials.
-The source checkout and default deployment are not changed.
+A disposable Nginx ingress forwards the review bearer without logging or
+caching; only HTTPS is published for the API. The verifier trusts only the
+temporary CA for its HTTPS request and confirms that the default trust store
+rejects that certificate. The API serves the ordinary Run, and a synthetic
+Run/repository ACL authorizes its exact catalog and digest-matched PNG over
+HTTPS. The API uses its real stored App credential and exact PR reader
+against a fixture-only in-container loopback GitHub exchange, seeded from the
+worker's reconciled PR. A wrong repository, expired or missing grant,
+anonymous request, stale URL or changed live head must produce an empty
+private/no-store 404, including after successful reads; removing the matching
+ACL must immediately deny the same URLs. The verifier also checks the Run,
+persisted events, synthetic PR and service logs for private image/credential
+leaks. No default deployment settings or production gate are changed.
 
-The fixture does not start the continuous worker service, use live GitHub
-or A2A, exercise reviewer login or authorized download through a browser,
-or configure an HTTPS ingress. The Browser tests a pinned offline API
-fixture, not a deployed Factory Floor session. A separately reviewed
-canary with HTTPS, real reviewer interaction and the production trust
-configuration remains required before activation. The script normally
-removes its project, database and private files; if cleanup is uncertain,
-inspect the named project and pending marker before disposing of anything.
+The fixture uses a synthetic App key, not a GitHub installation; the mock
+only checks the JWT shape and token request scope. It does not start the
+continuous worker, use live GitHub or A2A, or exercise interactive reviewer
+login/download in Factory Floor. The Browser exercise still tests the pinned
+offline candidate API fixture, not a deployed Factory Floor session. The live
+#80 canary, interactive reviewer exercise and production trust configuration
+remain separate activation prerequisites. The script checks that the named
+project has no remaining containers, networks, volumes or project images
+before deleting the private root. If cleanup is uncertain, inspect the named
+project and pending marker before disposing of anything.
 
 #### Earlier cross-Run operator screenshot fixture (#80 / #90)
 

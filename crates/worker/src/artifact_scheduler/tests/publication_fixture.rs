@@ -1220,7 +1220,13 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             .unwrap(),
         1
     );
-    if let Some((_, driver)) = &deployment {
+    if let Some((root, driver)) = &deployment {
+        let pull = remote.lock().unwrap().pull.clone().unwrap();
+        fs::write(
+            root.join("pr/pull.json"),
+            serde_json::to_vec(&pull).unwrap(),
+        )
+        .unwrap();
         let output = Command::new("/usr/bin/timeout")
             .args(["30s", ocr.to_str().unwrap()])
             .arg(slot.path().join("review.png"))
@@ -1258,7 +1264,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             String::from_utf8_lossy(&output.stderr)
         );
         println!(
-            "Deployment proof: same-Run worker CLI and real OCR, visible Automation change, exact private evidence and anonymous API denial"
+            "Deployment proof: same-Run worker CLI and real OCR, visible Automation change, verified HTTPS private review, exact PR readback, and fail-closed access"
         );
     }
     a2a_server.abort();

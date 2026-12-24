@@ -7,6 +7,12 @@ cd "$(dirname "$0")/.."
 : "${AUTOFACUM_EVIDENCE_TESSERACT:?absolute trusted host Tesseract required}"
 : "${AUTOFACUM_EVIDENCE_TESSDATA:?absolute trusted host English tessdata directory required}"
 [[ $(id -u) != 0 ]]
+export REHEARSAL_WORKER_RUNTIME="${AUTOFACTUM_REHEARSAL_WORKER_RUNTIME:-autofactum-docker-review-runtime:local}"
+docker_host=(docker --host unix:///var/run/docker.sock)
+# Fail before starting if a required image is not already present locally.
+"${docker_host[@]}" image inspect "$REHEARSAL_WORKER_RUNTIME" debian:bookworm-slim \
+  nginx:stable@sha256:0ad9e58f00f6a0d92f8c0a2a32285366a0ee948d9f91aee4a2c965a5516c59d5 \
+  postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325 >/dev/null
 export REHEARSAL_ROOT
 REHEARSAL_ROOT=$(mktemp -d /tmp/autofactum-docker-review.XXXXXXXX)
 export COMPOSE_PROJECT_NAME="af-review-${REHEARSAL_ROOT##*.}"
@@ -26,26 +32,50 @@ cleanup() {
     echo "Cleanup uncertain: $COMPOSE_PROJECT_NAME; private files retained at $REHEARSAL_ROOT" >&2
     exit 1
   fi
+  project="label=com.docker.compose.project=$COMPOSE_PROJECT_NAME"
+  if ! containers=$("${docker_host[@]}" ps -aq --filter "$project") ||
+     ! networks=$("${docker_host[@]}" network ls -q --filter "$project") ||
+     ! volumes=$("${docker_host[@]}" volume ls -q --filter "$project") ||
+     ! images=$("${docker_host[@]}" image ls --format '{{.Repository}}' --filter "reference=$COMPOSE_PROJECT_NAME-*") ||
+     [[ -n "$containers$networks$volumes$images" ]]; then
+    echo "Cleanup unverified: $COMPOSE_PROJECT_NAME; private files retained at $REHEARSAL_ROOT" >&2
+    exit 1
+  fi
   # The pinned runner requires manual investigation if its pending marker remains.
   if [[ -e /tmp/autofactum-build-preflight-$REHEARSAL_UID/pending ]]; then
     echo "Docker cleanup uncertain: private files retained at $REHEARSAL_ROOT" >&2
     exit 1
   fi
   rm -rf -- "$REHEARSAL_ROOT"
+  test ! -e "$REHEARSAL_ROOT" || exit 1
+  echo "Disposable project and private files removed."
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 umask 077
-mkdir -p "$REHEARSAL_ROOT"/{images,private,api-root/published,evidence/{intake,published}}
-cargo build --locked --offline -p autofactum-worker -p autofactum-api
+mkdir -p "$REHEARSAL_ROOT"/{images,private,api-root/published,evidence/{intake,published},app-key,pr,tls}
+install -m 0600 scripts/docker-review-rehearsal/nginx.conf "$REHEARSAL_ROOT/tls/nginx.conf"
+# Private CA and keys are created only in the disposable root, not the
+# system trust store or the image build context.
+openssl genrsa -out "$REHEARSAL_ROOT/app-key/github-app.pem" 2048 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Disposable-review-CA \
+  -addext basicConstraints=critical,CA:TRUE \
+  -keyout "$REHEARSAL_ROOT/ca.key" -out "$REHEARSAL_ROOT/ca.crt" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj /CN=127.0.0.1 \
+  -keyout "$REHEARSAL_ROOT/tls/server.key" -out "$REHEARSAL_ROOT/server.csr" 2>/dev/null
+printf '%s\n' 'subjectAltName=IP:127.0.0.1' 'extendedKeyUsage=serverAuth' > "$REHEARSAL_ROOT/server.ext"
+openssl x509 -req -days 1 -in "$REHEARSAL_ROOT/server.csr" \
+  -CA "$REHEARSAL_ROOT/ca.crt" -CAkey "$REHEARSAL_ROOT/ca.key" -CAcreateserial \
+  -extfile "$REHEARSAL_ROOT/server.ext" -out "$REHEARSAL_ROOT/tls/server.crt" 2>/dev/null
+cargo build --locked --offline -p autofactum-worker -p autofactum-api --features autofactum-api/docker-review-rehearsal
 for binary in autofactum-{worker,api}; do
   install -m 0755 "target/debug/$binary" "$REHEARSAL_ROOT/images/$binary"
   strip "$REHEARSAL_ROOT/images/$binary"
 done
 "${compose[@]}" build api worker
-"${compose[@]}" up -d --wait --wait-timeout 60 postgres
+"${compose[@]}" up -d --pull never --wait --wait-timeout 60 postgres
 "${compose[@]}" run --rm -T --no-deps --entrypoint /bin/sh worker -es < scripts/docker-review-rehearsal/check-runtime.sh
 "${compose[@]}" run --rm -T --no-deps --entrypoint /bin/sh worker -ec '
   git --version

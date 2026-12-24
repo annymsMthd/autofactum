@@ -1,3 +1,6 @@
+#[cfg(all(unix, feature = "docker-review-rehearsal"))]
+mod docker_review_rehearsal;
+
 use std::{net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc};
 
 pub mod discord;
@@ -100,6 +103,32 @@ impl ApiState {
             root,
             &self.ui_directory,
             self.github_credentials.clone(),
+        )?);
+        Ok(self)
+    }
+
+    // Not compiled into the normal API. Both fixture endpoints are fixed to
+    // the same container's loopback; no caller-controlled URL or TLS override.
+    #[cfg(all(unix, feature = "docker-review-rehearsal"))]
+    #[doc(hidden)]
+    pub async fn with_docker_review_rehearsal(
+        mut self,
+        root: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        let url = docker_review_rehearsal::start().await?;
+        let credentials = StoredGithubCredentialProvider::new(
+            self.repository.clone(),
+            PathBuf::from("/rehearsal-key/github-app.pem"),
+        )
+        .with_api_base_url(url.clone());
+        let provider = autofactum_github_adapter::ExactGithubPublisher::for_loopback_fixture(
+            Arc::new(credentials),
+            &url,
+        )?;
+        self.evidence = Some(review_evidence::Downloads::with_provider(
+            root,
+            &self.ui_directory,
+            provider,
         )?);
         Ok(self)
     }

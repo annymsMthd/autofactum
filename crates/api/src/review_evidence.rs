@@ -23,6 +23,14 @@ impl Downloads {
         ui: &FsPath,
         credentials: Arc<StoredGithubCredentialProvider>,
     ) -> anyhow::Result<Self> {
+        Self::with_provider(root, ui, ExactGithubPublisher::new(credentials)?)
+    }
+
+    pub(super) fn with_provider(
+        root: &FsPath,
+        ui: &FsPath,
+        provider: ExactGithubPublisher<StoredGithubCredentialProvider>,
+    ) -> anyhow::Result<Self> {
         let ui = ui.canonicalize().unwrap_or_else(|_| ui.to_owned());
         let published = root.join("published");
         anyhow::ensure!(
@@ -36,7 +44,7 @@ impl Downloads {
         // Validate both directories as private; only retain the published handle.
         ReviewEvidenceStore::open(root)?;
         let store = Arc::new(ReviewEvidenceStore::open(&published)?);
-        let provider = Arc::new(ExactGithubPublisher::new(credentials)?);
+        let provider = Arc::new(provider);
         let check_head: Arc<HeadCheck> = Arc::new(move |repository, number, branch, head| {
             let provider = provider.clone();
             Box::pin(async move {

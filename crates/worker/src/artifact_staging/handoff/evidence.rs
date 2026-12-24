@@ -90,6 +90,20 @@ fn image_digest(images: &[Image]) -> Option<[u8; 32]> {
     Some(digest.finalize().into())
 }
 
+// Docker review deliberately keeps attachments out of the tested text batch.
+fn matches_test_evidence(test: &CandidateTestReceipt, images: &[Image]) -> bool {
+    match &test.docker_review {
+        Some(binding) => {
+            test.candidate.evidence_sha256.is_none()
+                && matches!(images, [image]
+                    if image.name == crate::offline_docker::SCREENSHOT_NAME
+                        && image.media_type == "image/png"
+                        && image.sha256 == binding.screenshot_sha256)
+        }
+        None => !images.is_empty() && image_digest(images) == test.candidate.evidence_sha256,
+    }
+}
+
 pub(in crate::artifact_staging) fn evidence_digest(
     prepared: &PreparedImplementationArtifact,
 ) -> Option<[u8; 32]> {
@@ -284,7 +298,7 @@ impl ReviewEvidenceStore {
             || record.action_sha256 != digest
             || record.test != action.test
             || record.pr_node != action.pr_node
-            || image_digest(&record.images) != action.candidate().evidence_sha256
+            || !matches_test_evidence(&record.test, &record.images)
         {
             return Err(EvidenceError::Mismatch);
         }
@@ -355,7 +369,7 @@ impl ReviewEvidenceStore {
             || candidate.identity.repository != publication.repository
             || i64::try_from(record.pr.number).ok() != Some(publication.pull_request_number)
             || record.pr.head_sha != publication.head_sha
-            || image_digest(&record.images) != candidate.evidence_sha256
+            || !matches_test_evidence(&record.test, &record.images)
         {
             return Err(EvidenceError::Mismatch);
         }

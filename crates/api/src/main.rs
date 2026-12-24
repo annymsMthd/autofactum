@@ -17,7 +17,13 @@ async fn main() -> anyhow::Result<()> {
     let state = ApiState::new(database);
     #[cfg(unix)]
     let state = if let Some(root) = std::env::var_os("AUTOFACUM_CANDIDATE_EVIDENCE_DOWNLOAD_ROOT") {
-        state.with_candidate_evidence_downloads(std::path::Path::new(&root))?
+        #[cfg(not(feature = "docker-review-rehearsal"))]
+        let state = state.with_candidate_evidence_downloads(std::path::Path::new(&root))?;
+        #[cfg(feature = "docker-review-rehearsal")]
+        let state = state
+            .with_docker_review_rehearsal(std::path::Path::new(&root))
+            .await?;
+        state
     } else {
         state
     };
