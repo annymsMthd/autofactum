@@ -19,6 +19,7 @@ WORKER_TIMEOUT = 60
 # Includes Build and Browser attach deadlines, inspections, hashing and cleanup.
 ADAPTER_TIMEOUT = 360
 DISPATCH_RECORD = "coordinator-dispatch.json"
+AWAITING = re.compile(rb"isolated-docker-v1 awaiting ([a-f0-9]{64})\n")
 ENV = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_CONFIG_GLOBAL": "/dev/null", "LANG": "C.UTF-8"}
 
@@ -86,7 +87,7 @@ def coordinate(args, worker=reconcile, run=command):
     if state == PASSED:
         return  # exact durable recovery; never dispatch
     require(state != CLAIMED, "existing claim is pending or interrupted; not redispatched")
-    awaiting = re.fullmatch(rb"isolated-docker-v1 awaiting ([a-f0-9]{64})\n", state)
+    awaiting = AWAITING.fullmatch(state)
     require(awaiting, "unexpected worker status; not dispatched")
     receipt = args.candidate_root / "staging" / awaiting[1].decode() / "published/receipt.json"
     # Fence even a crash before the adapter creates its own claim. Never clear
@@ -114,12 +115,22 @@ def coordinate(args, worker=reconcile, run=command):
             "operator exited but worker has no verified durable pass; not redispatched")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+def add_selection_arguments(parser):
     for name in ("worker", "candidate-root", "slot", "node-distribution", "cache-seed"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--grant", required=True)
+
+
+def validate_paths(args):
+    for path in (args.worker, args.candidate_root, args.slot,
+                 args.node_distribution, args.cache_seed):
+        require(path.is_absolute(), "expected absolute trusted paths")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    add_selection_arguments(parser)
     parser.add_argument("--profile", choices=("build", "browser", "browser-evidence"), required=True)
     parser.add_argument("--docker-review", action="store_true")
     parser.add_argument("--describe", action="store_true")
@@ -129,9 +140,7 @@ def main():
     if args.docker_review and args.profile != "browser-evidence":
         parser.error("--docker-review requires browser-evidence")
     try:
-        for path in (args.worker, args.candidate_root, args.slot,
-                     args.node_distribution, args.cache_seed):
-            require(path.is_absolute(), "expected absolute trusted paths")
+        validate_paths(args)
         if args.describe:
             HANDOFF["private_slot"](args.slot)
             sys.stdout.buffer.write(reconcile(args))

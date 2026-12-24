@@ -1184,9 +1184,10 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
     if deployed {
         await_node("implement").await;
         let polls = issue_polls.load(Ordering::SeqCst);
-        eventually("worker waits for manual Docker dispatch", || async {
-            issue_polls.load(Ordering::SeqCst) > polls
-        })
+        eventually(
+            "worker waits for separately authorized Docker dispatch",
+            || async { issue_polls.load(Ordering::SeqCst) > polls },
+        )
         .await;
     } else {
         assert!(advance().await.unwrap()); // ordinary scheduler claims and completes producer
@@ -1202,17 +1203,15 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
         pinned.implementation_output_sha256,
         digest_json(&producer_output).unwrap()
     );
-    let coordinate = |describe: bool| {
+    let operator_command = |script: &str| {
         let mut command = tokio::process::Command::new("/usr/bin/python3");
         command
             .arg("-I")
             .arg(
                 Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../scripts/coordinate-offline-candidate-docker.py"),
+                    .join("../../scripts")
+                    .join(script),
             )
-            .arg("--docker-review")
-            .arg("--profile")
-            .arg("browser-evidence")
             .arg("--worker")
             .arg(std::env::var_os("AUTOFACTUM_TEST_WORKER_BINARY").unwrap())
             .arg("--candidate-root")
@@ -1234,10 +1233,23 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             .env("AUTOFACUM_CANDIDATE_EVIDENCE_ROOT", evidence)
             .env("AUTOFACUM_EVIDENCE_TESSERACT", &ocr)
             .env("AUTOFACUM_EVIDENCE_TESSDATA", &tessdata);
+        command.kill_on_drop(true);
+        command
+    };
+    let coordinate = |describe| {
+        assert!(!deployed, "deployment must never manually dispatch Docker");
+        let mut command = operator_command("coordinate-offline-candidate-docker.py");
+        command.args(["--docker-review", "--profile", "browser-evidence"]);
         if describe {
             command.arg("--describe");
         }
         async move { command.output().await.unwrap() }
+    };
+    let auto_command = |wait: &str| {
+        assert!(deployed);
+        let mut command = operator_command("auto-dispatch-docker-review.py");
+        command.args(["--wait-seconds", wait]);
+        command
     };
     let container_worker = |mode: &'static str| {
         let mut command = tokio::process::Command::new("/usr/bin/timeout");
@@ -1259,42 +1271,120 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             output.stdout
         }
     };
-    let proposed = coordinate(true).await;
-    assert!(
-        proposed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&proposed.stderr)
-    );
-    assert_eq!(fs::read_dir(slot.path()).unwrap().count(), 0);
-    if deployed {
-        assert_eq!(
-            container_worker("--describe-docker-review").await,
-            proposed.stdout
+    let proposed = if deployed {
+        container_worker("--describe-docker-review").await
+    } else {
+        let output = coordinate(true).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
-    }
-    let docker_grant: Value = serde_json::from_slice(&proposed.stdout).unwrap();
-    write(&slot.path().join("grant.json"), &proposed.stdout);
-    assert!(db.list_pending_approvals().await.unwrap().is_empty());
-    assert!(remote.lock().unwrap().writes.is_empty());
-    let pass = coordinate(false).await;
-    assert!(
-        pass.status.success(),
-        "{}",
-        String::from_utf8_lossy(&pass.stderr)
-    );
+        output.stdout
+    };
+    assert_eq!(fs::read_dir(slot.path()).unwrap().count(), 0);
+    let docker_grant: Value = serde_json::from_slice(&proposed).unwrap();
+    let slot_grant = slot.path().join("grant.json");
+    let marker = slot.path().join("coordinator-dispatch.json");
     if deployed {
+        let slot_ref = &slot;
+        let remote_ref = &remote;
+        let check_ineligible = |reason| async move {
+            let result = auto_command("0").output().await.unwrap();
+            assert!(!result.status.success(), "{reason}");
+            assert_eq!(
+                String::from_utf8_lossy(&result.stderr).trim(),
+                "selected Docker review did not become eligible; not dispatched",
+                "{reason}"
+            );
+            for name in [
+                "request.json",
+                "coordinator-dispatch.json",
+                "claimed.json",
+                "result.json",
+            ] {
+                assert!(!slot_ref.path().join(name).exists(), "{reason}: {name}");
+            }
+            assert!(
+                db.load_candidate_test_receipt(id, "test")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(db.list_pending_approvals().await.unwrap().is_empty());
+            assert!(remote_ref.lock().unwrap().writes.is_empty());
+        };
+        check_ineligible("missing slot grant").await;
+        let mut wrong_grant = docker_grant.clone();
+        wrong_grant["profile"]["policySha256"] = json!("0".repeat(64));
+        write(&slot_grant, &serde_json::to_vec(&wrong_grant).unwrap());
+        check_ineligible("wrong slot profile").await;
+        fs::remove_file(&grant_path).unwrap();
+        write(&slot_grant, &proposed);
+        check_ineligible("revoked Run grant with exact slot grant").await;
+        fs::remove_file(&slot_grant).unwrap();
+        write(&grant_path, &grant_bytes);
+        check_ineligible("revoked slot grant with exact Run grant").await;
+
+        // Arm the trusted operator process while the continuous worker is
+        // polling. Installing the exact second grant is the only trigger.
+        let mut auto = auto_command("60")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let polls = issue_polls.load(Ordering::SeqCst);
+        eventually(
+            "normal worker polls while auto-dispatch is waiting",
+            || async { issue_polls.load(Ordering::SeqCst) > polls },
+        )
+        .await;
+        assert!(auto.try_wait().unwrap().is_none());
+        check_ineligible("no grant appears while auto-dispatch is armed").await;
+        write(&slot_grant, &proposed);
+        let pass = auto.wait_with_output().await.unwrap();
+        assert!(
+            pass.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pass.stderr)
+        );
         assert_eq!(
             container_worker("--reconcile-docker-review").await,
             b"isolated-docker-v1 passed\n",
         );
+    } else {
+        write(&slot_grant, &proposed);
+        assert!(db.list_pending_approvals().await.unwrap().is_empty());
+        assert!(remote.lock().unwrap().writes.is_empty());
+        let pass = coordinate(false).await;
+        assert!(
+            pass.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pass.stderr)
+        );
     }
-    let marker = slot.path().join("coordinator-dispatch.json");
     let dispatch = fs::metadata(&marker).unwrap();
-    assert!(coordinate(false).await.status.success());
-    assert_eq!(
-        fs::metadata(&marker).unwrap().modified().unwrap(),
-        dispatch.modified().unwrap()
+    let claim = slot.path().join("claimed.json");
+    let original_claim = fs::metadata(&claim).unwrap();
+    let verify_single_dispatch = || {
+        use std::os::unix::fs::MetadataExt;
+        for (path, original) in [(&marker, &dispatch), (&claim, &original_claim)] {
+            let current = fs::metadata(path).unwrap();
+            assert_eq!(current.ino(), original.ino());
+            assert_eq!(current.modified().unwrap(), original.modified().unwrap());
+        }
+    };
+    let restarted = if deployed {
+        auto_command("0").output().await.unwrap()
+    } else {
+        coordinate(false).await
+    };
+    assert!(
+        restarted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restarted.stderr)
     );
+    verify_single_dispatch();
     let pending = || async { db.list_pending_approvals().await.unwrap() };
     let approval = if let Some((api, base)) = &approval_api {
         eventually(
@@ -1369,6 +1459,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
         remote.lock().unwrap().withhold_pull = false;
         service("start").await;
         await_node("pr").await;
+        verify_single_dispatch();
         assert!(remote.lock().unwrap().reads > reads);
         approval
     } else {
@@ -1402,7 +1493,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
         );
         assert!(advance().await.is_err());
         assert!(!coordinate(false).await.status.success());
-        write(&profile_grant_path, &proposed.stdout);
+        write(&profile_grant_path, &proposed);
         for file in ["receipt.json", "review.png"] {
             let path = slot.path().join(file);
             let original = fs::read(&path).unwrap();
@@ -1539,7 +1630,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             String::from_utf8_lossy(&output.stderr)
         );
         println!(
-            "Deployment proof: continuously polled GitHub issue API intake, exact manual approval over HTTPS, one PR write sequence across worker restart, same-Run OCR evidence, and fail-closed HTTPS private review"
+            "Deployment proof: continuously polled GitHub issue API intake, preauthorized automatic Docker dispatch, exact manual approval over HTTPS, one PR write sequence across worker restart, same-Run OCR evidence, and fail-closed HTTPS private review"
         );
     }
     a2a_server.abort();

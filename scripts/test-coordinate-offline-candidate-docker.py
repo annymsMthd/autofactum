@@ -8,7 +8,8 @@ import tempfile
 import types
 import unittest
 
-C = runpy.run_path(str(pathlib.Path(__file__).with_name("coordinate-offline-candidate-docker.py")))
+AUTO = runpy.run_path(str(pathlib.Path(__file__).with_name("auto-dispatch-docker-review.py")))
+C = AUTO["COORDINATOR"]
 PASSED = C["PASSED"]
 CLAIMED = C["CLAIMED"]
 AWAITING = b"isolated-docker-v1 awaiting " + b"0" * 64 + b"\n"
@@ -62,6 +63,57 @@ class Coordinator(unittest.TestCase):
             self.coordinate(AWAITING, AWAITING, adapter=timed_out)
         with self.assertRaisesRegex(C["Denied"], "previous dispatch"):
             self.coordinate(AWAITING)
+        self.assertEqual(len(self.calls), 1)
+
+    def auto(self, *states, wait=4, adapter=None):
+        self.args.docker_review = True
+        self.args.describe = False
+        self.args.profile = "browser-evidence"
+        self.args.wait_seconds = wait
+        tick = 0
+        states = iter(states)
+
+        def worker(_):
+            state = next(states)
+            if isinstance(state, Exception):
+                raise state
+            return state
+
+        def sleep(seconds):
+            nonlocal tick
+            tick += seconds
+
+        AUTO["auto_dispatch"](self.args, worker, adapter or self.run_adapter,
+                           now=lambda: tick, sleep=sleep)
+
+    def test_auto_waits_for_exact_worker_admission(self):
+        denied = C["Denied"]("grant absent")
+        with self.assertRaisesRegex(C["Denied"], "did not become eligible"):
+            self.auto(denied, denied, denied)
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.args.slot / C["DISPATCH_RECORD"]).exists())
+        self.auto(denied, AWAITING, AWAITING, PASSED)
+        self.assertEqual(len(self.calls), 1)
+        self.auto(PASSED, wait=0)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_revoked_between_readiness_and_dispatch_is_not_retried(self):
+        with self.assertRaisesRegex(C["Denied"], "grant revoked"):
+            self.auto(AWAITING, C["Denied"]("grant revoked"))
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.args.slot / C["DISPATCH_RECORD"]).exists())
+
+    def test_automatic_restart_does_not_retry_uncertain_dispatch(self):
+        def interrupted(*args):
+            self.run_adapter(*args)
+            raise C["Denied"]("adapter interrupted before claim")
+
+        with self.assertRaisesRegex(C["Denied"], "did not complete cleanly"):
+            self.auto(AWAITING, AWAITING, AWAITING, adapter=interrupted)
+        for status in (AWAITING, CLAIMED, C["Denied"]("grant revoked")):
+            with self.assertRaisesRegex(C["Denied"], "not redispatched"):
+                self.auto(status)
+        self.auto(PASSED)
         self.assertEqual(len(self.calls), 1)
 
     def test_worker_socket_guard_survives_exec(self):

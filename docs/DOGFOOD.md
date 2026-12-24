@@ -1287,6 +1287,41 @@ then install the reviewed JSON at `<slot>/grant.json` atomically, mode
 dispatch one Docker attempt. Both steps invoke the socket-denied worker;
 only the operator adapter has Docker access.
 
+Instead of the manual dispatch command, a trusted operator can explicitly
+arm one selected review with the same private environment and trusted paths:
+
+```sh
+/usr/bin/python3 -I scripts/auto-dispatch-docker-review.py \
+  --worker "$PWD/target/debug/autofactum-worker" \
+  --candidate-root /absolute/private/candidate-root \
+  --run RUN_UUID --slot /absolute/private/empty-slot --grant GRANT_UUID \
+  --node-distribution "$d" --cache-seed /absolute/local/content-v2-parent \
+  --wait-seconds 120
+```
+
+Nothing starts this process by default. It watches only the selected Run,
+slot and grant ID, with Browser Evidence fixed; it does not discover Runs,
+read an issue as configuration, or write either grant. The Run grant and the
+separately reviewed exact slot grant must both be current. Before the
+coordinator is called, the socket-denied worker validates both against the
+pinned workflow, producer binding, candidate and profile. It may stage the
+candidate and reserve the exact test request, but cannot launch Docker.
+The existing coordinator rechecks eligibility before installing its
+no-replacement dispatch marker and invoking the adapter. Only the trusted
+operator process can exercise Docker authority.
+
+Readiness probes are two seconds apart and bounded by `--wait-seconds`
+(0–300; zero makes one readiness probe). An in-flight worker probe has
+its separate 60-second cap; the wait setting does not limit a Docker
+attempt. Denials before dispatch may wait for exact grants but never pick
+another profile, candidate, slot or Run. Denial at coordinator entry stops
+that invocation. If a claim or dispatch marker exists, restart may only
+reconcile a verified result; a missing, denied or unresolved result does
+not trigger another launch. Keep markers for investigation. Revocation
+prevents the next eligibility or result check; it is not a kill switch
+for a Docker attempt already dispatched. No approvals are created or
+decided by the operator process.
+
 The ordinary worker requests the exact manual PR approval only after
 successful Docker reconciliation. The approval binds the tested candidate,
 profile, durable Docker proof and screenshot digest. The worker rechecks
@@ -1356,15 +1391,22 @@ producer result. A2A and GitHub are fixture-only: a non-default worker build
 relays its container loopback to fixed Unix sockets in a private read-only
 bind. The worker has no default route or Docker socket.
 
-Only the trusted host coordinator can start the pinned offline Build and
-Browser containers. The deployment fixture compares the production worker
-CLI's proposal against the host coordinator's proposal and uses the
-containerized CLI to recheck the resulting Browser Evidence receipt
-with real OCR. The fixture stages an Automation-page description change
-in a throwaway Git repository and checks that English OCR sees the exact
-change in the final screenshot. It asserts the worker does not fall back to
-a script runner or request PR approval before the operator's exact Docker
-grant and receipt. A fixture reviewer sends decisions to the real API over
+Only the trusted host operator can start the pinned offline Build and
+Browser containers. The fixture obtains the grant proposal from the
+containerized worker CLI and arms the automatic operator process before
+installing the exact slot grant; it does not invoke the manual coordinator
+CLI. Missing or revoked Run/slot grants and a mismatched profile produce no
+test request, dispatch marker, claim, receipt, approval, or PR write. After
+grant installation the automatic path uses the coordinator and the
+containerized CLI rechecks the result with real OCR. Restarting the operator
+process and later replacing the worker container preserve the original
+dispatch and claim files. Daemon-free coordinator tests additionally cover
+revocation between readiness and dispatch and a restart after interruption
+before an adapter claim. The fixture stages an Automation-page description
+change in a throwaway Git repository and checks that English OCR sees the
+exact change in the final screenshot. The continuous worker does not fall
+back to a script runner or request PR approval before verified Docker
+evidence. A fixture reviewer sends decisions to the real API over
 HTTPS: the stale digest is rejected, and no PR writes occur before the
 exact manual approval.
 
@@ -1411,7 +1453,9 @@ permissions. Automation settings, installation metadata and review ACLs
 are seeded in the disposable database; the rehearsal does not exercise
 installation setup, a real A2A peer, real reviewer identity or credential
 delivery, Discord/revision/merge flows, production ingress/trust, or a crash
-during candidate execution. The restart specifically covers an accepted PR
+during candidate execution. No production operator supervision, credential
+provisioning, grant-delivery mechanism, or quarantine alerts are installed
+or validated by this rehearsal. The restart specifically covers an accepted PR
 with a lost acknowledgment, not every remote failure or multi-worker race.
 The offline candidate Browser exercise is separate from the deployed
 reviewer Browser exercise. The live #80 canary and production checks remain

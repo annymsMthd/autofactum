@@ -489,6 +489,11 @@ pub(super) async fn reconcile_isolated_docker_test(
     }
     let Some(proof) = proof else {
         // No SQL claim while the external operator is waiting/running.
+        // Recheck the source grant at the dispatch boundary as well as before
+        // accepting a result; the slot grant is checked by reconcile_test.
+        if let Some(binding) = &config.source_grant {
+            binding.verify()?;
+        }
         return Ok(outcome);
     };
     let output = json!({"status": "passed"});
