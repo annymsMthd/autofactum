@@ -113,3 +113,24 @@ gateway response. A disposable success does not enable production.
   or credentials were modified. Tasks 2.1 and 2.2 are not complete as
   same-Run acceptance evidence. The next authorized attempt should capture
   the sanitized worker reason without dumping or rewriting the completion.
+
+### Offline follow-up
+
+The default mocked #87 rehearsal passed end to end using a fresh disposable
+Compose project, the pinned Node distribution and lockfile-scoped npm cache,
+and a compatible local worker image with Git and English Tesseract. It
+verified the automatic Docker dispatch, visible OCR marker, certificate-bound
+approval, private artifact retrieval, one mock PR write sequence across
+restart, and removal of disposable resources. The earlier post-dispatch
+operator failure did not recur; its generic error does not identify a cause.
+The launcher now checks the pinned Node distribution before starting Compose,
+and the last HTTPS probe stops ingress and the API before SQLx database
+teardown. The operator still independently rechecks the Node pin at dispatch.
+
+The worker records fixed, sanitized failure reasons for transport/HTTP,
+completion envelope, artifact format, candidate patch, and workflow schema.
+Mocks assert distinct durable reasons with no peer text or token in the
+events. The cached LiteLLM v1.115.0 proxy serializer's plain non-streaming
+completion shape passed the strict client fixture without an allowlist
+change. This does not identify the prior real response or prove compatibility
+with provider-specific fields; no real request was made or replayed.

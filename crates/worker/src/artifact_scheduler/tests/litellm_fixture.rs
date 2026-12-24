@@ -16,11 +16,13 @@ enum Case {
     Interrupted,
     MissingKey,
     Disabled,
-    Transport,
+    HttpStatus,
+    InvalidEnvelope,
+    InvalidArtifact,
 }
 
 async fn exercise(pool: PgPool, case: Case) {
-    let mut fixture = Fixture::setup(pool, None).await;
+    let mut fixture = Fixture::setup(pool.clone(), None).await;
     let mut definition = serde_json::to_value(&fixture.bundle).unwrap();
     let annotations = &mut definition["workflow"]["metadata"]["annotations"];
     annotations[DOCKER_REVIEW_ANNOTATION] = json!("v1");
@@ -112,6 +114,9 @@ async fn exercise(pool: PgPool, case: Case) {
         Case::StaleBase => output["baseSha"] = json!("e".repeat(40)),
         _ => {}
     }
+    if matches!(case, Case::WrongDigest | Case::InvalidSchema) {
+        output["changes"][0]["edits"][0]["replacement"] = json!("private peer details");
+    }
     let lite_calls = Arc::new(AtomicUsize::new(0));
     let a2a_calls = Arc::new(AtomicUsize::new(0));
     let observed_lite = lite_calls.clone();
@@ -130,10 +135,16 @@ async fn exercise(pool: PgPool, case: Case) {
             for unwanted in ["mock-litellm-token", "mock-a2a-token", "textPaths", "testReceipt", "uncommitted override"] {
                 assert!(!request.to_string().contains(unwanted));
             }
-            let answer = expected_output.to_string();
+            let answer = if matches!(case, Case::InvalidArtifact) {
+                "private peer details: not an artifact".into()
+            } else {
+                expected_output.to_string()
+            };
             async move {
-                if matches!(case, Case::Transport) {
+                if matches!(case, Case::HttpStatus) {
                     (StatusCode::BAD_GATEWAY, Json(json!({"error":"mock-litellm-token: private peer details"})))
+                } else if matches!(case, Case::InvalidEnvelope) {
+                    (StatusCode::OK, Json(json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"private peer details"}}]})))
                 } else {
                     (StatusCode::OK, Json(json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":answer}}]})))
                 }
@@ -241,8 +252,29 @@ async fn exercise(pool: PgPool, case: Case) {
         _ => {
             assert_eq!(implement.status, NodeExecutionStatus::Failed);
             assert!(implement.output.is_none());
+            let reason: String = sqlx::query_scalar(
+                "SELECT payload->>'error' FROM run_events WHERE run_id = $1
+                 AND kind = 'node.failed' AND payload->>'node_id' = 'implement'",
+            )
+            .bind(id.into_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                reason,
+                match case {
+                    Case::WrongDigest | Case::WrongPath | Case::StaleBase =>
+                        "LiteLLM producer candidate patch rejected",
+                    Case::InvalidSchema => "LiteLLM producer workflow output schema rejected",
+                    Case::InvalidArtifact => "LiteLLM producer artifact format rejected",
+                    Case::InvalidEnvelope => "LiteLLM producer completion envelope rejected",
+                    Case::HttpStatus => "LiteLLM producer HTTP response rejected",
+                    Case::MissingKey => "LiteLLM producer credential unavailable",
+                    Case::Disabled => "LiteLLM producer configuration rejected",
+                    _ => unreachable!(),
+                }
+            );
             let events = format!("{:?}", db.load_events(id).await.unwrap());
-            assert!(events.contains("LiteLLM producer"));
             assert!(
                 !events.contains("private peer details") && !events.contains("mock-litellm-token")
             );
@@ -289,6 +321,14 @@ async fn litellm_disabled(pool: PgPool) {
     exercise(pool, Case::Disabled).await;
 }
 #[sqlx::test(migrations = "../storage/migrations")]
-async fn litellm_transport(pool: PgPool) {
-    exercise(pool, Case::Transport).await;
+async fn litellm_http_status(pool: PgPool) {
+    exercise(pool, Case::HttpStatus).await;
+}
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn litellm_invalid_envelope(pool: PgPool) {
+    exercise(pool, Case::InvalidEnvelope).await;
+}
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn litellm_invalid_artifact(pool: PgPool) {
+    exercise(pool, Case::InvalidArtifact).await;
 }

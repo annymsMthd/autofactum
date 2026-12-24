@@ -32,7 +32,7 @@ pub enum LiteLlmError {
     HttpStatus,
     #[error("LiteLLM producer response exceeded its limit")]
     ResponseLimit,
-    #[error("LiteLLM producer returned an invalid completion")]
+    #[error("LiteLLM producer completion envelope rejected")]
     InvalidCompletion,
 }
 
@@ -329,7 +329,13 @@ mod tests {
     #[tokio::test]
     async fn litellm_rejects_invalid_envelopes_and_never_logs_peer_content() {
         let correct = completion("{\"ok\":true}");
-        let mut cases = vec![(correct.to_string(), Ok(()))];
+        // Plain non-streaming proxy serialization from LiteLLM v1.115.0.
+        let proxy = json!({
+            "id": "mock-local", "created": 1, "model": "fixed-alias", "object": "chat.completion",
+            "choices": [{"finish_reason": "stop", "index": 0,
+                "message": {"content": "fixture", "role": "assistant"}}]
+        });
+        let mut cases = vec![(correct.to_string(), Ok(())), (proxy.to_string(), Ok(()))];
         for (field, value) in [
             ("tool_calls", json!([{"id":"tool"}])),
             ("function_call", json!({"name":"tool"})),

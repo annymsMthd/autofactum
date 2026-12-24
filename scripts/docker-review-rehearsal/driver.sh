@@ -84,6 +84,9 @@ case "$mode" in
       test "$(sha256sum "/evidence/published/$1/$2" | cut -d" " -f1)" = "$2"
     ' sh "$artifact" "$digest" "$REHEARSAL_ROOT"
     python3 "$(dirname "$0")/verify-https.py" "$addr" "$run" "$digest" "$5" "$REHEARSAL_DATABASE" "${compose[@]}"
+    # This is the last probe. Close the API's pool before SQLx drops the
+    # fixture database; full project teardown is still owned by the launcher.
+    "${compose[@]}" stop -t 2 ingress api >&2
     ;;
   *)
     echo "expected worker, service, ingress, tcp-decision or api" >&2

@@ -78,16 +78,16 @@ impl<A, C> Harness<A, C> {
             if !artifact.review_artifacts.is_empty()
                 || !matches!(artifact.changes.as_slice(), [TextChange::Patch { path: proposed, .. }] if proposed == path)
             {
-                return Err(HarnessError::LiteLlmArtifact);
+                return Err(HarnessError::LiteLlmPatch);
             }
             // Reinspect after generation; this also rejects live base drift.
             // Like Docker's text preflight, do not require a screenshot before testing.
             let text_grant = ArtifactTestGrant { evidence: None, ..grant.clone() };
             prepare_candidate(&text_grant, Manifest::Structured(artifact), vec![]).await
-                .map_err(|_| HarnessError::LiteLlmArtifact)?;
+                .map_err(|_| HarnessError::LiteLlmPatch)?;
             // Validate the received shape, not a normalized or repaired replacement.
             let output: Value = serde_json::from_str(&raw).map_err(|_| HarnessError::LiteLlmArtifact)?;
-            bundle.validate_output(node, &output).map_err(|_| HarnessError::LiteLlmArtifact)?;
+            bundle.validate_output(node, &output).map_err(|_| HarnessError::LiteLlmSchema)?;
             let schema = bundle.output_schema_digest(node)?;
             binding.verify()?;
             Ok((output, schema, provenance))

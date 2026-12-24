@@ -974,8 +974,14 @@ pub enum HarnessError {
     #[error(transparent)]
     LiteLlm(#[from] autofactum_model_provider::litellm::LiteLlmError),
     #[cfg(unix)]
-    #[error("LiteLLM producer output did not match the candidate contract")]
+    #[error("LiteLLM producer artifact format rejected")]
     LiteLlmArtifact,
+    #[cfg(unix)]
+    #[error("LiteLLM producer candidate patch rejected")]
+    LiteLlmPatch,
+    #[cfg(unix)]
+    #[error("LiteLLM producer workflow output schema rejected")]
+    LiteLlmSchema,
     #[error(transparent)]
     Workflow(#[from] autofactum_workflow_schema::WorkflowContractError),
     #[error(transparent)]
@@ -1026,7 +1032,9 @@ impl HarnessError {
                 .code()
                 .into(),
             #[cfg(unix)]
-            Self::LiteLlm(_) | Self::LiteLlmArtifact => self.to_string(),
+            Self::LiteLlm(_) | Self::LiteLlmArtifact | Self::LiteLlmPatch | Self::LiteLlmSchema => {
+                self.to_string()
+            }
             Self::OpenClaw(_) => "OpenClaw A2A execution failed".into(),
             Self::InvalidModelOutput => {
                 "model output did not match the JSON transport contract".into()
