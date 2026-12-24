@@ -1,7 +1,9 @@
+mod artifacts;
 mod external;
 mod node_contracts;
 mod production_line;
 
+pub use artifacts::*;
 pub use external::*;
 pub use node_contracts::*;
 pub use production_line::*;

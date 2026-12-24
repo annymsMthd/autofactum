@@ -72,3 +72,44 @@ Autofactum revalidates the durable Discord identity link and live pull-request h
 Before enabling a dogfood workflow's `github.merge` node, use Factory Floor's guided **Create merge App** flow, install it only on the intended repositories, select the exact allowlist, and confirm `github_merge.status` is `ready`. The gate approval must reference the same repository, pull request, and exact head SHA as the merge node. Required checks must be named explicitly in the workflow contract.
 
 After approval, inspect Factory Floor for the merge execution lineage. Confirm the trusted human, approval source, merge identity, expected and observed heads, and final merge receipt. A changed head, draft pull request, missing check, self-approval, identity collision, or ambiguous provider result must not silently advance the run. Never manually edit merge execution rows to force progress; create a new governed run after correcting the underlying condition.
+
+## Implementation artifact preflight (issue #80)
+
+The workflow-schema library defines the versioned
+`autofactum.dev/implementation-artifact/v1alpha1` contract. It is a preflight
+library, not an enabled Factory workflow. Existing runtime behavior is unchanged.
+
+A manifest has `apiVersion`, `repository`, `baseSha`, `changes`, and optional
+`reviewArtifacts`. Each change targets one repository-relative path:
+
+- `add` and `replace` carry complete UTF-8 `content`. An addition must not
+  already exist; a replacement must target an existing regular text file.
+- `patch` carries `originalSha256` and ordered `edits`, each with
+  `start`, `end`, `expected`, and `replacement`. Ranges are half-open UTF-8
+  byte offsets in the original file. Empty ranges insert at a boundary.
+  The expected bytes and original digest must match exactly; overlapping or
+  repeated starts, malformed ranges, and fuzzy matches are not accepted.
+- The legacy `path` / `changeType` / `content` shape can be adapted using
+  server-owned inspection identity and checked under the same preflight policy.
+- Review evidence carries `name`, `mediaType`, `sizeBytes`, `sha256`, and
+  `contentBase64`; it is returned separately from changed text files. Neither
+  the declared type nor a valid signature permits publication. A trusted guard
+  must authorize the evidence, check bounded decoding and dimensions, and scan
+  raw bytes, metadata, and visible text. Missing validation must fail closed.
+
+Default limits are 128 changed files, 256 edits per file, 1 MiB per text file,
+16 evidence files, 5 MiB per decoded image, and 16 MiB each for aggregate
+input and reconstructed output payloads. Callers must also bound input before
+JSON parsing. Only a trusted inspection of the complete pinned Git tree can
+supply the base entries; symlinks, submodules, and non-text blobs must be
+represented as unsupported rather than followed. The caller supplies the current
+base SHA and repository/path authorization and must recheck the exact tree
+before any isolated write. Log the typed error code, not manifest contents.
+
+A successful preflight is not a durable receipt, test result, or approval.
+Do not enable a producer for this format until the runner can publish an
+isolated, verified candidate and both test and PR nodes consume its receipt.
+Recovery must discard incomplete staging, reuse a verified published candidate,
+and reconcile existing provider effects before retrying submission. The evidence
+store and authorized retrieval, restart checks, and end-to-end UI dogfood
+verification are not provided by this layer.

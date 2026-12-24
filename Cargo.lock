@@ -223,6 +223,7 @@ dependencies = [
 name = "autofactum-workflow-schema"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "jsonschema",
  "serde",
  "serde_json",
