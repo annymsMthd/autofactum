@@ -98,6 +98,28 @@ impl VerifiedCandidate {
         Ok(hex(&Sha256::digest(encode(&self.receipt)?)))
     }
 
+    pub(crate) fn offline_frontend_tree(&self) -> Result<String, StagingError> {
+        verify_objects(&self.git_dir, &self.receipt)?;
+        let receipt_path = self
+            .git_dir
+            .parent()
+            .ok_or(StagingError::InvalidCandidate)?
+            .join("receipt.json");
+        let metadata =
+            fs::symlink_metadata(&receipt_path).map_err(|_| StagingError::InvalidCandidate)?;
+        let expected = encode(&self.receipt)?;
+        if !metadata.is_file()
+            || metadata.len() != expected.len() as u64
+            || fs::read(receipt_path).map_err(|_| StagingError::InvalidCandidate)? != expected
+        {
+            return Err(StagingError::InvalidCandidate);
+        }
+        oid(
+            &self.git_dir,
+            &format!("{}:frontend", self.receipt.tree_sha),
+        )
+    }
+
     /// Read-only object source. Never give a test process write access to this
     /// directory; use a separate checkout and verify the tree again at handoff.
     pub fn git_dir(&self) -> &Path {
@@ -681,7 +703,7 @@ fn sync_tree(dir: &Path) -> Result<(), StagingError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use autofactum_workflow_schema::{
         ArtifactError, ArtifactGuard, ArtifactPolicy, ByteEdit, IMPLEMENTATION_ARTIFACT_VERSION,
@@ -810,13 +832,10 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires operator-owned Node fixture, offline cache, and pinned local Docker images"]
-    fn verified_candidate_docker_preflight() {
+    pub(crate) fn verified_frontend_fixture(tmp: &Path) -> VerifiedCandidate {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let tmp = tempfile::tempdir().unwrap();
-        let source = tmp.path().join("source");
-        let store_root = tmp.path().join("store");
+        let source = tmp.join("source");
+        let store_root = tmp.join("store");
         private_dir(&source).unwrap();
         private_dir(&store_root).unwrap();
         let archive = source_git(
@@ -845,7 +864,15 @@ mod tests {
         store
             .stage(run_id(), NODE, &trusted(&source), &prepared)
             .unwrap();
-        let verified = store.retrieve(run_id(), NODE, &prepared).unwrap();
+        store.retrieve(run_id(), NODE, &prepared).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires operator-owned Node fixture, offline cache, and pinned local Docker images"]
+    fn verified_candidate_docker_preflight() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = tempfile::tempdir().unwrap();
+        let verified = verified_frontend_fixture(tmp.path());
         let receipt = verified.git_dir().parent().unwrap().join("receipt.json");
         let receipt_pin = verified.docker_preflight_receipt_sha256().unwrap();
         assert_eq!(
@@ -888,6 +915,77 @@ mod tests {
             assert_eq!(evidence["status"], "passed");
             assert_eq!(evidence.get("browser").is_some(), name == "browser");
             println!("{}", evidence);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires operator-owned Node fixture, offline cache, and pinned local Docker images"]
+    fn offline_scheduler_real_docker() {
+        use crate::offline_docker::*;
+        let root = tempfile::tempdir().unwrap();
+        let candidate = verified_frontend_fixture(root.path());
+        for profile in [OfflineDockerProfile::Build, OfflineDockerProfile::Browser] {
+            let slot = root.path().join(format!("{profile:?}"));
+            private_dir(&slot).unwrap();
+            let task = OfflineDockerTask {
+                grant_id: uuid::Uuid::now_v7(),
+                blueprint_sha256: &"a".repeat(64),
+                test_node: "offline-frontend",
+                profile,
+            };
+            let grant = OfflineDockerGrant::describe(&candidate, task).unwrap();
+            let mut grant_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(slot.join("grant.json"))
+                .unwrap();
+            grant_file
+                .write_all(&serde_json::to_vec(&grant).unwrap())
+                .unwrap();
+            drop(grant_file);
+            let scheduler = OfflineDockerScheduler::open(&slot).unwrap();
+            assert_eq!(
+                scheduler.reconcile(&candidate, task).unwrap(),
+                OfflineDockerState::AwaitingOperator
+            );
+            let launch = || {
+                Command::new("/usr/bin/python3")
+                    .arg(
+                        Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../scripts/run-offline-candidate-docker.py"),
+                    )
+                    .arg("--slot")
+                    .arg(&slot)
+                    .arg("--receipt")
+                    .arg(candidate.git_dir().parent().unwrap().join("receipt.json"))
+                    .arg("--node-distribution")
+                    .arg(std::env::var_os("AUTOFACTUM_PREFLIGHT_NODE").unwrap())
+                    .arg("--cache-seed")
+                    .arg(std::env::var_os("AUTOFACTUM_PREFLIGHT_CACHE").unwrap())
+                    .output()
+                    .unwrap()
+            };
+            let out = launch();
+            let result = slot.join("result.json");
+            assert!(
+                out.status.success(),
+                "{profile:?}: {}; result exists: {}",
+                String::from_utf8_lossy(&out.stderr),
+                result.exists()
+            );
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                scheduler.reconcile(&candidate, task).unwrap(),
+                OfflineDockerState::Passed
+            );
+            let reopened = OfflineDockerScheduler::open(&slot).unwrap();
+            assert_eq!(
+                reopened.reconcile(&candidate, task).unwrap(),
+                OfflineDockerState::Passed
+            );
+            assert!(!launch().status.success());
+            println!("{profile:?} passed and recovered after scheduler restart");
         }
     }
 

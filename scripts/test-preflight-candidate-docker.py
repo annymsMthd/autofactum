@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 ENTRY = Path(__file__).with_name("preflight-candidate-docker.py").resolve()
 M = runpy.run_path(str(ENTRY))
+O = runpy.run_path(str(ENTRY.with_name("run-offline-candidate-docker.py")))
 P = M["P"]
 Denied = M["Denied"]
 
@@ -145,6 +146,62 @@ class AdapterTest(unittest.TestCase):
             endpoint.bind(str(tool / "sock"))
             with self.assertRaisesRegex(Denied, "unsafe tool entry"):
                 M["verify_tool"](tool, rejected)
+
+    def handoff(self):
+        slot = self.published.parent / "slot"
+        slot.mkdir(mode=0o700)
+        request = {"version": 1, "grantId": "00000000-0000-0000-0000-000000000001",
+                   "blueprintSha256": "a" * 64, "testNode": "test",
+                   "candidate": self.receipt, "receiptSha256": self.pin,
+                   "frontendTree": M["candidate_source"](self.git, self.receipt),
+                   "profile": M["profile"]("build", P["policy"](), P["probe_script"](True))}
+        O["install"](slot, "request.json", request)
+        O["install"](slot, "grant.json", request)
+        args = SimpleNamespace(slot=slot, receipt=self.path,
+                               node_distribution=Path("/unused"), cache_seed=Path("/unused"))
+        return args, request
+
+    def test_offline_operator_requires_private_current_matching_grant(self):
+        args, request = self.handoff()
+        execute = Mock()
+        grant = args.slot / "grant.json"
+        grant.chmod(0o644)
+        with self.assertRaisesRegex(O["Denied"], "unsafe handoff file"):
+            O["dispatch"](args, execute)
+        grant.unlink()
+        O["install"](args.slot, "grant.json", dict(request, testNode="another-test"))
+        with self.assertRaisesRegex(O["Denied"], "authorization changed"):
+            O["dispatch"](args, execute)
+        execute.assert_not_called()
+        self.assertFalse((args.slot / "claimed.json").exists())
+
+    def test_offline_operator_claim_prevents_retry_and_failure_is_private(self):
+        args, request = self.handoff()
+        failure = Mock(side_effect=O["Denied"]("simulated failure including undisclosed detail"))
+        with self.assertRaises(O["Denied"]):
+            O["dispatch"](args, failure)
+        self.assertEqual(O["read"](args.slot, "result.json"),
+                         {"status": "failed", "request": request})
+        with self.assertRaisesRegex(O["Denied"], "already resolved"):
+            O["dispatch"](args, failure)
+        (args.slot / "result.json").unlink()
+        with self.assertRaises(FileExistsError):
+            O["dispatch"](args, failure)
+        failure.assert_called_once()
+
+    def test_offline_operator_rechecks_revocation_before_writing_success(self):
+        args, request = self.handoff()
+
+        def revoke(_args, authorize, expected):
+            self.assertEqual(expected["candidate"], request["candidate"])
+            authorize()
+            (args.slot / "grant.json").unlink()
+            return {"unexpected": "must not be published"}
+
+        with self.assertRaises(FileNotFoundError):
+            O["dispatch"](args, revoke)
+        self.assertTrue((args.slot / "claimed.json").exists())
+        self.assertFalse((args.slot / "result.json").exists())
 
     def test_cli_has_no_command_image_mount_or_native_switch(self):
         base = [sys.executable, str(ENTRY), "run", "build", "--receipt", str(self.path),

@@ -1027,6 +1027,80 @@ Build steps passed; the Browser run verified the dist manifest
 and completed rendered navigation in sandboxed Chromium 145. This was a
 local fixture, not the reviewed #80 live canary.
 
+#### Offline scheduler-to-operator Docker handoff
+
+The offline Rust API (`autofactum_worker::offline_docker`) can reserve and
+recover an exact attempt using a freshly staged or retrieved
+`VerifiedCandidate`. It is intentionally not registered with live Harness
+intake, workflow dispatch, or PR publication. It cannot return a Factory
+`CandidateTestReceipt`; the existing Lightweight runner and approval gates
+are unchanged. Build and Browser are separate, explicit **offline adapter**
+profiles and remain denied by production admission. Browser includes its own
+fresh Build and does not reuse a previous Build receipt.
+
+1. As a trusted offline caller, select the profile, a fresh non-nil UUID,
+   the pinned blueprint digest and the exact test node. Use
+   `OfflineDockerGrant::describe(&candidate, task)` to serialize a proposed
+   grant for operator review. The proposal is not authority. The operator
+   independently verifies the choice, Run/repository/source node, inspected
+   base, batch and tree. Never source those parameters from issue text or
+   producer output.
+2. In a new canonical 0700 slot under a trusted private parent, the operator
+   installs the approved JSON as `grant.json` (0600, regular single-link
+   file; make it durable before dispatch). Reserve just one slot per grant
+   UUID. The offline scheduler and operator are trusted local processes of
+   the same account. They use a persistent local filesystem with atomic
+   no-clobber writes and directory fsync; candidates and producers must have
+   no access to the spool or staging directories. Do not expose either by a
+   worker or runner mount. The scheduler calls
+   `OfflineDockerScheduler::open(slot)?.reconcile(&candidate, task)`. This
+   publishes only a bounded `request.json`, with no executable, host paths
+   or user-supplied limits.
+3. The Docker-capable **operator process only** supplies trusted local paths:
+
+   ```sh
+   python3 scripts/run-offline-candidate-docker.py \
+     --slot /absolute/private/slot \
+     --receipt /absolute/staging/path/published/receipt.json \
+     --node-distribution "$d" --cache-seed /path/to/local/content-v2-parent
+   ```
+
+   The operator command rechecks the current grant and request, local profile
+   policy, and exact receipt before atomically claiming the attempt. It checks
+   staged Git lineage and frontend tree, rechecks authorization before each
+   Docker stage and before publishing the result, and uses the same pinned
+   Docker controls and cleanup as the preflight. No native fallback, pulls,
+   Docker socket for the worker, network service, or raw stdout result.
+4. Reconcile again (including after process restart). A passing result
+   requires the original claim, grant, exact candidate, adapter profile,
+   pinned toolchain/command/probes and stage-specific evidence; the scheduler
+   persists `receipt.json` with the raw result digest. On every reuse it
+   validates the original private records and rechecks the current grant and
+   staging objects. This is offline test evidence only, never an approval.
+
+A missing result after claim means **running or interrupted**, never success
+and never automatic redispatch. A failed adapter writes a private failed
+record only if authorization remains current; uncertain cleanup still requires
+operator inspection of Docker's pending marker. For rollback, remove the
+grant to deny pending work and reuse, and quarantine the whole slot. Revocation
+is checked at handoff boundaries, not a way to kill an already running bounded
+container. After confirming cleanup, any new attempt needs a fresh grant and
+slot. Never delete a claim to retry. Do not restore revoked grants. Results
+are operator-private, not signed: a compromised operator account, same-UID
+process, staging directory, trusted script, or Docker daemon is outside this
+boundary. The digest detects drift; it does not replace access control.
+
+Disposable end-to-end reproduction (uses synthetic candidate and pinned local
+images, never a live Factory Run):
+
+```sh
+python3 scripts/test-preflight-build.py
+python3 scripts/test-preflight-candidate-docker.py
+cargo test --locked -p autofactum-worker --lib offline_scheduler
+AUTOFACTUM_PREFLIGHT_NODE="$d" AUTOFACTUM_PREFLIGHT_CACHE=/path/to/local/content-v2-parent \
+  cargo test --locked -p autofactum-worker --lib offline_scheduler_real_docker -- --ignored --nocapture
+```
+
 #### Opt-in rendered Browser trial
 
 On an already-provisioned, approved disposable **Linux amd64** runner, use

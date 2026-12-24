@@ -7,6 +7,8 @@ mod candidate_execution;
 #[cfg(unix)]
 pub use candidate_execution::LocalCandidateTest;
 #[cfg(unix)]
+pub mod offline_docker;
+#[cfg(unix)]
 pub mod review_evidence;
 
 use std::{

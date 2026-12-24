@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Trusted local operator adapter. No scheduler, listener, or Factory receipt."""
+"""Trusted local Docker adapter. No listener or Factory receipt."""
 import argparse
 import binascii
 import json
@@ -120,7 +120,7 @@ def verify_tool(tool, policy):
     require(P["archive_digest"](tool) == policy["node_distribution_tar_sha256"], "Node distribution drift")
 
 
-def execute(args):
+def execute(args, authorize=lambda: None, expected=None):
     policy, script = P["policy"](), P["probe_script"](True)
     selected = profile(args.profile, policy, script)
     require(selected["policySha256"] == args.profile_sha256, "profile pin mismatch")
@@ -136,6 +136,8 @@ def execute(args):
     tool = P["pinned_tool"](args.node_distribution, policy)
     binding = {"candidate": receipt, "receiptSha256": args.receipt_sha256,
                "frontendTree": subtree, "profile": selected}
+    if expected is not None:
+        require(all(binding[key] == expected[key] for key in binding), "candidate binding mismatch")
     browser = args.profile == "browser"
     with P["preflight_slot"]() as (docker, root, scratch):
         verify_tool(tool, policy)
@@ -149,6 +151,7 @@ def execute(args):
                  "CAPTURE_BYTES": policy["trial_capture_limit_bytes"]}
         if browser:
             trial.update(P["ARTIFACT_LIMITS"])
+        authorize()
         result = P["run_probe"](docker, root.name, root / "pending",
                                 {"/source": source, "/tool": tool, "/cache": cache}, script, policy, trial)
         browser_evidence = None
@@ -156,6 +159,7 @@ def execute(args):
             result, files = result
             manifest = P["artifact_manifest"](files, policy, trial, script, binding=binding)
             with P["browser_input"](scratch, files, manifest) as (dist, manifest_sha):
+                authorize()
                 mem, tasks, product, elapsed, probe = P["run_browser"](
                     docker, root.name, root / "pending", dist, manifest)
                 browser_evidence = {"image": P["BROWSER_TRIAL"]["image_id"], "browser": product,
@@ -168,6 +172,7 @@ def execute(args):
         require(profile(args.profile, P["policy"](), P["probe_script"](True)) == selected
                 and P["archive_digest"](source) == trial["SOURCE_HASH"]
                 and P["archive_digest"](cache) == trial["CACHE_HASH"], "profile/input drift")
+    authorize()
     mem, tasks, throttled, elapsed = result
     evidence = {"version": "candidate-docker-preflight-v1", "status": "passed",
                 "backend": "docker-only-preflight-v1", **binding,
