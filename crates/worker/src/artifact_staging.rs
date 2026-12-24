@@ -1,0 +1,910 @@
+//! Local-only staging for prepared implementation artifacts. Not a workflow executor.
+use std::{
+    ffi::{OsStr, OsString},
+    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use autofactum_domain::RunId;
+use autofactum_workflow_schema::PreparedImplementationArtifact;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+const BASE: &str = "refs/autofactum/base";
+const CANDIDATE: &str = "refs/autofactum/candidate";
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum StagingError {
+    #[error("artifact staging store is unavailable")]
+    Store,
+    #[error("artifact staging is already in progress")]
+    Busy,
+    #[error("artifact source does not match the inspected repository")]
+    RepositoryMismatch,
+    #[error("artifact source does not match the inspected base")]
+    BaseMismatch,
+    #[error("artifact target does not match the inspected file or path")]
+    TargetMismatch,
+    #[error("artifact Git operation failed")]
+    Git,
+    #[error("published artifact candidate failed verification")]
+    InvalidCandidate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    run_id: RunId,
+    node_id: String,
+    repository: String,
+    base_sha: String,
+    batch_sha256: String,
+}
+
+/// Lineage and object identity only; no change payloads or checkout paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateReceipt {
+    version: u32,
+    identity: Identity,
+    tree_sha: String,
+}
+
+impl CandidateReceipt {
+    pub fn base_sha(&self) -> &str {
+        &self.identity.base_sha
+    }
+
+    pub fn tree_sha(&self) -> &str {
+        &self.tree_sha
+    }
+}
+
+#[derive(Debug)]
+pub struct VerifiedCandidate {
+    receipt: CandidateReceipt,
+    git_dir: PathBuf,
+}
+
+impl VerifiedCandidate {
+    pub fn receipt(&self) -> &CandidateReceipt {
+        &self.receipt
+    }
+
+    /// Read-only object source. Never give a test process write access to this
+    /// directory; use a separate checkout and verify the tree again at handoff.
+    pub fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+}
+
+/// The caller binds the local repository to server-owned inspection identity.
+/// This is a trusted local path, never a model-supplied path or Git URL.
+pub struct TrustedArtifactSource<'a> {
+    pub repository: &'a str,
+    pub local_repository: &'a Path,
+}
+
+/// Requires a pre-created, private worker directory on a persistent local
+/// filesystem supporting advisory locks, atomic rename, and directory fsync.
+pub struct ArtifactStagingStore {
+    root: PathBuf,
+}
+
+impl ArtifactStagingStore {
+    pub fn open(root: &Path) -> Result<Self, StagingError> {
+        let metadata = store(fs::symlink_metadata(root))?;
+        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(StagingError::Store);
+        }
+        Ok(Self {
+            root: store(root.canonicalize())?,
+        })
+    }
+
+    pub fn stage(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        source: &TrustedArtifactSource<'_>,
+        prepared: &PreparedImplementationArtifact,
+    ) -> Result<VerifiedCandidate, StagingError> {
+        self.stage_inner(run_id, node_id, source, prepared, || {})
+    }
+
+    fn stage_inner(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        source: &TrustedArtifactSource<'_>,
+        prepared: &PreparedImplementationArtifact,
+        after_first_write: impl FnOnce(),
+    ) -> Result<VerifiedCandidate, StagingError> {
+        if source.repository != prepared.repository() {
+            return Err(StagingError::RepositoryMismatch);
+        }
+        let identity = Identity {
+            run_id,
+            node_id: node_id.into(),
+            repository: prepared.repository().into(),
+            base_sha: prepared.base_sha().into(),
+            batch_sha256: hex(prepared.manifest_sha256()),
+        };
+        let key = hex(&Sha256::digest(encode(&identity)?));
+        let slot = self.root.join(key);
+        private_dir(&slot)?;
+        sync_dir(&self.root)?;
+        let lock = store(
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(slot.join("lock")),
+        )?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(StagingError::Busy),
+            Err(TryLockError::Error(_)) => return Err(StagingError::Store),
+        }
+
+        // The lock is kept for the lifetime of this call and its inode is never
+        // removed. A dead worker releases it; a live attempt is not scavenged.
+        let published = slot.join("published");
+        for entry in store(fs::read_dir(&slot))? {
+            let entry = store(entry)?;
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b"attempt-")
+            {
+                store(fs::remove_dir_all(entry.path()))?;
+            }
+        }
+
+        let candidate = match fs::symlink_metadata(&published) {
+            Ok(_) => verify_published(&published, &identity, prepared)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A Git subprocess orphaned by a worker crash cannot write into
+                // the next attempt, even if it still holds the old path open.
+                let attempt = slot.join(format!("attempt-{}", uuid::Uuid::now_v7()));
+                let result = build(&attempt, &identity, source, prepared, after_first_write);
+                if result.is_err() {
+                    // If cleanup itself is interrupted, the next attempt reaps it.
+                    let _ = fs::remove_dir_all(&attempt);
+                }
+                let receipt = result?;
+                let staged = attempt.join("result");
+                store(fs::rename(staged, &published))?;
+                store(fs::remove_dir_all(&attempt))?;
+                VerifiedCandidate {
+                    receipt,
+                    git_dir: published.join("git"),
+                }
+            }
+            Err(_) => return Err(StagingError::Store),
+        };
+        // Also sync on reuse: the preceding process may have stopped right
+        // after rename but before syncing the containing directory.
+        sync_dir(&slot)?;
+        Ok(candidate)
+    }
+}
+
+fn build(
+    attempt: &Path,
+    identity: &Identity,
+    source: &TrustedArtifactSource<'_>,
+    prepared: &PreparedImplementationArtifact,
+    after_first_write: impl FnOnce(),
+) -> Result<CandidateReceipt, StagingError> {
+    let source = store(source.local_repository.canonicalize())?;
+    check_source(&source, &identity.base_sha)?;
+    let result = attempt.join("result");
+    let git = result.join("git");
+    let checkout = attempt.join("checkout");
+    store(
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&result),
+    )?;
+    private_dir(&checkout)?;
+    let mut cmd = git_command();
+    cmd.args(["init", "--bare", "--object-format=sha1", "--template="])
+        .arg(&git);
+    run(cmd, None)?;
+    let mut cmd = repo(&git);
+    cmd.args([
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--",
+    ])
+    .arg(&source)
+    .arg(format!("{}:{BASE}", identity.base_sha));
+    run(cmd, None)?;
+    if oid(&git, &format!("{BASE}^{{commit}}"))? != identity.base_sha {
+        return Err(StagingError::BaseMismatch);
+    }
+
+    let mut cmd = worktree(&git, &checkout);
+    cmd.args(["read-tree", BASE]);
+    run(cmd, None)?;
+    let mut cmd = worktree(&git, &checkout);
+    cmd.args(["checkout-index", "--all"]);
+    run(cmd, None)?;
+
+    // Check all targets before applying any file. Inspect both the Git mode
+    // and the checkout; a submodule or a symlink is never a writable parent.
+    let mut targets = Vec::new();
+    for (path, content) in prepared.changed_files() {
+        let original = prepared.original_digests()[path];
+        for (end, _) in path.match_indices('/') {
+            if let Some(header) = tree_header(&git, BASE, &path[..end])?
+                && !header.starts_with("040000 tree ")
+            {
+                return Err(StagingError::TargetMismatch);
+            }
+        }
+        let entry = tree_entry(&git, BASE, path)?;
+        let target = safe_target(&checkout, path, original.is_some())?;
+        let mode = match (original, entry) {
+            (None, None) => "100644",
+            (Some(expected), Some((mode, object))) => {
+                let mut cmd = repo(&git);
+                cmd.args(["cat-file", "blob", &object]);
+                if Sha256::digest(run(cmd, None)?)[..] != expected
+                    || Sha256::digest(store(fs::read(&target))?)[..] != expected
+                {
+                    return Err(StagingError::TargetMismatch);
+                }
+                mode
+            }
+            _ => return Err(StagingError::TargetMismatch),
+        };
+        targets.push((path, content, target, mode, original.is_some()));
+    }
+    check_source(&source, &identity.base_sha)?;
+
+    let mut after_first_write = Some(after_first_write);
+    for (path, content, target, mode, existed) in targets {
+        store(fs::create_dir_all(
+            target.parent().ok_or(StagingError::Store)?,
+        ))?;
+        let mut options = OpenOptions::new();
+        options.write(true);
+        if existed {
+            options.truncate(true);
+        } else {
+            options.create_new(true);
+        }
+        store(store(options.open(&target))?.write_all(content.as_bytes()))?;
+        if let Some(inject) = after_first_write.take() {
+            inject();
+        }
+        let written = store(fs::read(target))?;
+        if written != content.as_bytes() {
+            return Err(StagingError::TargetMismatch);
+        }
+        let mut cmd = repo(&git);
+        cmd.args(["hash-object", "-w", "--stdin"]);
+        let object = parse_oid(run(cmd, Some(&written))?)?;
+        let mut cmd = repo(&git);
+        cmd.args(["update-index", "-z", "--index-info"]);
+        let update = format!("{mode} {object}\t{path}\0");
+        run(cmd, Some(update.as_bytes()))?;
+    }
+    let mut cmd = repo(&git);
+    cmd.arg("write-tree");
+    let tree_sha = parse_oid(run(cmd, None)?)?;
+    let mut cmd = repo(&git);
+    cmd.args(["update-ref", CANDIDATE, &tree_sha]);
+    run(cmd, None)?;
+    store(fs::remove_file(git.join("index")))?;
+    let receipt = CandidateReceipt {
+        version: 1,
+        identity: identity.clone(),
+        tree_sha,
+    };
+    verify_tree(&git, &receipt, prepared)?;
+    store(fs::write(result.join("receipt.json"), encode(&receipt)?))?;
+    sync_tree(&result)?;
+    sync_dir(attempt)?;
+    Ok(receipt)
+}
+
+fn verify_published(
+    published: &Path,
+    identity: &Identity,
+    prepared: &PreparedImplementationArtifact,
+) -> Result<VerifiedCandidate, StagingError> {
+    let invalid = |_| StagingError::InvalidCandidate;
+    let bytes = fs::read(published.join("receipt.json")).map_err(invalid)?;
+    let receipt: CandidateReceipt =
+        serde_json::from_slice(&bytes).map_err(|_| StagingError::InvalidCandidate)?;
+    if receipt.version != 1 || &receipt.identity != identity {
+        return Err(StagingError::InvalidCandidate);
+    }
+    let git_dir = published.join("git");
+    verify_tree(&git_dir, &receipt, prepared).map_err(|_| StagingError::InvalidCandidate)?;
+    Ok(VerifiedCandidate { receipt, git_dir })
+}
+
+fn verify_tree(
+    git: &Path,
+    receipt: &CandidateReceipt,
+    prepared: &PreparedImplementationArtifact,
+) -> Result<(), StagingError> {
+    if oid(git, &format!("{BASE}^{{commit}}"))? != receipt.identity.base_sha
+        || oid(git, &format!("{CANDIDATE}^{{tree}}"))? != receipt.tree_sha
+        || oid(git, CANDIDATE)? != receipt.tree_sha
+    {
+        return Err(StagingError::InvalidCandidate);
+    }
+    let mut cmd = repo(git);
+    cmd.args(["fsck", "--full", "--no-reflogs", "--no-dangling"]);
+    run(cmd, None)?;
+    let mut cmd = repo(git);
+    cmd.args([
+        "diff-tree",
+        "-r",
+        "--no-commit-id",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        BASE,
+        CANDIDATE,
+    ]);
+    let paths = run(cmd, None)?;
+    for path in paths
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        if !std::str::from_utf8(path).is_ok_and(|path| prepared.changed_files().contains_key(path))
+        {
+            return Err(StagingError::InvalidCandidate);
+        }
+    }
+    for (path, content) in prepared.changed_files() {
+        let expected_mode = tree_entry(git, BASE, path)?.map_or("100644", |entry| entry.0);
+        let Some((mode, object)) = tree_entry(git, CANDIDATE, path)? else {
+            return Err(StagingError::InvalidCandidate);
+        };
+        let mut cmd = repo(git);
+        cmd.args(["cat-file", "blob", &object]);
+        if mode != expected_mode || run(cmd, None)? != content.as_bytes() {
+            return Err(StagingError::InvalidCandidate);
+        }
+    }
+    Ok(())
+}
+
+fn tree_entry(
+    git: &Path,
+    tree: &str,
+    path: &str,
+) -> Result<Option<(&'static str, String)>, StagingError> {
+    let Some(header) = tree_header(git, tree, path)? else {
+        return Ok(None);
+    };
+    let (mode, object) = if let Some(oid) = header.strip_prefix("100644 blob ") {
+        ("100644", oid)
+    } else if let Some(oid) = header.strip_prefix("100755 blob ") {
+        ("100755", oid)
+    } else {
+        return Err(StagingError::TargetMismatch);
+    };
+    Ok(Some((mode, parse_oid(object.as_bytes().to_vec())?)))
+}
+
+fn tree_header(git: &Path, tree: &str, path: &str) -> Result<Option<String>, StagingError> {
+    let mut cmd = repo(git);
+    cmd.args(["ls-tree", "-z", "--full-tree", tree, "--", path]);
+    let output = run(cmd, None)?;
+    if output.is_empty() {
+        return Ok(None);
+    }
+    let row = std::str::from_utf8(&output).map_err(|_| StagingError::TargetMismatch)?;
+    let (header, name) = row.split_once('\t').ok_or(StagingError::TargetMismatch)?;
+    if name.strip_suffix('\0') != Some(path) {
+        return Err(StagingError::TargetMismatch);
+    }
+    Ok(Some(header.to_owned()))
+}
+
+fn safe_target(root: &Path, path: &str, expected_file: bool) -> Result<PathBuf, StagingError> {
+    let mut target = root.to_path_buf();
+    let mut components = path.split('/').peekable();
+    while let Some(part) = components.next() {
+        target.push(part);
+        let last = components.peek().is_none();
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if !last && meta.is_dir() => {}
+            Ok(meta) if last && expected_file && meta.is_file() => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !expected_file => {}
+            _ => return Err(StagingError::TargetMismatch),
+        }
+    }
+    Ok(target)
+}
+
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")),
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]);
+    cmd
+}
+
+fn repo(git: &Path) -> Command {
+    let mut cmd = git_command();
+    cmd.arg(path_arg("--git-dir=", git));
+    cmd
+}
+
+fn worktree(git: &Path, checkout: &Path) -> Command {
+    let mut cmd = repo(git);
+    cmd.args(["-c", "core.bare=false"])
+        .arg(path_arg("--work-tree=", checkout))
+        .current_dir(checkout);
+    cmd
+}
+
+fn path_arg(prefix: &str, path: &Path) -> OsString {
+    let mut arg = OsString::from(prefix);
+    arg.push(path.as_os_str());
+    arg
+}
+
+fn check_source(source: &Path, expected: &str) -> Result<(), StagingError> {
+    let mut cmd = git_command();
+    cmd.args([OsStr::new("-C"), source.as_os_str()]).args([
+        "rev-parse",
+        "--verify",
+        "HEAD^{commit}",
+    ]);
+    if parse_oid(run(cmd, None)?)? != expected {
+        return Err(StagingError::BaseMismatch);
+    }
+    Ok(())
+}
+
+fn oid(git: &Path, revision: &str) -> Result<String, StagingError> {
+    let mut cmd = repo(git);
+    cmd.args(["rev-parse", "--verify", revision]);
+    parse_oid(run(cmd, None)?)
+}
+
+fn parse_oid(output: Vec<u8>) -> Result<String, StagingError> {
+    let value = std::str::from_utf8(&output)
+        .map_err(|_| StagingError::Git)?
+        .trim_end_matches('\n');
+    if value.len() != 40 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(StagingError::Git);
+    }
+    Ok(value.into())
+}
+
+fn run(mut cmd: Command, input: Option<&[u8]>) -> Result<Vec<u8>, StagingError> {
+    cmd.stderr(Stdio::null()).stdout(Stdio::piped());
+    let mut child = cmd
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .spawn()
+        .map_err(|_| StagingError::Git)?;
+    let sent = input.map(|bytes| {
+        child
+            .stdin
+            .take()
+            .expect("piped Git stdin")
+            .write_all(bytes)
+    });
+    let output = child.wait_with_output().map_err(|_| StagingError::Git)?;
+    if !output.status.success() || sent.is_some_and(|result| result.is_err()) {
+        return Err(StagingError::Git);
+    }
+    Ok(output.stdout)
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>, StagingError> {
+    serde_json::to_vec(value).map_err(|_| StagingError::Store)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn private_dir(path: &Path) -> Result<(), StagingError> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if store(fs::symlink_metadata(path))?.is_dir() {
+                Ok(())
+            } else {
+                Err(StagingError::Store)
+            }
+        }
+        result => store(result),
+    }
+}
+
+fn store<T>(result: io::Result<T>) -> Result<T, StagingError> {
+    result.map_err(|_| StagingError::Store)
+}
+
+fn sync_dir(dir: &Path) -> Result<(), StagingError> {
+    store(store(File::open(dir))?.sync_all())
+}
+
+fn sync_tree(dir: &Path) -> Result<(), StagingError> {
+    for entry in store(fs::read_dir(dir))? {
+        let entry = store(entry)?;
+        let kind = store(entry.file_type())?;
+        if kind.is_dir() {
+            sync_tree(&entry.path())?;
+        } else if kind.is_file() {
+            sync_dir(&entry.path())?;
+        } else {
+            return Err(StagingError::Store);
+        }
+    }
+    sync_dir(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use autofactum_workflow_schema::{
+        ArtifactError, ArtifactGuard, ArtifactPolicy, ByteEdit, IMPLEMENTATION_ARTIFACT_VERSION,
+        ImplementationArtifact, InspectedArtifactBase, InspectedEntry, TextChange,
+        prepare_implementation_artifact,
+    };
+    use std::{collections::BTreeMap, os::unix::fs::symlink};
+
+    const REPOSITORY: &str = "fixture/repo";
+    const NODE: &str = "implementation";
+    const CRASH_ROOT: &str = "AUTOFACTUM_STAGING_TEST_CRASH_ROOT";
+
+    struct FixtureGuard;
+
+    impl ArtifactGuard for FixtureGuard {
+        fn allows_repository(&self, repository: &str) -> bool {
+            repository == REPOSITORY
+        }
+
+        fn allows_text_path(&self, _: &str, _: &str) -> bool {
+            true
+        }
+
+        fn scan_bytes(&self, _: &[u8]) -> Result<(), ArtifactError> {
+            Ok(())
+        }
+    }
+
+    fn source_git(path: &Path, args: &[&str]) -> Vec<u8> {
+        let mut cmd = git_command();
+        cmd.current_dir(path)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(args);
+        run(cmd, None).unwrap()
+    }
+
+    fn fixture(root: &Path) {
+        let source = root.join("source");
+        private_dir(&source).unwrap();
+        private_dir(&root.join("store")).unwrap();
+        source_git(&source, &["init", "--template=", "--object-format=sha1"]);
+        fs::write(source.join("a.rs"), "before\nkeep me\n").unwrap();
+        fs::set_permissions(source.join("a.rs"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(source.join("b.ts"), "original\n").unwrap();
+        fs::write(source.join("untouched.css"), b"\xff\r\n").unwrap();
+        symlink("../outside", source.join("link")).unwrap();
+        fs::write(root.join("outside"), "outside").unwrap();
+        source_git(&source, &["add", "."]);
+        source_git(&source, &["commit", "-qm", "fixture"]);
+    }
+
+    fn run_id() -> RunId {
+        RunId::from_uuid(uuid::Uuid::nil())
+    }
+
+    fn prepare(
+        base: &str,
+        changes: Vec<TextChange>,
+        originals: &[(&str, &str)],
+    ) -> PreparedImplementationArtifact {
+        let entries = originals
+            .iter()
+            .map(|(path, text)| (path.to_string(), InspectedEntry::Text(text.to_string())))
+            .collect::<BTreeMap<_, _>>();
+        prepare_implementation_artifact(
+            &ImplementationArtifact {
+                api_version: IMPLEMENTATION_ARTIFACT_VERSION.into(),
+                repository: REPOSITORY.into(),
+                base_sha: base.into(),
+                changes,
+                review_artifacts: vec![],
+            },
+            &InspectedArtifactBase {
+                repository: REPOSITORY,
+                inspected_sha: base,
+                live_sha: base,
+                entries: &entries,
+            },
+            &ArtifactPolicy::default(),
+            &FixtureGuard,
+        )
+        .unwrap()
+    }
+
+    fn prepared(source: &Path) -> PreparedImplementationArtifact {
+        let original = "before\nkeep me\n";
+        prepare(
+            &base(source),
+            vec![
+                TextChange::Patch {
+                    path: "a.rs".into(),
+                    original_sha256: hex(&Sha256::digest(original.as_bytes())),
+                    edits: vec![ByteEdit {
+                        start: 0,
+                        end: 6,
+                        expected: "before".into(),
+                        replacement: "after".into(),
+                    }],
+                },
+                TextChange::Replace {
+                    path: "b.ts".into(),
+                    content: "updated\n".into(),
+                },
+                TextChange::Add {
+                    path: "styles/new.css".into(),
+                    content: ".test {}\n".into(),
+                },
+            ],
+            &[("a.rs", original), ("b.ts", "original\n")],
+        )
+    }
+
+    fn base(source: &Path) -> String {
+        parse_oid(source_git(source, &["rev-parse", "HEAD"])).unwrap()
+    }
+
+    fn trusted(path: &Path) -> TrustedArtifactSource<'_> {
+        TrustedArtifactSource {
+            repository: REPOSITORY,
+            local_repository: path,
+        }
+    }
+
+    fn children(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+
+    fn git_blob(candidate: &VerifiedCandidate, path: &str) -> Vec<u8> {
+        let mut cmd = repo(candidate.git_dir());
+        cmd.args(["show", &format!("{CANDIDATE}:{path}")]);
+        run(cmd, None).unwrap()
+    }
+
+    #[test]
+    fn restart_discards_first_write_and_reuses_published_receipt() {
+        // Only the subprocess takes this branch; no Rust destructors run at
+        // the fault point. Recovery happens through a new store instance.
+        if let Some(root) = std::env::var_os(CRASH_ROOT).map(PathBuf::from) {
+            let source = root.join("source");
+            let store = ArtifactStagingStore::open(&root.join("store")).unwrap();
+            store
+                .stage_inner(
+                    run_id(),
+                    NODE,
+                    &trusted(&source),
+                    &prepared(&source),
+                    || {
+                        std::process::exit(71);
+                    },
+                )
+                .unwrap();
+            panic!("child did not reach fault injection");
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        fixture(root);
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "artifact_staging::tests::restart_discards_first_write_and_reuses_published_receipt",
+            ])
+            .env(CRASH_ROOT, root)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(71));
+        let slots = children(&root.join("store"));
+        assert_eq!(slots.len(), 1);
+        let slot = &slots[0];
+        let attempt = children(slot)
+            .into_iter()
+            .find(|path| path.is_dir())
+            .unwrap();
+        assert!(!slot.join("published").exists());
+        assert!(!attempt.join("result/receipt.json").exists());
+        assert_eq!(
+            fs::read(attempt.join("checkout/a.rs")).unwrap(),
+            b"after\nkeep me\n"
+        );
+        assert_eq!(
+            fs::read(attempt.join("checkout/b.ts")).unwrap(),
+            b"original\n"
+        );
+        assert!(!attempt.join("checkout/styles/new.css").exists());
+
+        let source = root.join("source");
+        let batch = prepared(&source);
+        let store = ArtifactStagingStore::open(&root.join("store")).unwrap();
+        let candidate = store
+            .stage(run_id(), NODE, &trusted(&source), &batch)
+            .unwrap();
+        assert!(!attempt.exists());
+        assert!(!slot.join("published/checkout").exists());
+        assert_eq!(git_blob(&candidate, "a.rs"), b"after\nkeep me\n");
+        assert_eq!(git_blob(&candidate, "b.ts"), b"updated\n");
+        assert_eq!(git_blob(&candidate, "styles/new.css"), b".test {}\n");
+        assert_eq!(git_blob(&candidate, "untouched.css"), b"\xff\r\n");
+        assert_eq!(
+            tree_entry(candidate.git_dir(), CANDIDATE, "a.rs")
+                .unwrap()
+                .unwrap()
+                .0,
+            "100755"
+        );
+        assert!(source_git(&source, &["status", "--porcelain"]).is_empty());
+        assert_eq!(base(&source), candidate.receipt().base_sha());
+
+        // Simulate a lost acknowledgement: the durable result is reusable even
+        // without the original checkout, and no application occurs again.
+        fs::remove_dir_all(&source).unwrap();
+        let restarted = ArtifactStagingStore::open(&root.join("store")).unwrap();
+        let recovered = restarted
+            .stage_inner(run_id(), NODE, &trusted(&source), &batch, || {
+                panic!("a published candidate must not be written again");
+            })
+            .unwrap();
+        assert_eq!(recovered.receipt(), candidate.receipt());
+        assert_eq!(recovered.git_dir(), candidate.git_dir());
+        assert_eq!(children(slot).len(), 2);
+
+        let wrong_tree = oid(candidate.git_dir(), &format!("{BASE}^{{tree}}")).unwrap();
+        let mut cmd = repo(candidate.git_dir());
+        cmd.args(["update-ref", CANDIDATE, &wrong_tree]);
+        run(cmd, None).unwrap();
+        assert_eq!(
+            restarted
+                .stage(run_id(), NODE, &trusted(&source), &batch)
+                .unwrap_err(),
+            StagingError::InvalidCandidate
+        );
+        assert_eq!(children(slot).len(), 2);
+    }
+
+    #[test]
+    fn same_key_worker_cannot_reap_live_attempt() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        fixture(root);
+        let source = root.join("source");
+        let batch = prepared(&source);
+        let store = ArtifactStagingStore::open(&root.join("store")).unwrap();
+        let competing_store = ArtifactStagingStore::open(&root.join("store")).unwrap();
+        let candidate = store
+            .stage_inner(run_id(), NODE, &trusted(&source), &batch, || {
+                assert_eq!(
+                    competing_store
+                        .stage(run_id(), NODE, &trusted(&source), &batch)
+                        .unwrap_err(),
+                    StagingError::Busy
+                );
+            })
+            .unwrap();
+        assert_eq!(git_blob(&candidate, "b.ts"), b"updated\n");
+    }
+
+    #[test]
+    fn rechecks_all_targets_and_source_head_before_application() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        fixture(root);
+        let source = root.join("source");
+        let store = ArtifactStagingStore::open(&root.join("store")).unwrap();
+        let original_base = base(&source);
+        let make_changes = || {
+            vec![
+                TextChange::Add {
+                    path: "first.txt".into(),
+                    content: "first".into(),
+                },
+                TextChange::Replace {
+                    path: "b.ts".into(),
+                    content: "updated".into(),
+                },
+            ]
+        };
+        let invalid = [
+            prepare(
+                &original_base,
+                make_changes(),
+                &[("b.ts", "stale original")],
+            ),
+            prepare(
+                &original_base,
+                vec![TextChange::Add {
+                    path: "link/outside.txt".into(),
+                    content: "unsafe".into(),
+                }],
+                &[],
+            ),
+        ];
+        for batch in &invalid {
+            assert_eq!(
+                store
+                    .stage_inner(run_id(), NODE, &trusted(&source), batch, || {
+                        panic!("no application may take place before all targets pass");
+                    })
+                    .unwrap_err(),
+                StagingError::TargetMismatch,
+            );
+        }
+        let batch = prepared(&source);
+        assert_eq!(
+            store
+                .stage(
+                    run_id(),
+                    NODE,
+                    &TrustedArtifactSource {
+                        repository: "foreign/repo",
+                        local_repository: &source,
+                    },
+                    &batch
+                )
+                .unwrap_err(),
+            StagingError::RepositoryMismatch,
+        );
+        source_git(&source, &["commit", "--allow-empty", "-qm", "drift"]);
+        assert_eq!(
+            store
+                .stage(run_id(), NODE, &trusted(&source), &batch)
+                .unwrap_err(),
+            StagingError::BaseMismatch,
+        );
+        assert!(
+            children(&root.join("store"))
+                .iter()
+                .all(|slot| children(slot) == vec![slot.join("lock")])
+        );
+        assert_eq!(fs::read(root.join("outside")).unwrap(), b"outside");
+        assert!(source_git(&source, &["status", "--porcelain"]).is_empty());
+    }
+}

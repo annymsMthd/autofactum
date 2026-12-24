@@ -97,6 +97,7 @@ pub struct PreparedImplementationArtifact {
     base_sha: String,
     manifest_sha256: [u8; 32],
     changed_files: BTreeMap<String, String>,
+    original_digests: BTreeMap<String, Option<[u8; 32]>>,
     review_artifacts: Vec<ValidatedReviewArtifact>,
 }
 
@@ -123,6 +124,11 @@ impl PreparedImplementationArtifact {
 
     pub fn changed_files(&self) -> &BTreeMap<String, String> {
         &self.changed_files
+    }
+
+    /// A missing digest denotes an addition; otherwise recheck these exact inspected bytes.
+    pub fn original_digests(&self) -> &BTreeMap<String, Option<[u8; 32]>> {
+        &self.original_digests
     }
 
     pub fn review_artifacts(&self) -> &[ValidatedReviewArtifact] {
@@ -304,6 +310,7 @@ pub fn prepare_implementation_artifact(
     let mut input_bytes = 0;
     let mut output_bytes = 0;
     let mut changed_files = BTreeMap::new();
+    let mut original_digests = BTreeMap::new();
     let mut paths = BTreeSet::new();
     for change in &artifact.changes {
         let path = change.path();
@@ -354,6 +361,13 @@ pub fn prepare_implementation_artifact(
         add_size(&mut output_bytes, content.len(), policy.max_total_bytes)?;
         guard.scan_bytes(path.as_bytes())?;
         guard.scan_bytes(content.as_bytes())?;
+        original_digests.insert(
+            path.to_owned(),
+            match existing {
+                Some(InspectedEntry::Text(original)) => Some(digest(original.as_bytes())),
+                _ => None,
+            },
+        );
         changed_files.insert(path.to_owned(), content);
     }
     for path in &paths {
@@ -418,6 +432,7 @@ pub fn prepare_implementation_artifact(
         base_sha: base.inspected_sha.into(),
         manifest_sha256: digest(&serde_json::to_vec(artifact).expect("manifest is serializable")),
         changed_files,
+        original_digests,
         review_artifacts,
     })
 }

@@ -1,3 +1,6 @@
+#[cfg(unix)]
+pub mod artifact_staging;
+
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,

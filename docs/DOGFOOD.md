@@ -107,9 +107,64 @@ base SHA and repository/path authorization and must recheck the exact tree
 before any isolated write. Log the typed error code, not manifest contents.
 
 A successful preflight is not a durable receipt, test result, or approval.
-Do not enable a producer for this format until the runner can publish an
-isolated, verified candidate and both test and PR nodes consume its receipt.
-Recovery must discard incomplete staging, reuse a verified published candidate,
-and reconcile existing provider effects before retrying submission. The evidence
-store and authorized retrieval, restart checks, and end-to-end UI dogfood
-verification are not provided by this layer.
+Do not enable a producer for this format until both test and PR nodes consume
+the verified candidate. Evidence storage and authorized retrieval are separate
+from text staging.
+
+### Local staging and restart recovery (tasks 2.1 and 2.3)
+
+The Unix worker library can stage a prepared batch in a fresh private Git
+checkout at its inspected SHA. It is **not wired into the deployed Factory**
+and does not run tests, open PRs, or change approval behavior. The caller must
+supply a trusted, local Git repository for the inspected repository identity
+with HEAD at the pinned SHA on a fresh attempt. Git must be installed. The
+worker requires a pre-created persistent local directory accessible only to its
+service account (mode `0700`); the filesystem must support advisory file
+locks, atomic rename and file/directory sync. Do not give model or test
+processes access to this store, or use it as a shared network directory.
+
+Each slot is keyed by Run, node, repository, base and prepared batch digest.
+An exclusive slot lock serializes same-key workers. No checkout is returned to
+consumers. Only after all writes succeed and the candidate tree is verified
+does the worker atomically publish the Git object store together with its
+receipt. The receipt contains lineage plus the base and candidate tree
+identities, not changed file bodies or images. The object store contains private
+repository content and must be protected accordingly.
+
+- If a worker stops before publication, retry **the same** Run/node/base/batch
+  with its original prepared input. The next holder of that slot's lock
+  removes the abandoned scratch checkout and starts again at the pinned SHA.
+  A busy slot belongs to a live holder; retry later rather than removing the lock.
+- If publication completed but its acknowledgement was lost, retrying the
+  same slot verifies and returns the recorded candidate without reapplying the
+  batch. Missing, corrupt or mismatched data inside a published slot fails closed;
+  leave that slot intact for investigation rather than replacing it or overriding approval.
+- Slots not retried are not swept by this library. Keep published slots and
+  their private objects for their lineage; define retention/reaping before
+  production enablement.
+
+Reproduce the restart check (local fixtures only, no configured GitHub
+provider or database needed):
+
+```sh
+cargo test --locked -p autofactum-worker --lib restart_discards_first_write_and_reuses_published_receipt
+```
+
+The fixture starts a subprocess that exits immediately after the first file
+write. It checks that the checkout really was partial, no receipt was visible,
+a fresh staging call discarded the scratch directory and produced the complete
+tree, and another restart after publication returned the same receipt without
+writing again. It also checks that a changed candidate ref is rejected.
+
+### Test and PR handoff (task 2.2, not enabled)
+
+Persist the canonical prepared input or enough trusted data to reproduce it
+for the same Run/node/base/batch, and retain its candidate receipt. Materialize
+the receipt's tree into a separate runner checkout, without giving the runner
+write access to the durable object store. Bind the successful test receipt to
+that exact tree and verify the tested tree again before PR planning. Derive the
+full text changes for the existing PR adapter from verified objects rather
+than from the model output or a writable test checkout. On uncertain submission,
+reconcile the existing remote branch and PR for the recorded lineage before
+any retry. This slice does not perform provider reconciliation or UI dogfood
+verification.
