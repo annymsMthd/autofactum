@@ -155,3 +155,15 @@ nulls. Separate codes cover malformed JSON, envelope/choice/message schema,
 choice count/index, finish, missing or invalid content, and forbidden
 message fields. Only the first rejection is reported; no completion body,
 provider values, or unknown field names are logged or retained for diagnosis.
+
+### ChatGPT extension compatibility — offline verification only
+
+Three authorized, isolated attempts at 8f3ee59 returned HTTP 200 but
+stopped at envelope_unknown_field. The final structure-only diagnostic
+identified additional top-level settings, penalties, an empty transformation
+list and nested tool counters. It did not retain their values. The updated
+client accepts the observed accounting structure only with complete zero
+image and search counters. Settings are not instructions or permissions.
+Unknown fields, nonempty transformations and non-null message extensions
+remain forbidden. The fixtures use synthetic values; the original counter
+values and real end-to-end acceptance remain unverified.

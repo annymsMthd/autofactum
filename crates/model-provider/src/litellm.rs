@@ -379,9 +379,102 @@ fn read_key(path: &std::path::Path) -> Result<String, LiteLlmError> {
     Ok(trimmed.to_owned())
 }
 
+fn present_tool_usage<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ToolUsage>, D::Error> {
+    ToolUsage::deserialize(d).map(Some)
+}
+
+// LiteLLM's ChatGPT bridge may include accounting even for text-only
+// completions. If present, require the full known shape and zero activity.
+#[derive(Deserialize)]
+#[serde(try_from = "u64")]
+struct ZeroActivity;
+
+impl TryFrom<u64> for ZeroActivity {
+    type Error = &'static str;
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        if value == 0 {
+            Ok(Self)
+        } else {
+            Err("unexpected tool activity")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenDetails {
+    #[serde(rename = "text_tokens")]
+    _text: ZeroActivity,
+    #[serde(rename = "image_tokens")]
+    _image: ZeroActivity,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageUsage {
+    #[serde(rename = "input_tokens")]
+    _input: ZeroActivity,
+    #[serde(rename = "output_tokens")]
+    _output: ZeroActivity,
+    #[serde(rename = "total_tokens")]
+    _total: ZeroActivity,
+    #[serde(rename = "input_tokens_details")]
+    _input_details: TokenDetails,
+    #[serde(rename = "output_tokens_details")]
+    _output_details: TokenDetails,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchUsage {
+    #[serde(rename = "num_requests")]
+    _requests: ZeroActivity,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolUsage {
+    #[serde(rename = "image_gen")]
+    _image: ImageUsage,
+    #[serde(rename = "web_search")]
+    _search: SearchUsage,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageSettings {
+    #[serde(rename = "context_compression")]
+    _compression: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessPrograms {
+    #[serde(rename = "cyber")]
+    _cyber: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Completion {
+    #[serde(
+        default,
+        rename = "tool_usage",
+        deserialize_with = "present_tool_usage"
+    )]
+    _tool_usage: Option<ToolUsage>,
+    #[serde(default, rename = "input_transformations")]
+    _transformations: [Value; 0],
+    #[serde(rename = "frequency_penalty")]
+    _frequency_penalty: Option<f64>,
+    #[serde(rename = "presence_penalty")]
+    _presence_penalty: Option<f64>,
+    #[serde(rename = "access_programs")]
+    _programs: Option<AccessPrograms>,
+    #[serde(rename = "image")]
+    _image: Option<ImageSettings>,
     choices: Vec<Choice>,
     #[serde(default, rename = "id")]
     _id: Option<String>,
@@ -447,6 +540,42 @@ mod tests {
     fn completion(content: &str) -> Value {
         json!({"object":"chat.completion","choices":[{"index":0,"finish_reason":"stop",
             "message":{"role":"assistant","content":content,"tool_calls":null}}]})
+    }
+
+    #[test]
+    fn litellm_chatgpt_accounting_requires_inactive_tools() {
+        let mut body = completion("fixture");
+        let details = json!({"text_tokens":0,"image_tokens":0});
+        body["tool_usage"] = json!({"web_search":{"num_requests":0},"image_gen":{
+            "input_tokens":0,"output_tokens":0,"total_tokens":0,
+            "input_tokens_details":details,"output_tokens_details":details}});
+        body["input_transformations"] = json!([]);
+        body["access_programs"] = json!({"cyber":"fixture"});
+        body["image"] = json!({"context_compression":"fixture"});
+        body["frequency_penalty"] = json!(0.0);
+        body["presence_penalty"] = json!(0.0);
+        let check = |v: &Value| validate_completion(&serde_json::to_vec(v).unwrap(), KEY);
+        assert_eq!(check(&body).unwrap(), "fixture");
+        for (parent, field, value) in [
+            ("", "tool_usage", Value::Null),
+            ("", "tool_usage", json!({})),
+            ("", "input_transformations", json!([{}])),
+            ("/tool_usage", "extra", json!(0)),
+            ("/tool_usage/web_search", "num_requests", json!(1)),
+            ("/tool_usage/image_gen", "total_tokens", json!("0")),
+            ("/tool_usage/image_gen", "input_tokens", json!(1)),
+            (
+                "/tool_usage/image_gen/output_tokens_details",
+                "image_tokens",
+                json!(1),
+            ),
+            ("/image", "output", json!("private")),
+            ("/access_programs", "unknown", json!(true)),
+        ] {
+            let mut invalid = body.clone();
+            invalid.pointer_mut(parent).unwrap()[field] = value;
+            assert!(check(&invalid).is_err());
+        }
     }
 
     async fn listener() -> (tokio::net::TcpListener, String) {
