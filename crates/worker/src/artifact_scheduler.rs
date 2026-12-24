@@ -539,6 +539,14 @@ mod tests {
 
     impl Fixture {
         async fn new(pool: PgPool) -> Self {
+            Self::with_expected_edit(
+                pool,
+                SourceFile::new("hello.txt".into(), b"tested\n", false),
+            )
+            .await
+        }
+
+        async fn with_expected_edit(pool: PgPool, expected: SourceFile) -> Self {
             let root = tempfile::tempdir().unwrap();
             let token_file = root.path().join("candidate-token");
             fs::write(&token_file, "a".repeat(64)).unwrap();
@@ -596,23 +604,26 @@ spec:
                 requests: Arc<AtomicUsize>,
                 reject_test: Arc<AtomicBool>,
                 forge_response: Arc<AtomicBool>,
+                expected: Value,
             }
             async fn runner(
                 State(TestRunner {
                     requests,
                     reject_test,
                     forge_response,
+                    expected,
                 }): State<TestRunner>,
                 headers: axum::http::HeaderMap,
                 Json(request): Json<CandidateRequest>,
             ) -> Json<CandidateResponse> {
                 assert!(headers["authorization"] == format!("Bearer {}", "a".repeat(64)));
                 requests.fetch_add(1, Ordering::SeqCst);
-                let expected = SourceFile::new("hello.txt".into(), b"tested\n", false);
-                assert_eq!(
-                    serde_json::to_value(&request.source).unwrap(),
-                    json!([expected])
-                );
+                let source = serde_json::to_value(&request.source).unwrap();
+                if expected["path"] == "hello.txt" {
+                    assert_eq!(source, json!([expected]));
+                } else {
+                    assert!(source.as_array().unwrap().contains(&expected));
+                }
                 assert_eq!(request.profile, Some(CandidateProfileIdentity::default()));
                 assert_eq!(
                     request.binding.as_ref().unwrap().runtime_sha256,
@@ -655,6 +666,7 @@ spec:
                     requests: requests.clone(),
                     reject_test: reject_test.clone(),
                     forge_response: forge_response.clone(),
+                    expected: json!(expected),
                 });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = format!("http://{}", listener.local_addr().unwrap());
@@ -734,7 +746,11 @@ spec:
                 .ensure_blueprint_version(&NewBlueprintVersion {
                     id: blueprint,
                     name: "fixture".into(),
-                    version: "1".into(),
+                    version: if isolated_docker_workflow(&self.bundle) {
+                        "isolated-docker-v1".into()
+                    } else {
+                        "1".into()
+                    },
                     content_sha256: self.grant.blueprint_sha256,
                     definition,
                 })

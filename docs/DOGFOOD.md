@@ -1249,6 +1249,35 @@ OCR denial/recovery using the test scanner:
 cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_isolated_docker_browser_evidence -- --ignored --nocapture
 ```
 
+#### Disposable Docker capture-to-PR proof (#80 / #90)
+
+The ignored worker integration test connects the verified real Docker capture
+to the existing private review and exact GitHub PR handoff. It uses two
+disposable Runs: the two-node isolated Run supplies only the verified
+screenshot; a separately granted publication Run stages the same producer
+output from the same inspected base and uses its own authenticated loopback
+candidate-runner receipt and digest-bound manual approval. The fixture
+automatically stages the verified PNG bytes as private intake for the second
+Run, compares the tested Git trees, and uses only a loopback GitHub adapter.
+The ordinary scheduler still cannot consume an offline result as a test
+receipt, even if it is copied onto an otherwise successful publication Run.
+
+The fixture checks stale approval, changed evidence, revoked source and
+publication grants, and mismatched PR head. It simulates a lost GitHub
+acknowledgement and restarts the harness: incomplete or conflicting reads
+publish nothing, and exact readback attaches the original PNG without
+resubmission. It checks private store access and the published PR head
+against the verified evidence record. This is not API/ingress or live Run
+acceptance. There is no production bridge, automated live intake, new
+credential, review decision, revision, or merge authority.
+
+Run with the same compiled worker, disposable PostgreSQL 17, pinned Docker
+images, Node distribution and offline cache as the capture test:
+
+```sh
+cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_docker_capture_to_private_review_and_exact_pr -- --ignored --nocapture
+```
+
 #### Opt-in rendered Browser trial
 
 On an already-provisioned, approved disposable **Linux amd64** runner, use

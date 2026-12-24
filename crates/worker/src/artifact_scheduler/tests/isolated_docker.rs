@@ -6,14 +6,14 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
 };
 
-struct Trial {
-    fixture: Fixture,
-    slot: PathBuf,
+pub(super) struct Trial {
+    pub(super) fixture: Fixture,
+    pub(super) slot: PathBuf,
     grant_id: uuid::Uuid,
     profile: OfflineDockerProfile,
-    candidate: VerifiedCandidate,
+    pub(super) candidate: VerifiedCandidate,
     grant: OfflineDockerGrant,
-    source_grant: Option<PathBuf>,
+    pub(super) source_grant: Option<PathBuf>,
     evidence: Option<tempfile::TempDir>,
 }
 
@@ -188,7 +188,7 @@ impl Trial {
         .await
     }
 
-    async fn receipt(&self) -> Option<Value> {
+    pub(super) async fn receipt(&self) -> Option<Value> {
         self.fixture
             .database
             .load_candidate_test_receipt(self.fixture.grant.run_id, "test")
@@ -946,4 +946,59 @@ async fn artifact_scheduler_isolated_docker_browser_evidence(pool: PgPool) {
     );
     assert_eq!(trial.receipt().await.unwrap(), receipt);
     assert_eq!(trial.fixture.requests.load(Ordering::SeqCst), 0);
+}
+
+impl Trial {
+    pub(super) async fn capture(pool: PgPool) -> Self {
+        let trial = Self::prepare(pool.clone(), OfflineDockerProfile::BrowserEvidence, true).await;
+        trial.record("grant.json", &trial.grant);
+        let output = trial.coordinate(&pool, "browser-evidence", true).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"isolated test node passed (offline only)\n");
+        trial
+    }
+
+    // Recover through the real reconciler, not a caller's result or claimed
+    // output. Use the same digest for the exact bytes copied by the fixture.
+    pub(super) async fn verified_capture(&self) -> Result<Vec<u8>, HarnessError> {
+        let dir = self.evidence.as_ref().unwrap().path();
+        let outcome = offline::reconcile_isolated_docker_run(
+            self.fixture.database.clone(),
+            self.fixture.root.path(),
+            self.fixture.grant.run_id,
+            &self.slot,
+            self.grant_id,
+            self.profile,
+            Some(offline::OfflineDockerEvidenceConfig {
+                root: dir.join("evidence"),
+                tesseract: dir.join("ocr"),
+                tessdata: dir.into(),
+            }),
+        )
+        .await?;
+        if outcome.state != OfflineDockerState::Passed {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        let receipt = self
+            .receipt()
+            .await
+            .ok_or(HarnessError::ArtifactIntakeDenied)?;
+        let descriptor = &receipt["handoff"]["screenshot"];
+        let bytes = OfflineDockerScheduler::open(&self.slot)
+            .and_then(|slot| slot.fixture_screenshot())
+            .map_err(|_| HarnessError::ArtifactIntakeDenied)?;
+        if descriptor
+            != &json!({
+                "name": SCREENSHOT_NAME, "mediaType": "image/png",
+                "sizeBytes": bytes.len(), "sha256": format!("{:x}", Sha256::digest(&bytes))
+            })
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        Ok(bytes)
+    }
 }
