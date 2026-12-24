@@ -97,14 +97,57 @@ A manifest has `apiVersion`, `repository`, `baseSha`, `changes`, and optional
   must authorize the evidence, check bounded decoding and dimensions, and scan
   raw bytes, metadata, and visible text. Missing validation must fail closed.
 
+For example, given a pinned `src/lib.rs` whose complete contents are
+`old\n` (with a final newline), the following replaces only the three
+letters and preserves the newline. Substitute the exact inspected repository
+and full commit SHA; the SHA below is a placeholder.
+
+```json
+{
+  "apiVersion": "autofactum.dev/implementation-artifact/v1alpha1",
+  "repository": "example/autofactum",
+  "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "changes": [
+    {
+      "kind": "patch",
+      "path": "src/lib.rs",
+      "originalSha256": "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee",
+      "edits": [{"start": 0, "end": 3, "expected": "old", "replacement": "new"}]
+    },
+    {"kind": "add", "path": "docs/review.md", "content": "Review notes\n"}
+  ]
+}
+```
+
+Compute `originalSha256` over the raw original file bytes (not Git's blob
+object ID, normalized line endings, or JSON-encoded text). Apply all offsets
+against the same original: do not adjust later offsets for earlier edits.
+For full-content producers, legacy `changeType: "added"` maps to `add` and
+`changeType: "modified"` to `replace`; the adapter takes repository and SHA
+from trusted inspection, not the producer.
+
 Default limits are 128 changed files, 256 edits per file, 1 MiB per text file,
 16 evidence files, 5 MiB per decoded image, and 16 MiB each for aggregate
-input and reconstructed output payloads. Callers must also bound input before
-JSON parsing. Only a trusted inspection of the complete pinned Git tree can
+input and reconstructed output payloads. The transport must cap the body as
+it reads it. Pass that trusted wire-byte limit to
+`ImplementationArtifact::from_json` before structured preflight; the wire cap
+counts JSON escaping and base64 overhead separately from the payload limits.
+Unknown fields or invalid JSON return `malformed_manifest`; an unsupported
+version returns `unsupported_version`. Decode success is not preflight success. Only a trusted inspection of the complete pinned Git tree can
 supply the base entries; symlinks, submodules, and non-text blobs must be
 represented as unsupported rather than followed. The caller supplies the current
 base SHA and repository/path authorization and must recheck the exact tree
-before any isolated write. Log the typed error code, not manifest contents.
+before any isolated write. On a typed failure (for example `base_drift`,
+`malformed_patch`, `overlapping_edit`, `source_mismatch`, `invalid_path`,
+`policy_denied`, `size_exceeded`, or `secret_detected`), stop: there is no
+prepared batch to stage and no candidate to submit for review. Log only the
+error code, not the manifest, parser diagnostics, paths, or scanner inputs.
+
+Reproduce the contract checks with local fixtures only:
+```sh
+cargo test --locked -p autofactum-workflow-schema artifacts
+cargo test --locked -p autofactum-worker --lib contract_rejections_never_stage_or_reach_the_pr_provider
+```
 
 A successful preflight is not a durable receipt, test result, or approval.
 Do not enable a producer for this format until both test and PR nodes consume

@@ -1263,6 +1263,199 @@ printf '{{"status":"passed"}}'
     }
 
     #[tokio::test]
+    async fn contract_rejections_never_stage_or_reach_the_pr_provider() {
+        use autofactum_workflow_schema::{
+            ArtifactError, ArtifactGuard, ArtifactPolicy, ByteEdit,
+            IMPLEMENTATION_ARTIFACT_VERSION, ImplementationArtifact, InspectedArtifactBase,
+            InspectedEntry, TextChange, prepare_implementation_artifact,
+        };
+        use std::collections::BTreeMap;
+
+        struct Guard;
+        impl ArtifactGuard for Guard {
+            fn allows_repository(&self, repository: &str) -> bool {
+                repository == "fixture/repo"
+            }
+            fn allows_text_path(&self, _: &str, path: &str) -> bool {
+                !path.starts_with("private/")
+            }
+            fn scan_bytes(&self, bytes: &[u8]) -> Result<(), ArtifactError> {
+                if bytes.windows(14).any(|part| part == b"fixture-secret") {
+                    Err(ArtifactError::SecretDetected)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path());
+        let source = root.path().join("source");
+        let original = fs::read_to_string(source.join("a.rs")).unwrap();
+        assert!(
+            fs::symlink_metadata(source.join("link"))
+                .unwrap()
+                .is_symlink()
+        );
+        let entries = BTreeMap::from([
+            ("a.rs".into(), InspectedEntry::Text(original.clone())),
+            ("b.ts".into(), InspectedEntry::Text("original\n".into())),
+            ("untouched.css".into(), InspectedEntry::Unsupported),
+            ("link".into(), InspectedEntry::Unsupported),
+        ]);
+        let pinned = parse_oid(source_git(&source, &["rev-parse", "HEAD"])).unwrap();
+        // An empty commit preserves the original blobs and edit applicability.
+        source_git(&source, &["commit", "--allow-empty", "-qm", "drift"]);
+        let advanced = parse_oid(source_git(&source, &["rev-parse", "HEAD"])).unwrap();
+        let edit = |start, end, expected: &str| ByteEdit {
+            start,
+            end,
+            expected: expected.into(),
+            replacement: "after".into(),
+        };
+        let patch = |edits| TextChange::Patch {
+            path: "a.rs".into(),
+            original_sha256: hex(&Sha256::digest(original.as_bytes())),
+            edits,
+        };
+        let add = |path: &str, content: &str| TextChange::Add {
+            path: path.into(),
+            content: content.into(),
+        };
+        let patch_case = || patch(vec![edit(0, 6, "before")]);
+        let cases = [
+            (
+                patch_case(),
+                &advanced,
+                "fixture/repo",
+                ArtifactError::BaseDrift,
+            ),
+            (
+                patch(vec![edit(0, 6, "before"), edit(5, 6, "e")]),
+                &pinned,
+                "fixture/repo",
+                ArtifactError::OverlappingEdit,
+            ),
+            (
+                patch(vec![edit(0, 6, "before"), edit(5, 4, "")]),
+                &pinned,
+                "fixture/repo",
+                ArtifactError::MalformedPatch,
+            ),
+            (
+                patch(vec![edit(0, 6, "wrong!")]),
+                &pinned,
+                "fixture/repo",
+                ArtifactError::SourceMismatch,
+            ),
+            (
+                patch_case(),
+                &pinned,
+                "foreign/repo",
+                ArtifactError::PolicyDenied,
+            ),
+            (
+                add("private/file", ""),
+                &pinned,
+                "fixture/repo",
+                ArtifactError::PolicyDenied,
+            ),
+            (
+                add("../outside", ""),
+                &pinned,
+                "fixture/repo",
+                ArtifactError::InvalidPath,
+            ),
+            (
+                add("link/child", ""),
+                &pinned,
+                "fixture/repo",
+                ArtifactError::InvalidPath,
+            ),
+            (
+                add("large", &"x".repeat(60)),
+                &pinned,
+                "fixture/repo",
+                ArtifactError::SizeExceeded,
+            ),
+            (
+                add("second.txt", "fixture-secret"),
+                &pinned,
+                "fixture/repo",
+                ArtifactError::SecretDetected,
+            ),
+        ];
+        let store_root = root.path().join("store");
+        let store = ArtifactStagingStore::open(&store_root).unwrap();
+        let provider = FakeProvider {
+            submissions: Cell::new(0),
+            state: Cell::new("absent"),
+            publish_on_attempt: true,
+        };
+        for (change, live_sha, repository, reason) in cases {
+            let artifact = ImplementationArtifact {
+                api_version: IMPLEMENTATION_ARTIFACT_VERSION.into(),
+                repository: repository.into(),
+                base_sha: pinned.clone(),
+                changes: vec![add("first.txt", "safe"), change],
+                review_artifacts: vec![],
+            };
+            let wire = serde_json::to_vec(&artifact).unwrap();
+            let artifact = ImplementationArtifact::from_json(&wire, 4096).unwrap();
+            let result = prepare_implementation_artifact(
+                &artifact,
+                &InspectedArtifactBase {
+                    repository: "fixture/repo",
+                    inspected_sha: &pinned,
+                    live_sha,
+                    entries: &entries,
+                },
+                &ArtifactPolicy {
+                    max_total_bytes: 63,
+                    ..ArtifactPolicy::default()
+                },
+                &Guard,
+            );
+            match result {
+                Err(error) => {
+                    assert_eq!(error, reason);
+                    let diagnostics = format!("{} {error:?} {error}", error.code());
+                    for payload in [
+                        "first.txt",
+                        "../outside",
+                        "link/child",
+                        "foreign/repo",
+                        "fixture-secret",
+                        "wrong!",
+                    ] {
+                        assert!(!diagnostics.contains(payload));
+                    }
+                }
+                Ok(prepared) => {
+                    // Exercise the normal downstream interfaces if preflight ever
+                    // accepts a rejected fixture. No real provider is configured.
+                    let candidate = store
+                        .stage(run_id(), "implementation", &trusted(&source), &prepared)
+                        .unwrap();
+                    let test = candidate
+                        .test_in(root.path(), "test", |_| Ok([3; 32]))
+                        .unwrap();
+                    let action = candidate.plan_pull_request(&test, metadata()).unwrap();
+                    let _ = candidate
+                        .submit_pull_request(&action, &action.approval_digest(), &provider)
+                        .await;
+                    panic!("preflight accepted a rejected batch");
+                }
+            }
+            assert!(fs::read_dir(&store_root).unwrap().next().is_none());
+            assert_eq!(provider.submissions.get(), 0);
+            assert_eq!(provider.state.get(), "absent");
+            assert!(source_git(&source, &["status", "--porcelain"]).is_empty());
+            assert_eq!(fs::read(root.path().join("outside")).unwrap(), b"outside");
+        }
+    }
+
+    #[tokio::test]
     async fn handoff_recovers_lost_ack_and_never_submits_twice() {
         let root = tempfile::tempdir().unwrap();
         let candidate = setup(root.path());

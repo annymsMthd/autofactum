@@ -1,8 +1,15 @@
 # Tasks
 ## 1. Contract and validation
-- [ ] 1.1 Document and version structured edits; round-trip legacy and mixed Rust/TS/CSS plus addition fixtures.
-- [ ] 1.2 Implement exact-base and range checks; assert drift, overlap and malformed edits fail before any writes.
-- [ ] 1.3 Enforce repository, path, size and secret policy; verify traversal, symlinks, oversized batches and secret fixtures yield redacted typed failures and no PR.
+- [x] 1.1 Document and version structured edits; round-trip legacy and mixed Rust/TS/CSS plus addition fixtures.
+- [x] 1.2 Implement exact-base and range checks; assert drift, overlap and malformed edits fail before any writes.
+- [x] 1.3 Enforce repository, path, size and secret policy; verify traversal, symlinks, oversized batches and secret fixtures yield redacted typed failures and no PR.
+
+Local proof: the workflow-schema artifact tests round-trip legacy and versioned
+mixed changes, checking exact bytes. The worker
+`contract_rejections_never_stage_or_reach_the_pr_provider` fixture checks
+redacted typed rejections against a local Git repository, an empty staging store
+and a simulated PR provider. No live integration is claimed.
+
 ## 2. Application and recovery
 - [x] 2.1 Build isolated staging and durable receipts; inject failure after the first write and verify no partial result survives recovery.
 - [x] 2.2 Feed verified candidate to tests and PR planning; reject changed trees and simulate lost acknowledgement without duplicate submission (local Harness and namespace script runner; simulated PR provider only; live integration remains disabled).
@@ -12,3 +19,4 @@
 - [x] 3.2 Attach evidence to authorized Run and PR lineage; verify correct retrieval, foreign denial and absence from Git (private local store and simulated PR provider; live authorization and UI wiring remain open).
 ## 4. Integration
 - [ ] 4.1 Run workspace tests and a reviewed Autofactum UI issue through investigation to PR; record Run, tested tree, screenshots and PR proving no manual reconstruction.
+  - Workspace tests passed with disposable PostgreSQL 17; the reviewed live Run, tested tree, screenshots and PR are still outstanding.

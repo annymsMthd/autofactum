@@ -158,6 +158,8 @@ impl ValidatedReviewArtifact {
 pub enum ArtifactError {
     #[error("implementation artifact version is unsupported")]
     UnsupportedVersion,
+    #[error("implementation artifact JSON is malformed")]
+    MalformedManifest,
     #[error("repository is invalid")]
     InvalidRepository,
     #[error("base revision is invalid")]
@@ -201,6 +203,7 @@ impl ArtifactError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::UnsupportedVersion => "unsupported_version",
+            Self::MalformedManifest => "malformed_manifest",
             Self::InvalidRepository => "invalid_repository",
             Self::InvalidBaseSha => "invalid_base_sha",
             Self::BaseDrift => "base_drift",
@@ -241,6 +244,21 @@ pub enum LegacyChangeType {
 }
 
 impl ImplementationArtifact {
+    /// Decode a body already read under the caller's transport limit. The wire
+    /// cap includes JSON and base64 overhead; preflight separately bounds payloads.
+    /// Do not log parser errors, which may include untrusted input.
+    pub fn from_json(body: &[u8], max_wire_bytes: usize) -> Result<Self, ArtifactError> {
+        if body.len() > max_wire_bytes {
+            return Err(ArtifactError::SizeExceeded);
+        }
+        let artifact: Self =
+            serde_json::from_slice(body).map_err(|_| ArtifactError::MalformedManifest)?;
+        if artifact.api_version != IMPLEMENTATION_ARTIFACT_VERSION {
+            return Err(ArtifactError::UnsupportedVersion);
+        }
+        Ok(artifact)
+    }
+
     #[must_use]
     pub fn from_legacy(base: &InspectedArtifactBase<'_>, files: Vec<LegacyTextChange>) -> Self {
         Self {
@@ -484,18 +502,19 @@ fn apply_edits(
     let mut cursor = 0;
     let mut size = 0;
     for edit in edits {
-        if edit.start < cursor || previous_start.is_some_and(|start| edit.start <= start) {
-            return Err(ArtifactError::OverlappingEdit);
-        }
         let observed = original
             .get(edit.start..edit.end)
             .ok_or(ArtifactError::MalformedPatch)?;
-        if observed != edit.expected {
-            return Err(ArtifactError::SourceMismatch);
+        if edit.start < cursor || previous_start.is_some_and(|start| edit.start <= start) {
+            return Err(ArtifactError::OverlappingEdit);
         }
+        bounded_text(&edit.expected, policy.max_text_bytes)?;
         bounded_text(&edit.replacement, policy.max_text_bytes)?;
         add_size(input_bytes, edit.expected.len(), policy.max_total_bytes)?;
         add_size(input_bytes, edit.replacement.len(), policy.max_total_bytes)?;
+        if observed != edit.expected {
+            return Err(ArtifactError::SourceMismatch);
+        }
         add_size(&mut size, edit.start - cursor, policy.max_text_bytes)?;
         add_size(&mut size, edit.replacement.len(), policy.max_text_bytes)?;
         guard.scan_bytes(edit.expected.as_bytes())?;
@@ -724,7 +743,9 @@ mod tests {
         let serialized = serde_json::to_value(&input).unwrap();
         assert_eq!(serialized["changes"][0]["kind"], "patch");
         assert!(serialized["changes"][0]["originalSha256"].is_string());
-        let decoded = serde_json::from_value(serialized).unwrap();
+        let wire = serde_json::to_vec(&serialized).unwrap();
+        let decoded = ImplementationArtifact::from_json(&wire, wire.len()).unwrap();
+        assert!(decoded == input);
         let result = prepare(&decoded, &entries).unwrap();
         assert_eq!(
             result.changed_files,
@@ -736,6 +757,27 @@ mod tests {
             ])
         );
         assert!(result == prepare(&input, &entries).unwrap());
+    }
+
+    #[test]
+    fn wire_decoder_rejects_oversize_unknown_versions_and_malformed_json_without_payloads() {
+        let mut input = manifest(vec![add("file", "fixture-private-value")]);
+        input.api_version = "fixture-private-version".into();
+        let wire = serde_json::to_vec(&input).unwrap();
+        assert_eq!(
+            ImplementationArtifact::from_json(&wire, wire.len() - 1).err(),
+            Some(ArtifactError::SizeExceeded)
+        );
+        assert_eq!(
+            ImplementationArtifact::from_json(&wire, wire.len()).err(),
+            Some(ArtifactError::UnsupportedVersion)
+        );
+        let invalid = br#"{"apiVersion":"autofactum.dev/implementation-artifact/v1alpha1","fixture-private-field":1}"#;
+        let error = ImplementationArtifact::from_json(invalid, invalid.len())
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), "malformed_manifest");
+        assert!(!format!("{error:?} {error}").contains("fixture-private"));
     }
 
     #[test]
