@@ -315,3 +315,51 @@ fn refuses_uncertainty_from_metadata_ocr_or_secret_scanner() {
         Err(ArtifactError::ScannerUnavailable)
     );
 }
+
+#[test]
+#[ignore = "requires real Tesseract, English data and generated fixtures; see scripts/smoke-evidence-ocr.sh"]
+fn real_tesseract_scans_review_evidence() {
+    let path = |key| std::path::PathBuf::from(std::env::var_os(key).expect(key));
+    let executable = path("AUTOFACUM_EVIDENCE_TESSERACT");
+    let ocr = Tesseract::new(executable.clone(), path("AUTOFACUM_EVIDENCE_TESSDATA")).unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    let missing_data = Tesseract::new(executable, empty.path().into()).unwrap();
+    let fixtures = path("AUTOFACUM_OCR_FIXTURES");
+    let policy = Policy(true);
+    let marker = SecretRules::compile(&["SYNTHETIC PRIVATE MARKER"]).unwrap();
+    let clean_control = SecretRules::compile(&["REVIEW PREVIEW READY"]).unwrap();
+    for (extension, media) in [("png", "image/png"), ("webp", "image/webp")] {
+        for mode in ["opaque", "alpha-on-white", "alpha-on-black"] {
+            let read = |label| {
+                std::fs::read(fixtures.join(format!("{mode}-{label}.{extension}"))).unwrap()
+            };
+            let clean = read("clean");
+            let secret = read("secret");
+            for bytes in [&clean, &secret] {
+                // The marker must only be detectable in the rendered text.
+                assert_eq!(marker.scan(bytes), Ok(()), "{extension}/{mode}");
+                assert_eq!(clean_control.scan(bytes), Ok(()), "{extension}/{mode}");
+            }
+            assert_eq!(
+                prepare(&clean, media, &policy, &marker, &ocr),
+                Ok(()),
+                "{extension}/{mode}: sanitized"
+            );
+            assert_eq!(
+                prepare(&clean, media, &policy, &clean_control, &ocr),
+                Err(ArtifactError::SecretDetected),
+                "{extension}/{mode}: sanitized OCR control"
+            );
+            assert_eq!(
+                prepare(&secret, media, &policy, &marker, &ocr),
+                Err(ArtifactError::SecretDetected),
+                "{extension}/{mode}: visible synthetic marker"
+            );
+            assert_eq!(
+                prepare(&clean, media, &policy, &marker, &missing_data),
+                Err(ArtifactError::ScannerUnavailable),
+                "{extension}/{mode}: missing English data"
+            );
+        }
+    }
+}

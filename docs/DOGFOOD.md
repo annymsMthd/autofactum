@@ -650,6 +650,38 @@ matching screenshots and PR without manual reconstruction.
    changing producers. Preserve private evidence and never convert an
    interrupted patch into an unverified full replacement.
 
+### Disposable real OCR smoke (task 4.1 prerequisite)
+
+From the repository root, run `scripts/smoke-evidence-ocr.sh` on a Linux
+Docker host with Python 3 and the pinned Rust toolchain and Cargo dependencies
+already cached. The native worker test binary must be runnable in Debian
+Bookworm (same architecture and compatible glibc). The script builds an
+isolated image with distro packages, then runs the actual evidence guard as
+UID 10001 in a read-only, network-disabled container. Only the test binary
+and fixture generator are mounted; synthetic fixtures and OCR input are
+temporary. No host OCR packages, credentials, Factory services, or production
+config are involved. To rerun against a different pre-provisioned worker
+toolchain, generate the same fixtures with
+`python3 scripts/generate-evidence-ocr-fixtures.py <absolute-fixture-directory>`
+(Pillow and DejaVu Sans required), set `AUTOFACUM_OCR_FIXTURES` to that
+directory and set the two absolute OCR paths above, then run:
+
+```sh
+cargo test --locked --offline -p autofactum-worker --lib -- \
+  --ignored --exact review_evidence::tests::real_tesseract_scans_review_evidence
+```
+
+Local result: Debian Bookworm `tesseract-ocr 5.3.0-2` with
+`tesseract-ocr-eng 1:4.1.0-2` passed for opaque PNG and lossless WebP, and
+for transparent glyphs visible only against white or only against black in
+each format. Sanitized text passed and was independently confirmed readable
+by a control rule. Markers absent from the encoded bytes were rejected as
+`secret_detected`; an empty trained-data directory yielded
+`scanner_unavailable` for every format/background combination. This does
+not verify the deployed worker's OCR packages, configured rules, private
+mounts, or HTTPS ingress; repeat acceptance step 3 with the configured worker.
+The stock worker image does not supply OCR packages.
+
 ### Local screenshot preflight (task 3.1)
 
 The Unix worker's `review_evidence::ReviewEvidenceGuard` wraps trusted
