@@ -2,6 +2,8 @@ use std::{net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc};
 
 pub mod discord;
 mod production_lines;
+#[cfg(unix)]
+mod review_evidence;
 
 use autofactum_domain::{BlueprintVersionId, RunId};
 use autofactum_github_adapter::{
@@ -43,6 +45,8 @@ pub struct ApiState {
     openclaw_a2a: Arc<OpenClawA2aService>,
     discord: discord::DiscordApiState,
     ui_directory: PathBuf,
+    #[cfg(unix)]
+    evidence: Option<review_evidence::Downloads>,
 }
 
 impl ApiState {
@@ -82,7 +86,22 @@ impl ApiState {
             openclaw_a2a: Arc::new(openclaw_a2a),
             discord,
             ui_directory: PathBuf::from("/opt/autofactum/ui"),
+            #[cfg(unix)]
+            evidence: None,
         }
+    }
+
+    #[cfg(unix)]
+    pub fn with_candidate_evidence_downloads(
+        mut self,
+        root: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        self.evidence = Some(review_evidence::Downloads::new(
+            root,
+            &self.ui_directory,
+            self.github_credentials.clone(),
+        )?);
+        Ok(self)
     }
 
     #[must_use]
@@ -121,7 +140,13 @@ pub fn router(state: ApiState) -> Router {
     let index = state.ui_directory.join("index.html");
     let assets = ServeDir::new(state.ui_directory.join("assets"));
     let spa = ServeFile::new(index);
-    Router::new()
+    let routes = Router::new();
+    #[cfg(unix)]
+    let routes = routes.route(
+        "/v1/runs/{run_id}/review-evidence/{name}",
+        get(review_evidence::download),
+    );
+    routes
         .route("/health", get(health))
         .route("/ready", get(readiness))
         .route("/v1/runs", get(list_runs).post(create_run))

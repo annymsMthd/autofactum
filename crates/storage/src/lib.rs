@@ -161,6 +161,14 @@ pub struct AutomationSettingsRecord {
     pub approval_scope: Option<DiscordApprovalScopeRecord>,
 }
 
+pub struct CandidateEvidencePublication {
+    pub repository: String,
+    pub pull_request_number: i64,
+    pub head_sha: String,
+    pub action_sha256: [u8; 32],
+    pub record_sha256: [u8; 32],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelProviderConnectionRecord {
     pub provider: String,
@@ -1091,6 +1099,27 @@ impl PgRunRepository {
         Ok(record)
     }
 
+    /// Only for the exact-candidate worker after private publication and PR readback.
+    pub async fn complete_candidate_evidence(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        output: &Value,
+        schema: &[u8; 32],
+        publication: &CandidateEvidencePublication,
+    ) -> Result<NodeExecutionRecord, StoreError> {
+        self.complete_node_inner(
+            run_id,
+            node_id,
+            output,
+            Some(schema),
+            None,
+            None,
+            Some(publication),
+        )
+        .await
+    }
+
     pub async fn complete_node(
         &self,
         run_id: RunId,
@@ -1116,6 +1145,7 @@ impl PgRunRepository {
             output_schema_sha256,
             runtime_sha256,
             None,
+            None,
         )
         .await
     }
@@ -1137,6 +1167,7 @@ impl PgRunRepository {
             Some(schema),
             Some(runtime),
             Some(receipt),
+            None,
         )
         .await
     }
@@ -1196,6 +1227,7 @@ impl PgRunRepository {
         .await?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn complete_node_inner(
         &self,
         run_id: RunId,
@@ -1204,6 +1236,7 @@ impl PgRunRepository {
         output_schema_sha256: Option<&[u8; 32]>,
         runtime_sha256: Option<&[u8; 32]>,
         candidate_receipt: Option<&Value>,
+        publication: Option<&CandidateEvidencePublication>,
     ) -> Result<NodeExecutionRecord, StoreError> {
         let mut transaction = self.pool.begin().await?;
         let updated = sqlx::query(
@@ -1223,7 +1256,10 @@ impl PgRunRepository {
 
         let Some(updated) = updated else {
             let existing = load_node_in_transaction(&mut transaction, run_id, node_id).await?;
-            if candidate_receipt.is_none() && existing.status == NodeExecutionStatus::Succeeded {
+            if candidate_receipt.is_none()
+                && publication.is_none()
+                && existing.status == NodeExecutionStatus::Succeeded
+            {
                 transaction.commit().await?;
                 return Ok(existing);
             }
@@ -1240,6 +1276,23 @@ impl PgRunRepository {
                 .bind(receipt)
                 .execute(&mut *transaction)
                 .await?;
+        }
+
+        if let Some(publication) = publication {
+            sqlx::query(
+                "INSERT INTO candidate_evidence_publications
+                 (run_id, node_id, repository, pull_request_number, head_sha, action_sha256, record_sha256)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(run_id.into_uuid())
+            .bind(node_id)
+            .bind(&publication.repository)
+            .bind(publication.pull_request_number)
+            .bind(&publication.head_sha)
+            .bind(publication.action_sha256.as_slice())
+            .bind(publication.record_sha256.as_slice())
+            .execute(&mut *transaction)
+            .await?;
         }
 
         let record = decode_node(updated)?;
@@ -2140,7 +2193,7 @@ mod tests {
         assert_eq!(
             versions,
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
             ]
         );
     }

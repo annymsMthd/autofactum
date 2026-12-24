@@ -3,7 +3,7 @@ use crate::artifact_staging::{
     ArtifactPrMetadata, ArtifactPrObservation, ArtifactPrProvider, ArtifactPullRequest,
     EvidenceError,
 };
-use autofactum_storage::{NodeExecutionRecord, RunRecord};
+use autofactum_storage::{CandidateEvidencePublication, NodeExecutionRecord, RunRecord};
 
 const POLICY: &str = "manual";
 
@@ -130,8 +130,8 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
             pr: &pr.id,
             binding,
         };
-        let result = if let Some(evidence) = &grant.evidence {
-            evidence
+        let (result, receipt) = if let Some(evidence) = &grant.evidence {
+            let (result, receipt) = evidence
                 .store()
                 .submit_preflighted(&candidate, &action, &approved, &provider, &prepared)
                 .await
@@ -139,23 +139,36 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
                     EvidenceError::Handoff(error) => HarnessError::Candidate(error),
                     EvidenceError::Validation(error) => HarnessError::ArtifactManifest(error),
                     other => HarnessError::ReviewEvidence(other),
-                })?
+                })?;
+            (result, Some(receipt))
         } else {
-            candidate
-                .submit_pull_request(&action, &approved, &provider)
-                .await?
+            (
+                candidate
+                    .submit_pull_request(&action, &approved, &provider)
+                    .await?,
+                None,
+            )
         };
         let output = json!({"url": result.pull_request_url, "number": result.pull_request_number, "headSha": result.commit_sha});
         bundle.validate_output(pr, &output)?;
-        self.repository
-            .complete_node_with_metadata(
-                run_id,
-                &pr.id,
-                &output,
-                Some(&bundle.output_schema_digest(pr)?),
-                None,
-            )
-            .await?;
+        let schema = bundle.output_schema_digest(pr)?;
+        if let Some(record_sha256) = receipt {
+            let publication = CandidateEvidencePublication {
+                repository: grant.repository,
+                pull_request_number: i64::try_from(result.pull_request_number)
+                    .map_err(|_| HarnessError::ArtifactIntakeDenied)?,
+                head_sha: result.commit_sha,
+                action_sha256: approved,
+                record_sha256,
+            };
+            self.repository
+                .complete_candidate_evidence(run_id, &pr.id, &output, &schema, &publication)
+                .await?;
+        } else {
+            self.repository
+                .complete_node_with_metadata(run_id, &pr.id, &output, Some(&schema), None)
+                .await?;
+        }
         Ok(true)
     }
 }

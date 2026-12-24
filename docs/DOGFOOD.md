@@ -514,7 +514,65 @@ handoff and apply the operator's private retention policy afterward.
 
 The local scheduler fixture uses a simulated OCR executable, runner and
 GitHub endpoint to exercise rejection and read-only restart recovery. The
-authenticated retrieval endpoint and review UI are not implemented.
+authenticated retrieval endpoint below is opt-in; the review UI remains open.
+
+### Opt-in authenticated screenshot downloads (task 4.1 prerequisite)
+
+After applying migration 0021, set
+`AUTOFACUM_CANDIDATE_EVIDENCE_DOWNLOAD_ROOT` **on the API only** to the
+same canonical private evidence root used by the worker. Give the API service
+read access to the private `published` directory and its contents; do not
+relax the directory/file modes (0700/0600), mount it as static assets, share it
+with runners, or expose the worker's intake to a proxy. The feature is off by
+default. Use a trusted local connection or HTTPS via a private authenticated
+proxy. Do not log or capture Authorization headers, response bodies or
+image bytes, and bypass all proxy/CDN caches for this path. The ordinary
+Factory Floor API does not provide user authentication; this route does not
+change that deployment boundary.
+
+An operator independently verifies a reviewer's authorization for the
+specific Run **and** target repository. Provision a separate credential per
+reviewer/Run: 32 cryptographically random bytes encoded as 64 lowercase
+hexadecimal characters, without a newline. Store only the SHA-256 of the
+**64 ASCII characters** as `token_sha256` in the operator-only PostgreSQL
+`candidate_evidence_read_grants` table, with the exact `run_id`,
+`repository`, and a short `expires_at`. Share the token privately with
+the authorized reviewer, outside the Run and PR. Delete the row to revoke
+access. Do not reuse credentials, put them in URLs, or provision access
+through ordinary Factory Floor routes. This is a scoped deployment ACL,
+not GitHub OAuth, not a GitHub collaborator lookup, and not general Run
+access. If a reviewer's repository entitlement is removed, revoke the ACL
+row; removing the repository from the current automation/App allowlist
+also denies downloads.
+
+Send `GET /v1/runs/{run_id}/review-evidence/{name}` with
+`Authorization: Bearer <token>`, using the granted screenshot name.
+The route never serves a directory, storage path, or receipt. It checks
+the unexpired grant, the current Run and successful publication node, the
+matching manual approval, the current repository setting and installed
+App allowlist, and reads the exact PR from GitHub with repository-scoped
+server credentials. The live PR's number, repositories, reserved branch
+and head must match before serving a hash-verified PNG/WebP. Unknown,
+stale, unauthorized, incomplete and corrupt states return the same
+empty 404. Success and denial both carry `Cache-Control: private, no-store`.
+No bytes are published before the worker commits PR node success and its
+private receipt reference in one transaction. Existing completed Runs
+without that reference are not backfilled. Live readback is point-in-time;
+GitHub can change the head after a successful response.
+
+Local checks with a disposable PostgreSQL database and loopback mocks:
+
+```sh
+cargo test --locked -p autofactum-api private_download_requires_current_exact_lineage
+cargo test --locked -p autofactum-worker --lib artifact_scheduler_private_evidence_approval_and_restart
+```
+
+The review UI still needs authenticated session integration, authorized
+image discovery and no-store rendering without exposing bearer credentials.
+Deployment must verify the private mount, credential/revocation handling,
+proxy behavior, runner/OCR toolchains and aggregate resource limits. A
+reviewed live Autofactum UI issue must still produce a real Run, tested tree,
+matching screenshots and PR without manual reconstruction.
 
 ### Local screenshot preflight (task 3.1)
 
@@ -579,7 +637,7 @@ lookup failure. A PR link, digest, or reader-supplied Run ID is not permission.
 To display evidence for the current PR head, obtain that head from a trusted
 provider read; this library does not fetch it on retrieval. Send bytes only
 through a private authenticated response, without public caching or payload
-logging. The local library does not register a route or grant permissions.
+logging. The library itself does not register a route or grant permissions; see the opt-in API above.
 
 An operator may invoke `reap_abandoned` with a positive lease to remove
 unpublished evidence attempts older than that lease. The same lock protects
@@ -598,4 +656,4 @@ cargo test --locked -p autofactum-worker --lib evidence
 The fixture verifies recovery without duplicate submission, foreign Run and
 repository denial, stale PR head and changed test rejection, absence of the
 screenshot from both Git object stores, expired-attempt cleanup, and retention
-of published evidence. Live authenticated retrieval and UI dogfood remain open.
+of published evidence. The API is verified locally only; live authenticated retrieval and UI dogfood remain open.

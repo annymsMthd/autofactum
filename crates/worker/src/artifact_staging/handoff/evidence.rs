@@ -153,6 +153,7 @@ impl ReviewEvidenceStore {
             descriptors,
         )
         .await
+        .map(|(result, _)| result)
     }
 
     /// For the scheduler only: the same immutable prepared value was just
@@ -166,7 +167,7 @@ impl ReviewEvidenceStore {
         approved_digest: &[u8; 32],
         provider: &impl ArtifactPrProvider,
         prepared: &PreparedImplementationArtifact,
-    ) -> Result<GithubPullRequestResult, EvidenceError> {
+    ) -> Result<(GithubPullRequestResult, [u8; 32]), EvidenceError> {
         let descriptors = self.verify_submission(candidate, action, approved_digest, prepared)?;
         self.submit_verified(
             candidate,
@@ -223,7 +224,7 @@ impl ReviewEvidenceStore {
         provider: &impl ArtifactPrProvider,
         prepared: &PreparedImplementationArtifact,
         descriptors: Vec<Image>,
-    ) -> Result<GithubPullRequestResult, EvidenceError> {
+    ) -> Result<(GithubPullRequestResult, [u8; 32]), EvidenceError> {
         check_dir(&self.root)?;
         let result = candidate
             .submit_pull_request_inner(action, approved_digest, provider)
@@ -240,8 +241,8 @@ impl ReviewEvidenceStore {
             },
             images: descriptors,
         };
-        self.publish(&record, prepared)?;
-        Ok(result)
+        let digest = self.publish(&record, prepared)?;
+        Ok((result, digest))
     }
 
     /// Supply the server-owned action and exact PR revision being reviewed.
@@ -276,6 +277,51 @@ impl ReviewEvidenceStore {
             return Err(EvidenceError::NotFound);
         }
         read_images(&dir, record.images)
+    }
+
+    /// Read one image against an independently authorized, verified worker
+    /// publication. The action and record digests must come from trusted DB
+    /// state; the caller must first check current access and live PR revision.
+    pub fn retrieve_published(
+        &self,
+        access: &impl EvidenceAccess,
+        run: RunId,
+        node: &str,
+        publication: &autofactum_storage::CandidateEvidencePublication,
+        name: &str,
+    ) -> Result<ReviewEvidence, EvidenceError> {
+        if !access.can_read_run(run, &publication.repository) {
+            return Err(EvidenceError::Denied);
+        }
+        check_dir(&self.root)?;
+        let dir = self.slot(&publication.action_sha256);
+        check_dir(&dir)?;
+        let bytes = read_file(&dir.join("receipt.json"), MAX_RECORD_BYTES)?;
+        if Sha256::digest(&bytes)[..] != publication.record_sha256 {
+            return Err(EvidenceError::Mismatch);
+        }
+        let record: Record = serde_json::from_slice(&bytes).map_err(|_| EvidenceError::Mismatch)?;
+        let candidate = &record.test.candidate;
+        if record.version != 1
+            || record.action_sha256 != publication.action_sha256
+            || record.pr_node != node
+            || candidate.identity.run_id != run
+            || candidate.identity.repository != publication.repository
+            || i64::try_from(record.pr.number).ok() != Some(publication.pull_request_number)
+            || record.pr.head_sha != publication.head_sha
+            || image_digest(&record.images) != candidate.evidence_sha256
+        {
+            return Err(EvidenceError::Mismatch);
+        }
+        check_limits(&record.images)?;
+        let image = record
+            .images
+            .into_iter()
+            .find(|image| image.name == name)
+            .ok_or(EvidenceError::NotFound)?;
+        read_images(&dir, vec![image])?
+            .pop()
+            .ok_or(EvidenceError::NotFound)
     }
 
     /// Only unpublished crash debris is eligible, after a positive operator-
@@ -328,7 +374,7 @@ impl ReviewEvidenceStore {
         &self,
         record: &Record,
         prepared: &PreparedImplementationArtifact,
-    ) -> Result<(), EvidenceError> {
+    ) -> Result<[u8; 32], EvidenceError> {
         let bytes = serde_json::to_vec(record).map_err(|_| EvidenceError::Store)?;
         if bytes.len() > MAX_RECORD_BYTES {
             return Err(EvidenceError::Store);
@@ -363,7 +409,8 @@ impl ReviewEvidenceStore {
             }
             Err(error) => return Err(error),
         }
-        sync_dir(&self.root).map_err(|_| EvidenceError::Store)
+        sync_dir(&self.root).map_err(|_| EvidenceError::Store)?;
+        Ok(Sha256::digest(&bytes).into())
     }
 }
 

@@ -75,6 +75,7 @@ dependencies = [
  "autofactum-model-provider",
  "autofactum-runtime",
  "autofactum-storage",
+ "autofactum-worker",
  "autofactum-workflow-schema",
  "axum",
  "http-body-util",

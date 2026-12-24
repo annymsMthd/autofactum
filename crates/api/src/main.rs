@@ -14,5 +14,12 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("database startup migration failed")?;
 
-    serve(ApiState::new(database), address).await
+    let state = ApiState::new(database);
+    #[cfg(unix)]
+    let state = if let Some(root) = std::env::var_os("AUTOFACUM_CANDIDATE_EVIDENCE_DOWNLOAD_ROOT") {
+        state.with_candidate_evidence_downloads(std::path::Path::new(&root))?
+    } else {
+        state
+    };
+    serve(state, address).await
 }

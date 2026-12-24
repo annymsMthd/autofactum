@@ -81,6 +81,12 @@ impl ArtifactPullRequest {
     }
 }
 
+pub fn artifact_pr_head_branch(run: RunId, node: &str) -> String {
+    let run = run.into_uuid().simple();
+    let node_hash = hex(&Sha256::digest(node.as_bytes()));
+    format!("autofactum/artifact-{run}-{node_hash}")
+}
+
 pub struct ArtifactPrMetadata<'a> {
     pub node_id: &'a str,
     pub base_branch: &'a str,
@@ -250,12 +256,10 @@ impl VerifiedCandidate {
             });
             modes.insert(path.into(), mode.into());
         }
-        let run = self.receipt.identity.run_id.into_uuid().simple();
-        let node_hash = hex(&Sha256::digest(metadata.node_id.as_bytes()));
         let plan = PullRequestPlan {
             repository: self.receipt.identity.repository.clone(),
             base_branch: metadata.base_branch.into(),
-            head_branch: format!("autofactum/artifact-{run}-{node_hash}"),
+            head_branch: artifact_pr_head_branch(self.receipt.identity.run_id, metadata.node_id),
             commit_message: metadata.commit_message.into(),
             title: metadata.title.into(),
             body: metadata.body.into(),

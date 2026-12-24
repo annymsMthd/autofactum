@@ -77,6 +77,83 @@ impl<C: GithubCredentialProvider> ExactGithubPublisher<C> {
         })
     }
 
+    /// Read only the current PR from the repository-scoped GitHub API, never
+    /// from a recorded URL, cached workflow output, or a caller-supplied host.
+    pub async fn matches_live_review_head(
+        &self,
+        repository: &str,
+        number: u64,
+        expected_branch: &str,
+        expected_head: &str,
+    ) -> Result<bool, ExactPrError> {
+        let valid_segment = |part: &str| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        if !repository
+            .split_once('/')
+            .is_some_and(|(owner, name)| valid_segment(owner) && valid_segment(name))
+            || number == 0
+            || !oid(expected_head)
+        {
+            return Err(ExactPrError::InvalidAction);
+        }
+        let token = self
+            .credentials
+            .resolve(repository)
+            .await
+            .map_err(|_| ExactPrError::Unresolved)?;
+        let mut response = send(
+            self.api
+                .request(
+                    &token,
+                    Method::GET,
+                    &format!("/repos/{repository}/pulls/{number}"),
+                )
+                .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store"),
+        )
+        .await?;
+        if response.status() != StatusCode::OK {
+            return Err(ExactPrError::Unresolved);
+        }
+        const MAX_BYTES: usize = 1024 * 1024;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| ExactPrError::Unresolved)?
+        {
+            if chunk.len() > MAX_BYTES - body.len() {
+                return Err(ExactPrError::Unresolved);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        #[derive(Deserialize)]
+        struct ReviewPull {
+            number: u64,
+            state: String,
+            head: PullSide,
+            base: PullSide,
+        }
+        let pull: ReviewPull =
+            serde_json::from_slice(&body).map_err(|_| ExactPrError::Unresolved)?;
+        let in_repository = |side: &PullSide| {
+            side.repo
+                .as_ref()
+                .is_some_and(|repo| repo.full_name.eq_ignore_ascii_case(repository))
+        };
+        Ok(pull.number == number
+            && matches!(pull.state.as_str(), "open" | "closed")
+            && pull.head.sha == expected_head
+            && pull.head.branch == expected_branch
+            && pull.base.branch == "main"
+            && oid(&pull.base.sha)
+            && in_repository(&pull.head)
+            && in_repository(&pull.base))
+    }
+
     async fn session<'a>(
         &'a self,
         action: ExactCandidatePr<'a>,

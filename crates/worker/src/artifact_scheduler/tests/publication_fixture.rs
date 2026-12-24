@@ -470,9 +470,23 @@ async fn exact_publication(pool: PgPool, with_evidence: bool) {
             0
         );
     }
+    let receipt_digest = || {
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT record_sha256 FROM candidate_evidence_publications WHERE run_id = $1",
+        )
+        .bind(id.into_uuid())
+        .fetch_optional(&pool)
+    };
+    assert_eq!(receipt_digest().await.unwrap(), None);
     assert!(advance(new_harness()).await.unwrap()); // read-only reconciliation
     if with_evidence {
         let published = evidence_root.path().join("published");
+        let slot = published.join(hex(pending.action_sha256));
+        let record = fs::read(slot.join("receipt.json")).unwrap();
+        assert_eq!(
+            receipt_digest().await.unwrap().unwrap(),
+            Sha256::digest(record).as_slice()
+        );
         let mut paths = vec![published];
         let mut found = 0;
         while let Some(dir) = paths.pop() {
@@ -487,6 +501,8 @@ async fn exact_publication(pool: PgPool, with_evidence: bool) {
             }
         }
         assert_eq!(found, 1);
+    } else {
+        assert_eq!(receipt_digest().await.unwrap(), None);
     }
     assert!(advance(new_harness()).await.unwrap()); // completes Run
     assert_eq!(db.load_run(id).await.unwrap().status, RunStatus::Succeeded);
