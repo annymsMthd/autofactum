@@ -1,0 +1,14 @@
+# Tasks
+## 1. Contract and validation
+- [ ] 1.1 Document and version structured edits; round-trip legacy and mixed Rust/TS/CSS plus addition fixtures.
+- [ ] 1.2 Implement exact-base and range checks; assert drift, overlap and malformed edits fail before any writes.
+- [ ] 1.3 Enforce repository, path, size and secret policy; verify traversal, symlinks, oversized batches and secret fixtures yield redacted typed failures and no PR.
+## 2. Application and recovery
+- [ ] 2.1 Build isolated staging and durable receipts; inject failure after the first write and verify no partial result survives recovery.
+- [ ] 2.2 Feed verified candidate to tests and PR planning; reject changed trees and simulate lost acknowledgement without duplicate submission.
+- [ ] 2.3 Document recovery in DOGFOOD.md and exercise restart against an interrupted fixture.
+## 3. Evidence
+- [ ] 3.1 Document limits and implement bounded PNG/WebP validation; test disguised, corrupt, oversized, unauthorized and secret-bearing images and scanner outage.
+- [ ] 3.2 Attach evidence to authorized Run and PR lineage; verify correct retrieval, foreign denial and absence from Git.
+## 4. Integration
+- [ ] 4.1 Run workspace tests and a reviewed Autofactum UI issue through investigation to PR; record Run, tested tree, screenshots and PR proving no manual reconstruction.
