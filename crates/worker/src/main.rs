@@ -54,7 +54,15 @@ async fn main() -> anyhow::Result<()> {
     )?;
     #[cfg(all(unix, feature = "docker-review-rehearsal"))]
     let harness = {
-        relay_fixture("a2a", std::env::var("REHEARSAL_A2A_PORT")?.parse()?).await?;
+        match std::env::var("REHEARSAL_LITELLM_PORT") {
+            Ok(port) => {
+                relay_fixture("litellm", port.parse()?).await?;
+            }
+            Err(std::env::VarError::NotPresent) => {
+                relay_fixture("a2a", std::env::var("REHEARSAL_A2A_PORT")?.parse()?).await?;
+            }
+            Err(error) => return Err(error.into()),
+        }
         let github_port = relay_fixture("github", 0).await?;
         harness.with_docker_review_rehearsal(&state_directory, github_port)?
     };

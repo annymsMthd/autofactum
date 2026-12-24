@@ -11,7 +11,11 @@ case "$mode" in
     shift 2
     "${compose[@]}" run --rm -T --no-deps -e "AUTOFACUM_CANDIDATE_ROOT=$root" worker "$@"
     ;;
-  service)
+  service|litellm-service)
+    if [[ $mode == litellm-service ]]; then
+      unset REHEARSAL_LITELLM_PORT
+      compose+=(-f "$(dirname "$0")/litellm-compose.yaml")
+    fi
     export REHEARSAL_DATABASE=$1 REHEARSAL_CANDIDATE_ROOT=$2 REHEARSAL_A2A_PORT=$3
     case "$4" in
       start)
@@ -23,6 +27,15 @@ case "$mode" in
           test ! -e /decision
           test -z "$(awk '\''$2 == "00000000" { print $2 }'\'' /proc/net/route)"
         '
+        if [[ $mode == litellm-service ]]; then
+          "${compose[@]}" exec -T worker sh -ec '
+            test ! -e /rehearsal-peers/a2a.sock
+            test ! -e "$AUTOFACUM_STATE_DIR/secrets/openclaw-a2a-token"
+            test ! -e "$1/litellm-host"
+            test "$(stat -c %a /litellm-worker/token)" = 600
+            awk '\''$5 == "/litellm-worker/token" && $6 ~ /^ro(,|$)/ {ok=1} END {exit !ok}'\'' /proc/self/mountinfo
+          ' sh "$REHEARSAL_ROOT"
+        fi
         ;;
       stop) "${compose[@]}" stop -t 2 worker >&2 ;;
       *) exit 2 ;;

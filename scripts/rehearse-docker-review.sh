@@ -2,6 +2,14 @@
 # Explicit disposable rehearsal only; no production state, credentials or remote calls.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+test_name=artifact_scheduler_same_run_docker_deployment
+case "$#:${1:-}" in
+  0:) ;;
+  1:--litellm-canary) test_name=artifact_scheduler_same_run_real_litellm_docker_deployment ;;
+  *) echo "Usage: $0 [--litellm-canary]" >&2; exit 2 ;;
+esac
+unset REHEARSAL_LITELLM_PORT
+
 : "${AUTOFACTUM_PREFLIGHT_NODE:?absolute trusted local Node distribution required}"
 : "${AUTOFACTUM_PREFLIGHT_CACHE:?absolute trusted local npm content cache required}"
 : "${AUTOFACUM_EVIDENCE_TESSERACT:?absolute trusted host Tesseract required}"
@@ -136,4 +144,4 @@ export TMPDIR="$REHEARSAL_ROOT/private"
 export AUTOFACTUM_TEST_WORKER_BINARY="$REHEARSAL_ROOT/images/autofactum-worker"
 export AUTOFACTUM_DOCKER_REHEARSAL_DRIVER="$PWD/scripts/docker-review-rehearsal/driver.sh"
 timeout --kill-after=20s 15m cargo test --locked --offline -p autofactum-worker --lib \
-  artifact_scheduler_same_run_docker_deployment -- --ignored --nocapture
+  "$test_name" -- --ignored --nocapture

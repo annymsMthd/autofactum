@@ -42,16 +42,74 @@ A claim interrupted mid-flight stays running for operator investigation;
 restarting does not resend. An observed failure records a sanitized node
 failure. Do not reset or replay an uncertain claim.
 
-## Remaining separate rehearsal
+## Explicit real gateway rehearsal
 
-Use new disposable PostgreSQL/Docker infrastructure, an isolated LiteLLM
-relay/key with restricted egress, mock GitHub, and the existing synthetic
-certificate-bound reviewer; leave production off. Adapt the #87 fixture with
-the pinned marked blueprint, the one-file grant, and a worker-only credential
-mount. Verify the gateway's full completion envelope against the strict
-client, then verify the **generated** edit is visible in the Docker-tested
-screenshot on that same Run. Verify wrong/missing decision denial, exact
-certificate-bound approval, mock-only PR writes, and private retrieval against
-the same head. Remove the trial route, secret mount and disposable
-infrastructure after capturing sanitized evidence. No real-gateway or
-Docker-review evidence is implied by the loopback tests.
+Prepare the same trusted local Docker, Node, npm cache and OCR prerequisites as
+the [#87 deployment rehearsal](DOGFOOD.md#disposable-docker-deployment-rehearsal-87).
+Only with separate operator approval for real generation and disclosure, run
+the same command with `scripts/rehearse-docker-review.sh --litellm-canary`.
+Do not use production sources, real issues or real GitHub credentials.
+
+The reviewed synthetic issue asks for a short description starting with
+`LiteLLM Canary` on the Automation page of `fixture/repo`. The only
+source sent is `frontend/src/components/AppShell.tsx` from fixture archive
+`363cf792425939954cd24e9c0a50b1823045a430` (blob SHA-256
+`07e38fff41d323ab39fecbc9d69ad4ec45a6c0fbf28fc945817fd1c70957e874`).
+The relay authenticates with the existing private file
+`~/.config/autofactum/litellm-canary/master` only after matching the
+complete bounded request, including issue, exact fixture base, workflow
+instruction, schema, path, source hash and source bytes. Its only upstream
+is HTTP `127.0.0.1:4400/v1/chat/completions`, alias `factory-coding`.
+It never forwards worker headers, uses no proxy, follows no redirects,
+submits at most once, and passes the successful completion body unchanged
+to the strict worker. No master credential, provider body, or OAuth
+files are copied into the rehearsal or logged by the relay.
+
+The host relay has a private Unix socket, not a TCP listener. The opt-in
+Compose overlay bridges this socket to worker loopback only; it mounts a
+new read-only, short-lived relay token in the continuous worker only. The
+worker retains its internal network with no default route. Neither candidate
+Docker nor the API, browser, or CLI worker gets the relay socket or token.
+There is no A2A socket, credential or fallback in the LiteLLM rehearsal.
+The default #87 path still uses its original mocked A2A producer.
+
+The test requires the unmodified gateway completion to pass the strict
+client, one pinned patch to survive worker/DB validation, and the exact
+generated phrase to appear in the Docker screenshot OCR before approval.
+It checks the mock GitHub content against the generated edit, exercises
+decision denials and exact certificate approval, restarts the worker after
+mock PR acceptance without acknowledgement, checks no repeat generation or
+Docker dispatch, and verifies private evidence against the same Run and
+mock head. The trial removes its Compose project, temporary credential,
+socket, and private files. If an upstream attempt fails or its submission
+state is uncertain, report it; do not resend the Run or normalize the
+gateway response. A disposable success does not enable production.
+
+### Sanitized attempt record — 2026-12-24
+
+- **Real gateway, one fresh disposable Run:** the continuous worker imported
+  the synthetic mock issue and sent the approved request over its loopback
+  bridge. The host relay recorded exactly
+  `claimed → submitted → upstream-http-200 → completion-returned`.
+  The implementation node settled without a validated artifact. Failure was
+  between the relay's unmodified HTTP 200 response and durable acceptance
+  of a patch by the worker. The attempt did not distinguish strict envelope
+  rejection from artifact/schema rejection; neither the completion nor its
+  headers were retained for diagnosis. The harness now reports its existing
+  sanitized worker failure reason before deleting the temporary database.
+- **Not proven for real generation:** Docker dispatch, generated screenshot
+  OCR, certificate denials and approval, private retrieval against the mock
+  head, and restart/no-repeat. All are asserted by the opt-in harness if
+  it reaches those stages. The Run was not replayed and there was no
+  A2A fixture peer, real GitHub publication, or production activation.
+- **Offline checks:** the relay rejected wrong path, token and body, forwarded
+  one exact payload to a stub with fake credentials, and rejected replay.
+  Four strict-client tests and nine PostgreSQL-backed worker fixture tests
+  passed. The ordinary mocked #87 path imported its issue and advanced to
+  Docker dispatch, but its operator did not complete cleanly in this
+  environment; it is not a fresh end-to-end pass.
+- Both Compose projects verified removal of their containers, networks,
+  volumes, trial images and private directories. No gateway configuration
+  or credentials were modified. Tasks 2.1 and 2.2 are not complete as
+  same-Run acceptance evidence. The next authorized attempt should capture
+  the sanitized worker reason without dumping or rewriting the completion.

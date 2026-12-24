@@ -1,0 +1,11 @@
+# Loaded only by the continuous worker service in the explicit #92 test.
+services:
+  worker:
+    environment:
+      REHEARSAL_LITELLM_PORT: "18392"
+      AUTOFACUM_LITELLM_ENDPOINT: http://127.0.0.1:18392/v1/chat/completions
+      AUTOFACUM_LITELLM_MODEL: factory-coding
+      AUTOFACUM_LITELLM_CREDENTIAL_FILE: /litellm-worker/token
+      AUTOFACUM_LITELLM_PRIVATE_HTTP: "1"
+    volumes:
+      - "${REHEARSAL_ROOT:?}/litellm-worker/token:/litellm-worker/token:ro"
