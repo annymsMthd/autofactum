@@ -74,9 +74,12 @@ const browserRoot = '/ms-playwright';
 const builds = readdirSync(browserRoot).filter(name => /^chromium-[0-9]+$/.test(name));
 assert.equal(builds.length, 1);
 const chrome = `${browserRoot}/${builds[0]}/chrome-linux64/chrome`;
+// The native trial has a tight task ceiling; retain Chromium's multiprocess sandbox.
+const concurrency = process.env.BROWSER_NATIVE === '1'
+  ? ['--renderer-process-limit=2', '--num-raster-threads=2'] : [];
 const child = spawn(chrome, ['--headless=new', '--remote-debugging-pipe', '--no-first-run',
   '--no-default-browser-check', '--disable-background-networking', '--no-proxy-server',
-  '--user-data-dir=/work/chromium', 'about:blank'], {
+  ...concurrency, '--user-data-dir=/work/chromium', 'about:blank'], {
   stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
   env: {PATH: '/usr/bin:/bin', HOME: '/work/home', TMPDIR: '/work', XDG_RUNTIME_DIR: '/work/home'},
 });

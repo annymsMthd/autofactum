@@ -1062,9 +1062,17 @@ actual cgroup and process limits, the private loopback-only network, immutable
 mounts, tmpfs sizes, no new privileges, and Chromium's PID and seccomp
 sandbox attestation. It does not claim an outer Docker-style seccomp filter.
 
-The resource envelope and attach caps above apply. A transient service tracks
-the probe and enforces the 60 s deadline, 5 s stop timeout and
-control-group termination. Mounts live in the disposable namespace; no service
+The resource envelope and attach caps above apply, including the 192-task
+ceiling and 200% CPU quota. The transient service starts the probe with affinity
+to up to two CPUs from the operator's current affinity mask; the isolated probe
+verifies the effective mask before and after rendering. Native Chromium uses
+renderer-process and raster-thread limits without changing its sandbox or
+rendered assertions. The service enforces the 60 s deadline, 5 s stop timeout
+and control-group termination. The native driver has a 45 s watchdog with a 2 s
+kill grace, leaving time for the probe to report whether `pids.events` recorded
+a rejected task. A PID-limit event denies the trial even if the driver exits
+successfully. The probe emits fixed diagnostics, not raw browser logs; if it
+is stopped before it can report, inspect the selected manager's journal. Mounts live in the disposable namespace; no service
 configuration is installed. The same lock serializes Build and native Browser.
 If `native-pending` remains in the private Build preflight directory, verify
 the named service is absent from the recorded manager and its cgroup gone before removing the

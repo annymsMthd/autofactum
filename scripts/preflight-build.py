@@ -494,7 +494,15 @@ def browser_result(output, elapsed, identity):
     return mem, tasks, match[3].decode("ascii"), elapsed, identity
 
 
-def native_service(unit, pending, argv, env, *, system_manager=False):
+def native_cpu_list(allowed):
+    cpus = sorted(allowed)[:2]
+    require(cpus, "native Browser affinity unavailable")
+    if len(cpus) == 2 and cpus[1] == cpus[0] + 1:
+        return f"{cpus[0]}-{cpus[1]}"
+    return ",".join(map(str, cpus))
+
+
+def native_service(unit, pending, argv, env, *, cpu_list, system_manager=False):
     p = BROWSER_TRIAL
     uid = os.getuid()
     slice_path = ("/system.slice" if system_manager else
@@ -520,7 +528,7 @@ def native_service(unit, pending, argv, env, *, system_manager=False):
             "/usr/bin/systemd-run", *manager, "--no-ask-password", "--quiet", "--wait",
             "--pipe", "--collect", f"--slice={slice_path.rsplit('/', 1)[1]}", f"--unit={unit}",
             *identity,
-            "-p", "Type=exec",
+            "-p", "Type=exec", "-p", f"CPUAffinity={cpu_list}",
             "-p", f"CPUQuota={p['cpu_quota_us'] * 100 // p['cpu_period_us']}%",
             "-p", f"CPUQuotaPeriodSec={p['cpu_period_us']}us",
             "-p", f"MemoryMax={p['memory_bytes']}", "-p", f"MemorySwapMax={p['swap_bytes']}",
@@ -557,12 +565,28 @@ def check_native_tools(node, chrome, node_hash):
     require(archive_digest(chrome) == NATIVE_CHROMIUM, "native Chromium distribution drift")
 
 
+def native_browser_result(output, elapsed, identity):
+    diagnostics = {
+        b"native-cgroup-unavailable\n": "missing effective cgroup controllers or telemetry",
+        b"native-affinity-mismatch\n": "effective CPU affinity mismatch",
+        b"native-pids-events-invalid\n": "invalid pids.events telemetry",
+        b"native-pids-exhausted\n": "pids controller rejected a task (pids.events max)",
+        b"native-driver-timeout\n": "driver watchdog expired or driver was killed",
+        b"native-driver-failed\n": "driver did not complete successfully",
+    }
+    if output in diagnostics:
+        raise Denied(f"native Browser rejected: {diagnostics[output]}")
+    return browser_result(output, elapsed, identity)
+
+
 def run_native_browser(root, dist, manifest, node, chrome, node_hash, *, system_manager=False):
     require(sys.platform == "linux" and os.uname().machine == "x86_64" and
             (os.getuid(), os.getgid()) == (1000, 1000),
             "native trial requires the pinned Linux amd64 operator identity (1000:1000)")
     p = {k: v for k, v in BROWSER_TRIAL.items() if k != "image_id"}
-    settings = control_env(p) | {"BUILD_MANIFEST_SHA256": digest(manifest)}
+    cpu_list = native_cpu_list(os.sched_getaffinity(0))
+    settings = control_env(p) | {"BUILD_MANIFEST_SHA256": digest(manifest),
+                                 "NATIVE_CPU_LIST": cpu_list}
     exports = "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in sorted(settings.items()))
     launcher = digest(Path(__file__).read_bytes())
     controls = CONTROLS.read_text()
@@ -571,6 +595,7 @@ def run_native_browser(root, dist, manifest, node, chrome, node_hash, *, system_
     script = controls + exports + native
     identity = digest(canonical_json({"backend": "bubblewrap-native-v1", "trial": p,
                                       "manager": "system" if system_manager else "user",
+                                      "cpuAffinity": cpu_list,
                                       "launcherSha256": launcher, "controls": controls,
                                       "probe": native, "mount": mount,
                                       "driver": driver, "node": node_hash,
@@ -594,15 +619,13 @@ def run_native_browser(root, dist, manifest, node, chrome, node_hash, *, system_
                 str(chrome), unit, "system" if system_manager else "user")
         try:
             output, elapsed = native_service(unit, root / "native-pending", argv, env,
-                                             system_manager=system_manager)
+                                             cpu_list=cpu_list, system_manager=system_manager)
         except Denied as error:
             raise Denied(f"native Browser service rejected: {error}") from None
     require(digest(Path(__file__).read_bytes()) == launcher, "native Browser launcher drift")
     check_native_tools(node, chrome, node_hash)
     verify_browser_input(dist.parent, manifest)
-    require(output != b"native-cgroup-unavailable\n",
-            "native Browser rejected: missing effective cgroup controllers or telemetry")
-    return browser_result(output, elapsed, identity)
+    return native_browser_result(output, elapsed, identity)
 
 
 def acquire_lock(lock):

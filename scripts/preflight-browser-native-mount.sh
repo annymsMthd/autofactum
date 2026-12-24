@@ -1,4 +1,4 @@
-# Entered from the transient user service in a private user/mount namespace.
+# Entered from the transient service in a private user/mount namespace.
 set -euo pipefail
 slot=$1 dist=$2 node=$3 chrome=$4 unit=$5 manager=$6
 read -r membership < /proc/self/cgroup
@@ -8,7 +8,7 @@ case "$manager" in
     *) exit 1 ;;
 esac
 cg=/sys/fs/cgroup${membership#0::}
-for file in cpu.max memory.max memory.swap.max pids.max memory.peak pids.peak memory.events; do
+for file in cpu.max memory.max memory.swap.max pids.max memory.peak pids.peak pids.events memory.events; do
     if [[ ! -r "$cg/$file" ]]; then
         printf 'native-cgroup-unavailable\n'
         exit 0  # diagnostic only; the host rejects this result

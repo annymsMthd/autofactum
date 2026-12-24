@@ -422,6 +422,55 @@ limits
                     with self.assertRaisesRegex(M["Denied"], "previous cleanup"):
                         run_probe(docker, "fixture", pending, INPUTS, SCRIPT, POLICY)
 
+    def test_native_cpu_list_is_bounded_and_canonical(self):
+        cpu_list = M["native_cpu_list"]
+        self.assertEqual(cpu_list({9, 6, 8, 2}), "2,6")
+        self.assertEqual(cpu_list({9, 6, 7}), "6-7")
+        self.assertEqual(cpu_list({9}), "9")
+        with self.assertRaisesRegex(M["Denied"], "affinity unavailable"):
+            cpu_list(set())
+
+    def test_native_diagnostics_fail_closed(self):
+        result = M["native_browser_result"]
+        for marker, message in (
+            ("native-cgroup-unavailable", "missing effective cgroup"),
+            ("native-affinity-mismatch", "effective CPU affinity mismatch"),
+            ("native-pids-events-invalid", "invalid pids.events telemetry"),
+            ("native-pids-exhausted", "pids controller rejected a task"),
+            ("native-driver-timeout", "driver watchdog expired"),
+            ("native-driver-failed", "driver did not complete successfully"),
+        ):
+            with self.subTest(marker=marker), self.assertRaisesRegex(M["Denied"], message):
+                result((marker + "\n").encode(), 1, "fixture")
+        rendered = b"memory_peak=100000000 pids_peak=42\nChrome/145.0.0.0\nbrowser-rendered-v1\n"
+        self.assertEqual(result(rendered, 1, "fixture"),
+                         (100000000, 42, "Chrome/145.0.0.0", 1, "fixture"))
+        with self.assertRaisesRegex(M["Denied"], "rendered Browser probe failed"):
+            result(rendered + b"native-pids-exhausted\n", 1, "fixture")
+
+    def test_native_probe_affinity_and_pid_events(self):
+        # Execute the actual Bash checks without requiring a service or namespace.
+        checks = M["NATIVE_PROBE"].read_text().split('ulimit -Sv "$AS_KIB"', 1)[0]
+        key = "Cpus_allowed_list:"
+        affinity = next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines()
+                        if line.startswith(key))
+        for expected, events, result in (
+            (affinity, "max 0\n", b"pass\n"),
+            ("invalid", "max 0\n", b"native-affinity-mismatch\n"),
+            (affinity, "max 3\n", b"native-pids-exhausted\n"),
+            (affinity, "max bad\n", b"native-pids-events-invalid\n"),
+            (affinity, "unknown 0\n", b"native-pids-events-invalid\n"),
+        ):
+            with self.subTest(affinity=expected, events=events), tempfile.TemporaryDirectory() as tmp:
+                fixture = Path(tmp) / "pids.events"
+                fixture.write_text(events)
+                output = subprocess.check_output((
+                    "/bin/bash", "-euc",
+                    checks + '\nNATIVE_CPU_LIST=$1; native_affinity; native_pid_events "$2"; echo pass',
+                    "fixture", expected, str(fixture),
+                ), timeout=5)
+                self.assertEqual(output, result)
+
     def test_native_service_cleanup_and_no_fallback(self):
         unit = "fixture.service"
         def run(case, tmp):
@@ -449,7 +498,10 @@ limits
                     self.assertIn(f"--uid={os.getuid()}", argv)
                     self.assertIn(f"--gid={os.getgid()}", argv)
                 self.assertIn("KillMode=control-group", argv)
-                self.assertIn("MemorySwapMax=0", argv)
+                for setting in ("MemorySwapMax=0", "CPUAffinity=2,6", "CPUQuota=200%",
+                                "CPUQuotaPeriodSec=100000us", "TasksMax=192", "RuntimeMaxSec=60",
+                                "NoNewPrivileges=yes"):
+                    self.assertIn(setting, argv)
                 self.assertEqual((seconds, limit), (72, 4096))
                 launches.append(argv)
                 active = case in ("timeout", "cleanup")
@@ -462,10 +514,11 @@ limits
             fn = M["native_service"]
             with patch.dict(fn.__globals__, {"command": fake_command}), patch.object(Path, "exists", exists):
                 if case == "ok":
-                    self.assertEqual(fn(unit, pending, ("/fixture",), {})[0], b"synthetic result")
+                    self.assertEqual(fn(unit, pending, ("/fixture",), {}, cpu_list="2,6")[0], b"synthetic result")
                 else:
                     with self.assertRaises(M["Denied"]):
-                        fn(unit, pending, ("/fixture",), {}, system_manager=manager == "--system")
+                        fn(unit, pending, ("/fixture",), {}, cpu_list="2,6",
+                           system_manager=manager == "--system")
                 self.assertEqual(len(launches), int(case != "pending"))
                 self.assertEqual(active, case == "cleanup")
                 self.assertEqual(pending.exists(), case in ("cleanup", "pending"))

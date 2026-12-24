@@ -35,15 +35,58 @@ native_controls() {
     check "$(ulimit -Sc):$(ulimit -Hc)" '0:0'
 }
 
+native_reject() {
+    printf '%s\n' "$1"
+    exit 0  # diagnostic only; the host rejects this result
+}
+
+native_affinity() {
+    local key value
+    while read -r key value; do
+        if [[ "$key" == Cpus_allowed_list: && "$value" == "$NATIVE_CPU_LIST" ]]; then
+            return
+        fi
+    done < /proc/self/status
+    native_reject native-affinity-mismatch
+}
+
+native_pid_events() {
+    # Bash builtins only: the cgroup may not have room for another process.
+    local key count
+    while read -r key count; do
+        if [[ "$key" == max ]]; then
+            case "$count" in
+                0) return ;;
+                *) [[ "$count" =~ ^[1-9][0-9]*$ ]] && native_reject native-pids-exhausted ;;
+            esac
+        fi
+    done 2>/dev/null < "$1"
+    native_reject native-pids-events-invalid
+}
+
 ulimit -Sv "$AS_KIB"
 ulimit -Hv "$AS_KIB"
+native_affinity
 native_controls
+native_pid_events /sys/fs/cgroup/pids.events
 mkdir -m 700 /work/home
 export HOME=/work/home TMPDIR=/work
 BUILD_MANIFEST=$(cat /manifest.json; printf .)
 export BUILD_MANIFEST="${BUILD_MANIFEST%.}"
 export BUILD_MANIFEST_SHA256
-/node /driver.mjs > /work/driver.log 2>&1
+# Finish early enough to diagnose a stalled driver before systemd's 60 s deadline.
+status=0
+# Suppress Bash's own signal notice as well as the driver's output.
+{
+    BROWSER_NATIVE=1 /usr/bin/timeout --kill-after=2s 45s /node /driver.mjs > /work/driver.log 2>&1 || status=$?
+} 2>/dev/null
+native_pid_events /sys/fs/cgroup/pids.events
+case "$status" in
+    0) ;;
+    124|137) native_reject native-driver-timeout ;;
+    *) native_reject native-driver-failed ;;
+esac
+native_affinity
 native_controls
 awk '
     /^oom / { n++; if ($2 != 0) exit 1 }
