@@ -1,5 +1,7 @@
 """Offline negative fixtures for the Build v1 enforcement-only probe."""
+import base64
 import copy
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -99,6 +101,100 @@ limits
         ]:
             with self.assertRaisesRegex(M["Denied"], error):
                 M["command"]([sys.executable, "-c", code], seconds, limit, {})
+
+    def test_snapshot_is_exact_and_excludes_git_and_install_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            M["snapshot"](root)
+            lock = root / "package-lock.json"
+            self.assertEqual(hashlib.sha256(lock.read_bytes()).hexdigest(),
+                             POLICY["trial_lockfile_sha256"])
+            self.assertEqual(sum(p.is_file() for p in root.rglob("*")), 24)
+            self.assertRegex(M["archive_digest"](root), r"^[a-f0-9]{64}$")
+            for name in (".git", "node_modules", "dist"):
+                self.assertFalse((root / name).exists())
+
+    def test_cache_only_contains_verified_lockfile_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seed, dest = Path(tmp) / "seed", Path(tmp) / "dest"
+            seed.mkdir()
+            dest.mkdir()
+
+            def entry(data):
+                digest = hashlib.sha512(data).digest()
+                h = digest.hex()
+                return ("sha512-" + base64.b64encode(digest).decode(),
+                        Path("content-v2", "sha512", h[:2], h[2:4], h[4:]))
+
+            good, rel = entry(b"test dependency")
+            optional, _ = entry(b"unused platform dependency")
+            lock = json.dumps({"packages": {"": {}, "node_modules/test": {"integrity": good},
+                "node_modules/optional": {"integrity": optional, "optional": True}}}).encode()
+            p = {**POLICY, "trial_lockfile_sha256": hashlib.sha256(lock).hexdigest()}
+            copy_cache = M["scoped_cache"]
+            (seed / "registry-auth-not-for-the-container").write_text("synthetic secret")
+            with self.assertRaisesRegex(M["Denied"], "lockfile drift"):
+                copy_cache(lock + b" ", seed, dest, p)
+            with self.assertRaisesRegex(M["Denied"], "required offline dependency missing"):
+                copy_cache(lock, seed, dest, p)
+            origin = seed / rel
+            origin.parent.mkdir(parents=True)
+            origin.write_bytes(b"corrupt")
+            with self.assertRaisesRegex(M["Denied"], "offline dependency digest mismatch"):
+                copy_cache(lock, seed, dest, p)
+            origin.unlink()
+            origin.symlink_to(seed / "registry-auth-not-for-the-container")
+            with self.assertRaisesRegex(M["Denied"], "unsafe cache path"):
+                copy_cache(lock, seed, dest, p)
+            origin.unlink()
+            origin.write_bytes(b"test dependency")
+            copy_cache(lock, seed, dest, p)
+            self.assertEqual([f.relative_to(dest) for f in dest.rglob("*") if f.is_file()], [rel])
+            self.assertEqual((dest / rel).read_bytes(), b"test dependency")
+
+    def test_frontend_trial_requires_metrics_and_confirmed_cleanup(self):
+        script = M["probe_script"](True)
+        trial = {"SOURCE_HASH": "1" * 64, "CACHE_HASH": "2" * 64,
+                 "LOCK_HASH": POLICY["trial_lockfile_sha256"],
+                 "CAPTURE_BYTES": POLICY["trial_capture_limit_bytes"]}
+        expected = b"memory_peak=571129856 pids_peak=45 cpu_throttled=34\n" + M["MARKER"]
+        for case in ("ok", "marker_only", "too_many_tasks", "failed_step", "leftover"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                pending = Path(tmp) / "pending"
+                calls = []
+
+                def docker(verb, *args, **kwargs):
+                    calls.append(verb)
+                    if verb == "ps":
+                        return b"leftover" if case == "leftover" and "rm" in calls else b""
+                    if verb == "create":
+                        self.assertIn("SOURCE_HASH=" + trial["SOURCE_HASH"], args)
+                        self.assertIn("CACHE_HASH=" + trial["CACHE_HASH"], args)
+                        return IDENT.encode()
+                    if verb == "inspect":
+                        i = docker_info(M["create_args"](POLICY, "fixture", INPUTS, script, trial))
+                        i["State"] = {"Status": "exited" if "start" in calls else "created",
+                                      "ExitCode": 0, "OOMKilled": False, "Pid": 0}
+                        return json.dumps([i]).encode()
+                    if verb == "start":
+                        if case == "failed_step":
+                            raise M["Denied"]("command failed")
+                        if case == "marker_only":
+                            return M["MARKER"]
+                        if case == "too_many_tasks":
+                            return expected.replace(b"pids_peak=45", b"pids_peak=97")
+                        return expected
+                    return b""
+
+                def run():
+                    return M["run_probe"](docker, "fixture", pending, INPUTS, script, POLICY, trial)
+                if case == "ok":
+                    self.assertEqual(run()[:3], (571129856, 45, 34))
+                else:
+                    with self.assertRaises(M["Denied"]):
+                        run()
+                self.assertIn("rm", calls)
+                self.assertEqual(pending.exists(), case == "leftover")
 
     def test_cleanup_and_drift(self):
         for case in ("ok", "timeout", "output", "isolation", "drift", "after_drift", "oom", "cleanup",

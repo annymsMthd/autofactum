@@ -806,8 +806,8 @@ remain outstanding.
 
 ### Offline Build v1 control probe (#90 enforcement)
 
-This operator-only probe runs fixed diagnostic code, not the frontend suite or
-candidate input. It does not listen for requests, issue receipts, or enable a
+By default this operator-only probe runs fixed diagnostic code. With a local
+cache seed it can also run the exact pinned frontend trial below. It does not listen for requests, issue receipts, or enable a
 profile. Use a disposable Linux cgroup-v2 environment with the exact trial
 image already present in the local Docker daemon. The operator needs existing
 daemon access; do not change host privileges or grant that access to a task.
@@ -852,9 +852,72 @@ removing a leftover container, confirm its absence,
 then remove the marker with no probe active. Do not remove a container of
 unknown provenance or use this procedure on live state.
 
-Passing is evidence for this fixture on this host only. The probe does not
-establish effective resource limits under a full frontend build, verify an
-immutable candidate copy and lockfile-scoped dependency cache, reconcile the
-trial with Node 22 CI, or exercise a rendered browser with its sandbox intact.
-Build and Browser remain denied, Lightweight remains unchanged, and live
-intake stays off.
+### Offline exact frontend trial (#90)
+
+Use the same disposable tool distribution copy and preloaded image as above.
+Supply the parent of a trusted local npm `content-v2` cache (no online
+provisioning is performed by the probe):
+
+```sh
+python3 scripts/preflight-build.py "$d" --cache-seed /path/to/local/content-v2-parent
+```
+
+This runs only the frontend tree
+`ae85b944310098ebf7fc47397926c491c1ebe3d6` from commit
+`363cf792425939954cd24e9c0a50b1823045a430`. It reads Git objects, not the
+worktree or index, and mounts a private read-only copy without Git metadata.
+The probe rejects lockfile drift and copies only SHA-512-verified objects
+named by that lockfile into a fresh read-only cache. Missing required objects
+fail before launch; absent optional platform objects are left for the
+pinned npm install and suite to validate. npm gets no registry config,
+cache index, host home, credentials or network. The original cache is not
+mounted. Supply a trusted, stable seed; never take one from candidate input.
+
+The runner hashes the read-only snapshot and scoped cache before and after
+execution. Only the disposable working copy, package installation, logs
+and outputs are writable. It runs clean offline `npm ci`, then the same
+format, lint, typecheck, test and build scripts as CI. It checks the working
+copy against the snapshot before execution and rechecks tracked file bytes
+and modes afterward. This is a trial of one trusted tree, not an interface
+for untrusted jobs; a writable workspace is not a guarantee against
+transient edits by scripts. Per-step diagnostics are bounded in scratch
+and are not relayed. No build artifact is exported. Only a bounded resource
+summary is returned, and only after effective checks, clean exit, descendant
+termination, and container deletion. The host deletes the private source
+and cache copies.
+
+CI uses the Node 22 line (not an exact patch pin). To compare the locally
+pinned Node 22.22.0 / npm 10.9.4 distribution under **the same** image and
+limits, replace `"$d"` with a fresh fixture copy of that distribution and
+add `--compare-node22`. This is a separate compatibility trial, not a
+change to Build v1 or CI; CI itself uses a different environment and npm
+invocation.
+
+Local reproduction reused `/tmp/autofactum-profile80.wj3dTC/lock-cache`
+(274 verified distinct objects, 42,001,624 bytes; 27 absent optional objects).
+The deterministic source and cache tar digests were respectively
+`585687e967d682cdca7afd7955a2027b27d9b814f5b770f8b36748aa238ad100` and
+`8df6fa8c48f4ca72f502e811b80108cf9ab2e09e91dbe842b721a1221e7020b5`.
+Node 24.24.0 / npm 11.21.3 passed all six steps: 19.1 s attach time,
+538,619,904 bytes peak memory, 47 peak tasks, 190 throttled periods,
+zero OOM events, and confirmed container cleanup. The earlier trial's
+571,129,856 bytes / 45 tasks were from the original driver, not this rerun.
+Using the Node 22 distribution without the explicit comparison switch
+failed the Node 24 pin. With `--compare-node22`, default Node 22 passed
+install, formatting, lint and typecheck, then Vitest failed with
+`WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance`.
+It did not reach the build step or produce passing evidence. In a separate
+trial, adding `--node22-inline-wasm-checks` to `--compare-node22` passed
+all six steps: 21.6 s attach time, 507,985,920 bytes peak memory, 47 peak
+tasks, 214 throttled periods, zero OOM events, and confirmed cleanup.
+That switch sets `NODE_OPTIONS=--disable-wasm-trap-handler`, which makes V8
+emit inline Wasm bounds checks rather than use trap-handler-based checks.
+It does not change the sandbox limits, Build v1 pins, or CI. This shows
+Node 22 is feasible with a reviewed runtime configuration; it is not a
+pass for stock CI's runtime settings.
+
+Passing is evidence for this exact tree and fixture only. No scheduler,
+runner profile, receipt, deployment, or approval is changed. A rendered
+browser interaction with the browser sandbox intact and the live #80
+canary remain outstanding. Build and Browser remain denied, Lightweight
+remains unchanged, and live intake stays off.

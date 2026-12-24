@@ -51,8 +51,12 @@ isolation() {
         test ! -e "$path" && test ! -L "$path" || return 1
     done
     test -z "${AUTOFACUM_PREFLIGHT_HOST_SENTINEL+x}"
-    check "$(cat /source/fixture)" source
-    check "$(cat /cache/fixture)" cache
+    if declare -F suite_inputs >/dev/null; then
+        suite_inputs
+    else
+        check "$(cat /source/fixture)" source
+        check "$(cat /cache/fixture)" cache
+    fi
 }
 toolchain() {
     check "$(sha256sum /tool/bin/node | cut -d ' ' -f1)" "$NODE_HASH"
@@ -73,6 +77,9 @@ printf fixture >/work/disposable
 for path in /tool /source /cache; do
     if (printf fixture >"$path/.preflight-must-not-write") 2>/dev/null; then exit 1; fi
 done
+if declare -F frontend_suite >/dev/null; then
+    frontend_suite
+fi
 # Exercise namespace cleanup with a descendant still holding scratch open.
 bash -c 'exec 3</work/disposable; : >/work/descendant-ready; exec sleep infinity' &
 descendant=$!
@@ -87,4 +94,7 @@ awk '
     /^oom_kill / { n++; if ($2 != 0) exit 1 }
     END { if (n != 2) exit 1 }
 ' /sys/fs/cgroup/memory.events
+if declare -F suite_metrics >/dev/null; then
+    suite_metrics
+fi
 printf 'build-preflight-v1\n'

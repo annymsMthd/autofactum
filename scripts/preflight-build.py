@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Operator-only, offline Build v1 control probe; never runs candidate code."""
+"""Operator-only, offline Build v1 control probe; fixed diagnostics or an exact frontend trial."""
 import argparse
+import base64
+import binascii
 import fcntl
 import hashlib
 import json
@@ -17,6 +19,16 @@ import time
 HERE = Path(__file__).resolve().parent
 POLICY = HERE.parent / "crates/script-runner/src/build-profile-v1.json"
 PROBE = HERE / "preflight-build-probe.sh"
+SUITE = HERE / "preflight-build-suite.sh"
+TRIAL_COMMIT = "363cf792425939954cd24e9c0a50b1823045a430"
+TRIAL_TREE = "ae85b944310098ebf7fc47397926c491c1ebe3d6"
+NODE22 = {
+    "NODE_VERSION": "22.22.0",
+    "NPM_VERSION": "10.9.4",
+    "NODE_HASH": "1bec56ef7cfa9a76f3e0b7c0a87f220eb73f23102b9c0b4c7529a3f7c3ce7c31",
+    "DIST_HASH": "255e042b3f2748ea16bbdfb6266e8642b64b4263413b20b40b936a4702e96dab",
+}
+ARCHIVE_ARGS = ("--sort=name", "--mtime=@0", "--owner=0", "--group=0", "--numeric-owner")
 POLICY_HASH = "d53624db8fba1f1c7b345f96a63a84f4ac7a44e3a291ecf7916ca1b3d4604796"
 MARKER = b"build-preflight-v1\n"
 DOCKER = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
@@ -82,6 +94,90 @@ def settings(p):
     }
 
 
+def snapshot(source):
+    """Materialize Git objects, not the index, working tree, filters or export attributes."""
+    def git(*args, limit=1024 * 1024):
+        return command(("/usr/bin/git", "--no-replace-objects",
+                        "-C", str(HERE.parent), *args), SETUP_TIMEOUT, limit,
+                       {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
+                        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_LAZY_FETCH": "1",
+                        "GIT_ALLOW_PROTOCOL": ""})
+
+    require(git("rev-parse", f"{TRIAL_COMMIT}:frontend").strip() == TRIAL_TREE.encode(),
+            "pinned frontend tree unavailable")
+    entries = git("ls-tree", "-rz", TRIAL_TREE).split(b"\0")
+    require(entries.pop() == b"" and 0 < len(entries) <= 4096, "invalid frontend tree")
+    total = 0
+    for entry in entries:
+        meta, name = entry.decode().split("\t", 1)
+        mode, kind, blob = meta.split()
+        require(kind == "blob" and mode in ("100644", "100755")
+                and re.fullmatch(r"[0-9a-f]{40}", blob), "unsupported frontend entry")
+        require(all(re.fullmatch(r"[a-zA-Z0-9_.-]+", part) and
+                    part not in (".", "..", ".git", "node_modules", "dist", ".npmrc")
+                    for part in name.split("/")), "unsupported frontend path")
+        path = source / name
+        data = git("cat-file", "blob", blob)
+        require(hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest() == blob,
+                "frontend blob mismatch")
+        total += len(data)
+        require(total <= 16 * 1024 * 1024, "oversized frontend tree")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as file:
+            file.write(data)
+        path.chmod(0o755 if mode == "100755" else 0o644)
+
+
+def scoped_cache(lock, seed, dest, p):
+    """Copy only content-addressed lockfile entries, not indexes, configs or logs."""
+    require(hashlib.sha256(lock).hexdigest() == p["trial_lockfile_sha256"], "lockfile drift")
+    require(seed.is_dir() and not seed.is_symlink(), "missing cache seed")
+    entries = {}
+    for name, entry in json.loads(lock)["packages"].items():
+        if not name:
+            continue
+        integrity = entry.get("integrity", "")
+        require(integrity.startswith("sha512-"), "unsupported cache integrity")
+        digest = base64.b64decode(integrity[7:], validate=True)
+        require(len(digest) == 64, "invalid cache integrity")
+        entries[digest] = entries.get(digest, True) and entry.get("optional") is True
+    total = 0
+    for digest, optional in sorted(entries.items()):
+        value = digest.hex()
+        rel = Path("content-v2", "sha512", value[:2], value[2:4], value[4:])
+        origin = seed / rel
+        require(not origin.is_symlink() and origin.resolve().is_relative_to(seed.resolve()),
+                "unsafe cache path")
+        if optional and not origin.exists():
+            continue  # npm decides which optional packages its platform actually needs.
+        require(origin.is_file(), "required offline dependency missing")
+        with origin.open("rb") as file:
+            data = file.read(64 * 1024 * 1024 + 1)
+        total += len(data)
+        require(len(data) <= 64 * 1024 * 1024 and total <= 128 * 1024 * 1024,
+                "oversized cache fixture")
+        require(hashlib.sha512(data).digest() == digest, "offline dependency digest mismatch")
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.chmod(0o644)
+
+
+def archive_digest(path):
+    with tempfile.TemporaryFile() as tar:
+        subprocess.run(("/usr/bin/tar", *ARCHIVE_ARGS, "-C", str(path), "-cf", "-", "."),
+                       stdout=tar, stderr=subprocess.DEVNULL, check=True, timeout=SETUP_TIMEOUT)
+        tar.seek(0)
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: tar.read(65536), b""):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+
+def probe_script(suite):
+    return (SUITE.read_text() + "\n" if suite else "") + PROBE.read_text()
+
+
 def expected(p, inputs):
     return {
         "NetworkMode": "none", "PidMode": "", "IpcMode": "private",
@@ -106,7 +202,7 @@ def expected(p, inputs):
     }
 
 
-def create_args(p, name, inputs, script):
+def create_args(p, name, inputs, script, trial=None):
     e = expected(p, inputs)
     args = ["create", "--name", name, "--pull", "never", "--network", e["NetworkMode"],
             "--restart", "no", "--ipc", e["IpcMode"], "--cgroupns", e["CgroupnsMode"], "--read-only",
@@ -124,7 +220,7 @@ def create_args(p, name, inputs, script):
     for u in e["Ulimits"]:
         args += ["--ulimit", f"{u['Name']}={u['Soft']}:{u['Hard']}"]
     return args + [p["image_id"], "-i", "PATH=/usr/bin:/bin"] + [
-        f"{k}={v}" for k, v in settings(p).items()
+        f"{k}={v}" for k, v in (settings(p) | (trial or {})).items()
     ] + ["/usr/bin/timeout", "-k", str(p["inner_kill_grace_seconds"]),
          str(p["inner_deadline_seconds"]), "/bin/bash", "-c", script]
 
@@ -159,13 +255,13 @@ def verify_container(info, p, ident, inputs, args):
     require({m.get("Destination") for m in mounts} == inputs.keys(), "missing bind")
 
 
-def run_probe(docker, name, pending, inspect_inputs, script, p):
+def run_probe(docker, name, pending, inspect_inputs, script, p, trial=None):
     require(not pending.exists(), "previous cleanup unconfirmed; inspect disposable container first")
     # Name is deterministic under an exclusive lock. Never remove a pre-existing
     # container or an unknown create result; quarantine uncertain setup instead.
     require(not docker("ps", "-aq", "--no-trunc", "--filter", f"name=^/{name}$").strip(),
             "pre-existing disposable container")
-    args = create_args(p, name, inspect_inputs, script)
+    args = create_args(p, name, inspect_inputs, script, trial)
     pending.touch(mode=0o600, exist_ok=False)
     ident = docker(*args).decode("ascii").strip()
     require(re.fullmatch("[a-f0-9]{64}", ident), "unconfirmed create")
@@ -177,19 +273,30 @@ def run_probe(docker, name, pending, inspect_inputs, script, p):
             return info["State"]
 
         require(inspect().get("Status") == "created", "container already started")
-        require(policy() == p and PROBE.read_text() == script, "policy/probe drift")
-        require(docker("start", "--attach", ident, seconds=p["outer_deadline_seconds"],
-                       limit=p["trial_capture_limit_bytes"]) == MARKER, "effective probe failed")
+        require(policy() == p and probe_script(trial is not None) == script, "policy/probe drift")
+        started = time.monotonic()
+        output = docker("start", "--attach", ident, seconds=p["outer_deadline_seconds"],
+                        limit=p["trial_capture_limit_bytes"])
+        elapsed = time.monotonic() - started
+        match = re.fullmatch(rb"memory_peak=([1-9][0-9]*) pids_peak=([1-9][0-9]*) "
+                             rb"cpu_throttled=([0-9]+)\n" + MARKER, output) if trial else None
+        if trial:
+            require(match is not None, "effective frontend suite failed")
+            mem, tasks, _ = map(int, match.groups())
+            require(mem <= p["memory_bytes"] and tasks <= p["pids"], "inconsistent resource peaks")
+        else:
+            require(output == MARKER, "effective probe failed")
         state = inspect()
         require(state.get("Status") == "exited" and state.get("ExitCode") == 0
                 and state.get("OOMKilled") is False and state.get("Pid") == 0, "unclean probe exit")
-        require(policy() == p and PROBE.read_text() == script, "policy/probe drift")
+        require(policy() == p and probe_script(trial is not None) == script, "policy/probe drift")
     finally:
         docker("rm", "--force", ident, seconds=p["outer_kill_grace_seconds"])
         require(not docker("ps", "-aq", "--no-trunc", "--filter", f"id={ident}").strip()
                 and not docker("ps", "-aq", "--no-trunc", "--filter", f"name=^/{name}$").strip(),
                 "cleanup unconfirmed")
         pending.unlink()
+    return (*map(int, match.groups()), elapsed) if trial else None
 
 
 def acquire_lock(lock):
@@ -203,8 +310,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("node_distribution", type=Path,
                         help="operator-controlled disposable copy of the pinned trial distribution")
+    parser.add_argument("--cache-seed", type=Path,
+                        help="run the pinned frontend suite using this local content-v2 parent")
+    parser.add_argument("--compare-node22", action="store_true",
+                        help="separate Node 22 feasibility trial under the same controls")
+    parser.add_argument("--node22-inline-wasm-checks", action="store_true",
+                        help="compare using Node 22 inline WebAssembly bounds checks")
     args = parser.parse_args()
-    p, script = policy(), PROBE.read_text()
+    require(not args.node22_inline_wasm_checks or args.compare_node22,
+            "inline Wasm comparison requires --compare-node22")
+    suite = args.cache_seed is not None
+    require(suite or not args.compare_node22, "Node 22 comparison requires a cache seed")
+    p, script = policy(), probe_script(suite)
     tool = args.node_distribution.resolve(strict=True)
     require(tool.is_dir() and tool.parent == Path("/tmp") and tool.stat().st_uid == os.getuid()
             and re.fullmatch(r"autofactum-build-tool-fixture[.][a-zA-Z0-9]+", tool.name),
@@ -226,15 +343,37 @@ def main():
         inputs = {"/tool": tool, "/source": scratch / "source", "/cache": scratch / "cache"}
         for guest in ("/source", "/cache"):
             inputs[guest].mkdir(mode=0o755)
-            (inputs[guest] / "fixture").write_text(guest[1:] + "\n")
-        run_probe(docker, root.name, root / "pending", inputs, script, p)
-    print("Build v1 disposable control probe passed; Build and Browser remain unavailable")
+            if not suite:
+                (inputs[guest] / "fixture").write_text(guest[1:] + "\n")
+        trial = None
+        if suite:
+            source, cache = inputs["/source"], inputs["/cache"]
+            snapshot(source)
+            scoped_cache((source / "package-lock.json").read_bytes(), args.cache_seed, cache, p)
+            trial = {
+                "SOURCE_HASH": archive_digest(source), "CACHE_HASH": archive_digest(cache),
+                "LOCK_HASH": p["trial_lockfile_sha256"], "CAPTURE_BYTES": p["trial_capture_limit_bytes"],
+            } | (NODE22 if args.compare_node22 else {})
+            if args.node22_inline_wasm_checks:
+                trial["NODE_OPTIONS"] = "--disable-wasm-trap-handler"
+        result = run_probe(docker, root.name, root / "pending", inputs, script, p, trial)
+    if result:
+        mem, tasks, throttled, elapsed = result
+        version = "Node 22 compatibility-only" if args.compare_node22 else "Build v1 Node 24"
+        if args.node22_inline_wasm_checks:
+            version += " (inline Wasm bounds checks)"
+        print(f"{version} frontend suite passed; commit={TRIAL_COMMIT} tree={TRIAL_TREE} "
+              f"lock={trial['LOCK_HASH']} source={trial['SOURCE_HASH']} cache={trial['CACHE_HASH']} "
+              f"memory_peak={mem} pids_peak={tasks} cpu_throttled={throttled} seconds={elapsed:.1f}")
+    else:
+        print("Build v1 disposable control probe passed")
+    print("Build and Browser remain unavailable")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (Denied, OSError, ValueError, KeyError, TypeError) as error:
+    except (Denied, OSError, ValueError, KeyError, TypeError, binascii.Error, subprocess.SubprocessError) as error:
         print("preflight denied: " + (str(error) if isinstance(error, Denied)
                                      else type(error).__name__), file=sys.stderr)
         sys.exit(1)
