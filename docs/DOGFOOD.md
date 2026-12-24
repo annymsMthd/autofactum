@@ -31,6 +31,15 @@ Factory Floor lineage connects an output to the run and workflow steps that prod
 
 Manual approval applies only to the exact digest in that lineage. Pull-request approval applies only to the persisted expected head SHA; a review on an older head does not satisfy the gate. A regenerated, edited, or replaced output requires a new review. Approval must not be transferred using a mutable name, inferred from an earlier run, or supplied by issue or workflow content.
 
+## Standard Discord-gated issue-to-PR path
+
+1. Autofactum creates the pull request before requesting approval and records its repository, pull-request number, and exact head SHA.
+2. Autofactum sends a Discord approval request bound to those exact values. Only an eligible trusted human's decision on the tracked message can satisfy the gate.
+3. Approval resumes the run for that bound subject; it does not merge the pull request or authorize a different head.
+4. The separate `github.merge` executor waits for every check named by the workflow to succeed, revalidates the approved exact head, and submits the merge using the separately configured merge GitHub App identity.
+
+A changed head or a missing, pending, or unsuccessful named check prevents the merge. The prior Discord decision cannot be reused for a changed head; the corrected action must receive a new bound decision.
+
 ## Recover after interruption
 
 Runs are recovered from their persisted Factory Floor state. After a restart or interruption:
