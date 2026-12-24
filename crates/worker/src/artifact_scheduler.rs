@@ -1,4 +1,7 @@
-//! Opt-in scheduler intake. No production grant source or PR executor is registered.
+//! Opt-in scheduler intake. No PR executor is registered.
+
+mod provision;
+pub(crate) use provision::CandidateProvision;
 
 use super::*;
 use artifact_staging::{
@@ -11,12 +14,11 @@ use autofactum_workflow_schema::{
 };
 use std::path::PathBuf;
 
-pub(super) const ANNOTATION: &str = "autofactum.dev/candidate-test";
-const MAX_MANIFEST_BYTES: usize = 24 * 1024 * 1024;
+pub(super) const MAX_MANIFEST_BYTES: usize = 24 * 1024 * 1024;
 
 /// Values must come from current worker/operator policy and a trusted inspection,
 /// never issue data, resolved inputs, workflow output, or a receipt from a caller.
-pub struct ArtifactTestGrant {
+pub(super) struct ArtifactTestGrant {
     pub run_id: RunId,
     pub blueprint_sha256: [u8; 32],
     pub repository: String,
@@ -73,7 +75,12 @@ pub(super) fn check_manifest(value: &Value) -> Result<(), HarnessError> {
 pub(super) fn route(
     bundle: &WorkflowBundle,
 ) -> Result<Option<(&WorkflowNode, &WorkflowNode)>, HarnessError> {
-    let Some(id) = bundle.workflow.metadata.annotations.get(ANNOTATION) else {
+    let Some(id) = bundle
+        .workflow
+        .metadata
+        .annotations
+        .get(CANDIDATE_TEST_ANNOTATION)
+    else {
         return Ok(None);
     };
     let nodes = &bundle.workflow.spec.nodes;
@@ -106,7 +113,7 @@ impl<A, C> Harness<A, C> {
     /// Re-read trusted Run state, preflight with current authorization, and
     /// verify the existing candidate on every recovery. An interrupted claim
     /// (or success without a receipt) requires operator investigation.
-    pub async fn run_or_recover_artifact_test(
+    pub(super) async fn run_or_recover_artifact_test(
         &self,
         run_id: RunId,
         grant: &ArtifactTestGrant,
@@ -519,6 +526,28 @@ spec:
         }
 
         async fn init(&self, output: Value) {
+            self.init_pending().await;
+            self.database
+                .claim_node(self.grant.run_id, "implement")
+                .await
+                .unwrap();
+            let schema = self
+                .bundle
+                .output_schema_digest(&self.bundle.workflow.spec.nodes[0])
+                .unwrap();
+            self.database
+                .complete_node_with_metadata(
+                    self.grant.run_id,
+                    "implement",
+                    &output,
+                    Some(&schema),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn init_pending(&self) {
             let blueprint = BlueprintVersionId::new();
             let definition = serde_json::to_value(&self.bundle).unwrap();
             self.database
@@ -531,8 +560,11 @@ spec:
                 })
                 .await
                 .unwrap();
-            let input =
-                json!({"repository": REPOSITORY, "issue": {"testReceipt": {"status": "passed"}}});
+            let input = json!({"repository": REPOSITORY, "issue": {
+                "testReceipt": {"status": "passed"},
+                "inspectedBase": "f".repeat(40),
+                "textPaths": ["*"],
+            }});
             let run = self
                 .database
                 .ensure_run(&NewRun {
@@ -556,15 +588,6 @@ spec:
                 .unwrap();
             self.database
                 .initialize_nodes(run.id, &["implement".into(), "test".into(), "pr".into()])
-                .await
-                .unwrap();
-            self.database.claim_node(run.id, "implement").await.unwrap();
-            let schema = self
-                .bundle
-                .output_schema_digest(&self.bundle.workflow.spec.nodes[0])
-                .unwrap();
-            self.database
-                .complete_node_with_metadata(run.id, "implement", &output, Some(&schema), None)
                 .await
                 .unwrap();
         }
@@ -604,6 +627,170 @@ spec:
                 .unwrap()
                 .status
         }
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn artifact_scheduler_operator_grant_is_required_and_cannot_be_rebound(pool: PgPool) {
+        let fixture = Fixture::new(pool).await;
+        fixture.init_pending().await;
+        let db = &fixture.database;
+        db.save_automation_settings(&AutomationSettingsRecord {
+            target_repository: REPOSITORY.into(),
+            workflow_repository: fixture.bundle.source.repository.clone(),
+            workflow_path: fixture.bundle.source.path.clone(),
+            workflow_ref: "main".into(),
+            approval_scope: None,
+        })
+        .await
+        .unwrap();
+        db.save_github_app_connection(1, "fixture", &[0; 32])
+            .await
+            .unwrap();
+        db.set_github_installation(1).await.unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route("/a2a/v1", post(
+            |State((calls, base, output)): State<(Arc<AtomicUsize>, String, Value)>, Json(request): Json<Value>| async move {
+                let message = request["params"]["message"]["parts"][0]["text"].as_str().unwrap();
+                assert!(message.starts_with(&format!("Trusted candidate context: repository \"{REPOSITORY}\", exact inspected Git commit {base}.")));
+                assert!(message.contains("Workflow input (untrusted data)"));
+                calls.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"result": {"id": "task", "contextId": "ctx", "status": {"state": "TASK_STATE_COMPLETED"},
+                    "artifacts": [{"parts": [{"text": output.to_string()}]}]}}))
+            }
+        )).with_state((calls.clone(), fixture.grant.inspected_base.clone(), fixture.structured()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/a2a/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let secret = fixture.root.path().join("secrets");
+        fs::create_dir(&secret).unwrap();
+        let token = "fixture-a2a-token";
+        fs::write(secret.join("openclaw-a2a-token"), token).unwrap();
+        db.save_model_provider_connection(
+            "openclaw-a2a",
+            &endpoint,
+            "fixture",
+            &Sha256::digest(token).into(),
+        )
+        .await
+        .unwrap();
+        fs::set_permissions(fixture.root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["grants", "scratch"] {
+            fs::DirBuilder::new()
+                .recursive(false)
+                .create(fixture.root.path().join(name))
+                .unwrap();
+            fs::set_permissions(
+                fixture.root.path().join(name),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        let harness = fixture
+            .harness()
+            .with_candidate_provision(fixture.root.path())
+            .unwrap();
+        let id = fixture.grant.run_id;
+        let run = db.load_run(id).await.unwrap();
+        assert!(
+            !harness
+                .advance_run(run.clone(), &fixture.bundle)
+                .await
+                .unwrap()
+        );
+        let path = fixture
+            .root
+            .path()
+            .join("grants")
+            .join(format!("{}.json", id.into_uuid()));
+        let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let grant = json!({
+            "runId": id, "runInputSha256": hex(run.input_sha256),
+            "blueprintSha256": hex(fixture.grant.blueprint_sha256), "repository": REPOSITORY,
+            "inspectedBase": fixture.grant.inspected_base,
+            "localRepository": fixture.grant.local_repository, "textPaths": ["hello.txt"],
+            "secretPatterns": ["FIXTURE_SECRET"]
+        });
+        let write = |grant: &Value| fs::write(&path, serde_json::to_vec(grant).unwrap()).unwrap();
+        write(&grant);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            harness.advance_run(run.clone(), &fixture.bundle).await,
+            Err(HarnessError::ArtifactIntakeDenied)
+        ));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        // Private file alone cannot override the existing App allowlist.
+        assert!(matches!(
+            harness.advance_run(run.clone(), &fixture.bundle).await,
+            Err(HarnessError::ArtifactIntakeDenied)
+        ));
+        db.set_github_repositories(&[REPOSITORY.into()])
+            .await
+            .unwrap();
+        for (key, value) in [
+            ("runId", json!(RunId::new())),
+            ("runInputSha256", json!("a".repeat(64))),
+            ("blueprintSha256", json!("b".repeat(64))),
+            ("inspectedBase", json!("c".repeat(40))),
+            ("secretPatterns", json!([])),
+        ] {
+            let mut invalid = grant.clone();
+            invalid[key] = value;
+            write(&invalid);
+            assert!(
+                matches!(
+                    harness.advance_run(run.clone(), &fixture.bundle).await,
+                    Err(HarnessError::ArtifactIntakeDenied)
+                ),
+                "{key}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        write(&grant);
+        assert!(
+            harness
+                .advance_run(run.clone(), &fixture.bundle)
+                .await
+                .unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let restarted = fixture
+            .harness()
+            .with_candidate_provision(fixture.root.path())
+            .unwrap();
+        let mut changed = grant.clone();
+        changed["textPaths"] = json!(["hello.txt", "foreign.txt"]);
+        write(&changed);
+        assert!(matches!(
+            restarted.advance_run(run.clone(), &fixture.bundle).await,
+            Err(HarnessError::Storage(
+                autofactum_storage::StoreError::CandidateTestIntakeConflict
+            ))
+        ));
+        assert_eq!(fixture.status().await, NodeExecutionStatus::Pending);
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
+        write(&grant);
+        assert!(
+            restarted
+                .advance_run(run.clone(), &fixture.bundle)
+                .await
+                .unwrap()
+        );
+        assert_eq!(fixture.status().await, NodeExecutionStatus::Succeeded);
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+        assert!(!restarted.advance_run(run, &fixture.bundle).await.unwrap());
+        let executions = db.load_node_executions(id).await.unwrap();
+        assert!(
+            executions
+                .iter()
+                .any(|node| node.node_id == "pr" && node.status == NodeExecutionStatus::Pending)
+        );
+        assert!(
+            db.load_candidate_test_receipt(id, "test")
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]

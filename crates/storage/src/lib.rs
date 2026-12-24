@@ -1141,7 +1141,7 @@ impl PgRunRepository {
         .await
     }
 
-    /// Reserve an exact intake once. A later authorization cannot retarget it.
+    /// Reserve a candidate producer or test intake once. A later authorization cannot retarget it.
     pub async fn reserve_candidate_test_intake(
         &self,
         run_id: RunId,

@@ -346,20 +346,62 @@ shell or Python script with no gate or working-directory override. Its only
 direct dependency must be the ungated `openclaw.a2a` implementation producer.
 The ordinary scheduler can advance upstream, but it never runs the marked
 test via the legacy runner, invokes an approval or PR node on that Run, or
-advances past the marked test. Unmarked Runs retain their existing behavior.
+advances past the marked test. A successful test does not complete the Run. Unmarked Runs retain their existing behavior.
 
-A trusted worker caller explicitly invokes `Harness::run_or_recover_artifact_test`
-with current Run authorization, the pinned blueprint digest, the Run's
-authorized repository and exact inspected base, a trusted local Git source,
-repository/path policy and secret scanner, and private staging/scratch
-locations. Issue, workflow and test output cannot provide these grants.
-The worker loads the producer output from the pinned Run; it accepts a direct
-v1 manifest or a legacy object with `files` and optional `summary`. Legacy
-files inherit the trusted base. This route rejects evidence-bearing manifests:
-ordinary node outputs are visible in lineage and must not carry image bytes.
-The post-parse manifest cap is 24 MiB; a reviewed upstream wire cap is still
-needed before enabling producers. Base inspection also enforces the local
-runner's 4,096-entry and 16 MiB source limits.
+The worker does not dispatch nodes on marked Runs unless a dedicated
+candidate runner and an operator-owned `AUTOFACUM_CANDIDATE_ROOT` are both
+configured and the Run has a matching grant. Approval, PR, Discord and merge
+nodes do not use their ordinary dispatch paths on marked Runs. Nothing is
+enabled in Compose or by the workflow annotation alone.
+
+Before enabling the worker option, create an absolute private root with
+`grants`, `staging` and `scratch` subdirectories, all mode `0700`, under
+operator-controlled parents. Never give OpenClaw, producer or test processes
+write access to this root or to the trusted checkout. After reviewing the
+persistent Run and its pinned workflow, an authorized operator atomically
+installs a mode `0600` regular file at `grants/<run UUID>.json`:
+
+```json
+{
+  "runId": "<run UUID>",
+  "runInputSha256": "<64 hex characters: persisted Run input digest>",
+  "blueprintSha256": "<64 hex characters: persisted pinned blueprint digest>",
+  "repository": "example/autofactum",
+  "inspectedBase": "<exact 40-character lowercase Git commit>",
+  "localRepository": "/private/operator-checkouts/autofactum",
+  "textPaths": ["frontend/src/example.ts"],
+  "secretPatterns": ["OPERATOR_SELECTED_SECRET_PATTERN"]
+}
+```
+
+Use the digests from trusted Run and blueprint storage, never from issue
+fields or a producer response. Verify the checkout is the correct
+repository, independently select the intended commit and pin local HEAD to
+it; the worker does not fetch, resolve a mutable branch or trust a claimed
+remote in local Git config. The target must still match the worker automation
+settings and its installed GitHub App repository allowlist. Review exact
+text paths (no globs) and supply nonempty secret rules. Only the verified
+repository and commit are passed as trusted producer context; rules, local
+paths and the grant itself are not sent to the producer. The worker checks
+HEAD and inspects Git objects, not a producer worktree, before production,
+and reinspects to prepare and test the candidate. Base inspection enforces
+the local runner's 4,096-entry and 16 MiB source limits.
+
+The grant digest is reserved before dispatch. A changed grant cannot
+retarget the same Run, even before the test has reserved its intake. Removing
+the file holds future dispatches; this is not cancellation of an in-flight
+request. An already produced result without the reservation cannot be
+retroactively granted. Use a new governed Run if authorized scope changes.
+
+For marked Runs the worker caps every successful A2A submit and poll
+response body at 24 MiB as it reads it, before decoding the JSON-RPC
+envelope. This includes escaping, other response fields and all artifact
+parts, not just the decoded manifest. Oversize input fails with
+`size_exceeded`; the post-parse manifest limit remains independently in
+force. The worker accepts a direct v1 manifest or a legacy object with
+`files` and optional `summary`. Legacy files inherit the reserved base.
+This route rejects evidence-bearing manifests: ordinary node outputs are
+visible in lineage and must not carry image bytes.
 
 After preflight the worker reserves a durable digest covering the Run and
 pinned workflow, producer output, resolved test request, repository, base
@@ -379,9 +421,9 @@ using local Git and a loopback simulated runner (no GitHub or model calls):
 cargo test --locked -p autofactum-worker --lib artifact_scheduler
 ```
 
-No grant source or invocation is registered in production. Live rollout
-still needs trusted inspection and grant provisioning, operator review and
-validation of the deployment resource envelope and toolchains, exact
+No candidate provisioning is enabled in a deployed worker by this change.
+Live rollout still needs operator review and validation of the deployment
+resource envelope and toolchains, exact
 GitHub handoff through the existing approval and credential
 boundaries, private evidence intake and authenticated retrieval, and the UI.
 No live Run, PR or UI dogfood verification is claimed.

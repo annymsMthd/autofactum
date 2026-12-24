@@ -45,6 +45,11 @@ async fn main() -> anyhow::Result<()> {
         )?,
         None => harness,
     };
+    #[cfg(unix)]
+    let harness = match std::env::var_os("AUTOFACUM_CANDIDATE_ROOT") {
+        Some(root) => harness.with_candidate_provision(&PathBuf::from(root))?,
+        None => harness,
+    };
     let discord_api = HttpDiscordApi::new()?;
     let secret_directory = state_directory.join("secrets");
     let human_approval = HumanApprovalWorker::new(

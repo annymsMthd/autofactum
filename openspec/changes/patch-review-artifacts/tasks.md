@@ -21,4 +21,5 @@ and a simulated PR provider. No live integration is claimed.
 - [ ] 4.1 Run workspace tests and a reviewed Autofactum UI issue through investigation to PR; record Run, tested tree, screenshots and PR proving no manual reconstruction.
   - Workspace tests passed with disposable PostgreSQL 17; the reviewed live Run, tested tree, screenshots and PR are still outstanding.
   - Local prerequisites: pinned test routing, exact intake reservation, atomic successful receipt persistence/recovery, authenticated loopback runner admission and inherited job limits. A dedicated-service aggregate resource envelope is documented but not activated or verified in deployment.
-  - Still required: trusted grant/inspection provisioning and producer wire cap; deployed runner/toolchain and aggregate resource-limit validation; exact GitHub handoff through the existing approval boundary; private evidence intake, authenticated retrieval and UI; reviewed live proof.
+  - Local prerequisites: operator-only exact-Run grants, trusted local Git inspection, durable producer binding, and pre-parse A2A response limits for submit and poll.
+  - Still required: deployed runner/toolchain and aggregate resource-limit validation; exact GitHub handoff through the existing approval boundary; private evidence intake, authenticated retrieval and UI; reviewed live proof.
