@@ -89,6 +89,7 @@ check "$(cat /proc/"$descendant"/cgroup)" '0::/'
 limits
 isolation
 toolchain
+if [[ "${ARTIFACT_BYTES+x}" ]]; then suite_export; fi
 awk '
     /^oom / { n++; if ($2 != 0) exit 1 }
     /^oom_kill / { n++; if ($2 != 0) exit 1 }

@@ -881,10 +881,10 @@ copy against the snapshot before execution and rechecks tracked file bytes
 and modes afterward. This is a trial of one trusted tree, not an interface
 for untrusted jobs; a writable workspace is not a guarantee against
 transient edits by scripts. Per-step diagnostics are bounded in scratch
-and are not relayed. No build artifact is exported. Only a bounded resource
-summary is returned, and only after effective checks, clean exit, descendant
-termination, and container deletion. The host deletes the private source
-and cache copies.
+and are not relayed. By default no build artifact is exported. The probe
+returns a bounded resource summary only after effective checks, clean exit,
+descendant termination, and container deletion. The host deletes the private
+source and cache copies.
 
 CI uses the Node 22 line (not an exact patch pin). To compare the locally
 pinned Node 22.22.0 / npm 10.9.4 distribution under **the same** image and
@@ -921,3 +921,54 @@ runner profile, receipt, deployment, or approval is changed. A rendered
 browser interaction with the browser sandbox intact and the live #80
 canary remain outstanding. Build and Browser remain denied, Lightweight
 remains unchanged, and live intake stays off.
+
+
+### Offline Build-to-Browser handoff (#90 task 3.1)
+
+With the same pinned Node 24 fixture, image, and cache, run:
+
+```sh
+python3 scripts/preflight-build.py "$d" --cache-seed /path/to/local/content-v2-parent --verify-browser-artifact
+```
+
+This option is intentionally unavailable for Node 22 comparisons. It adds no
+mount or network access to Build and does not launch a browser. The offline
+suite sends only length-framed, hashed regular files under `dist/` over the
+existing bounded attach stream. The probe requires a nonempty `index.html`
+and rejects malformed frames, symlinks, hard links, special files, unsafe
+paths, duplicates, file/directory conflicts, and excess size: at most 128
+files, 1 MiB per file and 1.5 MiB total within the existing 2 MiB attach cap.
+Package diagnostics stay in Build scratch. Nothing is extracted as an archive.
+
+Only after a passing suite, post-run control checks, clean exit and confirmed
+container removal does the host materialize the verified bytes in a private
+temporary slot. Its canonical read-only manifest binds the exact commit,
+tree, policy, image, probe, command, toolchain, source, cache and lockfile to
+every relative filename, byte count and SHA-256. The one-use consumer scope
+verifies the complete file set, types, modes and contents against the original
+in-memory manifest before and after use. Its output is a manifest digest and
+counts, not a durable artifact or approval. The snapshot is deleted on exit,
+including on verification or consumer failure. Treat the operator's private
+scratch and same-UID processes as trusted; Unix read-only mode is not a
+defense against the owner changing files.
+
+A future authorized Browser probe must take only that scope's verified
+`dist` as a read-only non-recursive mount, with the bound manifest verified
+against the mount before serving it on sandbox-local loopback. It must use a
+pinned Chromium with its renderer sandbox intact, assert a rendered UI
+interaction, stop all descendants, and remove the Browser container before
+leaving the scope. Do not substitute a mutable host path, a different build
+or an HTTP-only smoke test. Build and Browser remain unavailable as Factory
+profiles, the live #80 canary is still outstanding, and intake stays off.
+
+Local result: all six offline Build steps passed in 18.9 s attach time
+(572,313,600 bytes peak memory, 47 peak tasks, 186 throttled periods, zero
+OOM events). The handoff verified 3 files / 295,537 bytes, manifest
+`68fb7ff02811de6eb7da2a282b0e665bc5c51560989590e52db4209be23f6f51`,
+and confirmed container and snapshot cleanup. A separate disposable
+readiness probe under the same image and controls received `EPERM` creating
+user/PID/network namespaces, consistent with the earlier Chromium "No
+usable sandbox" diagnostic. No Chromium interaction was attempted in this
+run. Use an already-provisioned, approved disposable Linux runner where
+Chromium can start its renderer sandbox while the required isolation stays
+intact; do not relax controls or use `--no-sandbox` on this host.

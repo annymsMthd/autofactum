@@ -3,6 +3,7 @@ import base64
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -27,6 +28,14 @@ def docker_info(args):
         "Mounts": [{"Destination": guest, "Source": str(host), "Type": "bind",
                     "RW": False, "Propagation": "rprivate"} for guest, host in INPUTS.items()],
     }
+
+
+def dist_entry(name, data):
+    return f"{len(data)} {hashlib.sha256(data).hexdigest()} {name}\n".encode() + data
+
+
+def dist_stream(*entries):
+    return M["DIST_HEADER"] + b"".join(dist_entry(*entry) for entry in entries) + M["DIST_END"]
 
 
 class PreflightTest(unittest.TestCase):
@@ -152,21 +161,99 @@ limits
             self.assertEqual([f.relative_to(dest) for f in dest.rglob("*") if f.is_file()], [rel])
             self.assertEqual((dest / rel).read_bytes(), b"test dependency")
 
+    def test_dist_stream_bounds_and_paths(self):
+        valid = dist_stream(("assets/a.js", b"script"), ("index.html", b"<html>"))
+        self.assertEqual(M["decode_dist"](valid + b"tail"),
+                         ({"assets/a.js": b"script", "index.html": b"<html>"}, b"tail"))
+        for name in ("/absolute", "../escape", "sub/../escape", "a//b", ".git/a",
+                     "node_modules/a", "a\\escape", "a b", "x" * 193, "x/" * 8 + "a"):
+            with self.subTest(name=name), self.assertRaises(M["Denied"]):
+                M["decode_dist"](dist_stream((name, b"x"), ("index.html", b"x")))
+        for stream in (
+            valid.removesuffix(M["DIST_END"]), valid.replace(b"script", b"tamper"),
+            dist_stream(("index.html", b"")),
+            dist_stream(("index.html", b"html"), ("index.html", b"other")),
+            dist_stream(("index.html", b"html"), ("index.html/a", b"x")),
+            dist_stream(("index.html", b"html"), ("assets/a.js", b"x")),
+            dist_stream(("assets/x", b"X" * (1024 * 1024 + 1)), ("index.html", b"x")),
+            dist_stream(("assets/x", b"X" * 1024 * 1024), ("index.html", b"X" * 1024 * 1024)),
+            dist_stream(*[(f"a{i:03}", b"x") for i in range(128)], ("index.html", b"x")),
+        ):
+            with self.assertRaises(M["Denied"]):
+                M["decode_dist"](stream)
+
+    def test_dist_manifest_binds_provenance_and_copy_is_disposable(self):
+        files = {"assets/main.js": b"script", "index.html": b"<html>"}
+        manifest = M["artifact_manifest"](files, POLICY, {"CACHE_HASH": "cache"}, "probe")
+        self.assertEqual(manifest, M["artifact_manifest"](
+            dict(reversed(list(files.items()))), POLICY, {"CACHE_HASH": "cache"}, "probe"))
+        for trial, script in (({"CACHE_HASH": "drift"}, "probe"), ({"CACHE_HASH": "cache"}, "drift")):
+            self.assertNotEqual(manifest, M["artifact_manifest"](files, POLICY, trial, script))
+        for case in ("ok", "consumer_error", "bytes", "missing", "symlink", "hardlink", "fifo",
+                     "extra", "manifest", "directory", "mode"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                scratch = Path(tmp)
+
+                def consume():
+                    with M["browser_input"](scratch, files, manifest) as (dist, sha):
+                        self.assertEqual(sha, hashlib.sha256(manifest).hexdigest())
+                        self.assertEqual((dist / "assets/main.js").read_bytes(), b"script")
+                        file = dist / "index.html"
+                        if case == "consumer_error":
+                            raise RuntimeError("simulated browser failure")
+                        if case in ("bytes", "mode"):
+                            file.chmod(0o644)
+                        if case == "bytes":
+                            file.write_bytes(b"tamper")
+                            file.chmod(0o444)
+                        if case in ("missing", "symlink", "hardlink", "fifo", "extra"):
+                            dist.chmod(0o755)
+                            if case != "extra":
+                                file.unlink()
+                            if case == "symlink":
+                                file.symlink_to(dist / "assets/main.js")
+                            elif case == "hardlink":
+                                file.hardlink_to(dist / "assets/main.js")
+                            elif case == "fifo":
+                                os.mkfifo(file)
+                            elif case == "extra":
+                                (dist / "unexpected").touch()
+                            dist.chmod(0o555)
+                        if case == "manifest":
+                            manifest_path = dist.parent / "manifest.json"
+                            manifest_path.chmod(0o644)
+                            manifest_path.write_bytes(manifest.replace(b'"cache"', b'"other"'))
+                            manifest_path.chmod(0o444)
+                        if case == "directory":
+                            (dist / "assets").chmod(0o755)
+
+                if case == "ok":
+                    consume()
+                else:
+                    with self.assertRaises((M["Denied"], RuntimeError, OSError)):
+                        consume()
+                self.assertEqual(list(scratch.iterdir()), [])
+
     def test_frontend_trial_requires_metrics_and_confirmed_cleanup(self):
         script = M["probe_script"](True)
         trial = {"SOURCE_HASH": "1" * 64, "CACHE_HASH": "2" * 64,
                  "LOCK_HASH": POLICY["trial_lockfile_sha256"],
                  "CAPTURE_BYTES": POLICY["trial_capture_limit_bytes"]}
+        base_trial = trial
         expected = b"memory_peak=571129856 pids_peak=45 cpu_throttled=34\n" + M["MARKER"]
-        for case in ("ok", "marker_only", "too_many_tasks", "failed_step", "leftover"):
+        for case in ("ok", "marker_only", "too_many_tasks", "failed_step", "leftover",
+                     "artifact_ok", "artifact_wrong_digest", "artifact_leftover", "artifact_no_marker"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 pending = Path(tmp) / "pending"
                 calls = []
+                export = case.startswith("artifact_")
+                trial = base_trial | (M["ARTIFACT_LIMITS"] if export else {})
+                retained = case.endswith("leftover")
 
                 def docker(verb, *args, **kwargs):
                     calls.append(verb)
                     if verb == "ps":
-                        return b"leftover" if case == "leftover" and "rm" in calls else b""
+                        return b"leftover" if retained and "rm" in calls else b""
                     if verb == "create":
                         self.assertIn("SOURCE_HASH=" + trial["SOURCE_HASH"], args)
                         self.assertIn("CACHE_HASH=" + trial["CACHE_HASH"], args)
@@ -183,6 +270,11 @@ limits
                             return M["MARKER"]
                         if case == "too_many_tasks":
                             return expected.replace(b"pids_peak=45", b"pids_peak=97")
+                        if export:
+                            payload = dist_stream(("index.html", b"<html>"))
+                            if case == "artifact_wrong_digest":
+                                payload = payload.replace(b"<html>", b"<fake>")
+                            return payload + (expected if case != "artifact_no_marker" else b"")
                         return expected
                     return b""
 
@@ -190,11 +282,15 @@ limits
                     return M["run_probe"](docker, "fixture", pending, INPUTS, script, POLICY, trial)
                 if case == "ok":
                     self.assertEqual(run()[:3], (571129856, 45, 34))
+                elif case == "artifact_ok":
+                    metrics, files = run()
+                    self.assertEqual(metrics[:3], (571129856, 45, 34))
+                    self.assertEqual(files, {"index.html": b"<html>"})
                 else:
                     with self.assertRaises(M["Denied"]):
                         run()
                 self.assertIn("rm", calls)
-                self.assertEqual(pending.exists(), case == "leftover")
+                self.assertEqual(pending.exists(), retained)
 
     def test_cleanup_and_drift(self):
         for case in ("ok", "timeout", "output", "isolation", "drift", "after_drift", "oom", "cleanup",

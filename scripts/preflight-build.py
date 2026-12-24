@@ -3,6 +3,7 @@
 import argparse
 import base64
 import binascii
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -11,6 +12,7 @@ from pathlib import Path
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,6 +35,14 @@ POLICY_HASH = "d53624db8fba1f1c7b345f96a63a84f4ac7a44e3a291ecf7916ca1b3d4604796"
 MARKER = b"build-preflight-v1\n"
 DOCKER = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
 SETUP_TIMEOUT = 15
+ARTIFACT_LIMITS = {
+    "ARTIFACT_BYTES": 1536 * 1024,
+    "ARTIFACT_FILE_BYTES": 1024 * 1024,
+    "ARTIFACT_FILES": 128,
+}
+DIST_HEADER = b"build-dist-v1\n"
+DIST_END = b"end-dist\n"
+DIST_PATH = rb"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*){0,7}"
 
 
 class Denied(Exception):
@@ -255,6 +265,117 @@ def verify_container(info, p, ident, inputs, args):
     require({m.get("Destination") for m in mounts} == inputs.keys(), "missing bind")
 
 
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def decode_dist(output):
+    require(output.startswith(DIST_HEADER), "missing artifact stream")
+    pos, used, files = len(DIST_HEADER), 0, {}
+    while not output.startswith(DIST_END, pos):
+        end = output.find(b"\n", pos, pos + 272)
+        require(end >= 0, "invalid artifact header")
+        match = re.fullmatch(rb"(0|[1-9][0-9]{0,6}) ([0-9a-f]{64}) (" + DIST_PATH + rb")",
+                             output[pos:end])
+        require(match is not None, "invalid artifact entry")
+        length, sha, name = match.groups()
+        pos, size, name = end + 1, int(length), name.decode("ascii")
+        used += size
+        require(len(name) <= 192 and "node_modules" not in name.split("/")
+                and (not files or name > next(reversed(files))),
+                "unsafe, duplicate or unordered artifact path")
+        require(len(files) < ARTIFACT_LIMITS["ARTIFACT_FILES"]
+                and size <= ARTIFACT_LIMITS["ARTIFACT_FILE_BYTES"]
+                and used <= ARTIFACT_LIMITS["ARTIFACT_BYTES"], "artifact size exceeded")
+        data = output[pos:pos + size]
+        require(len(data) == size and digest(data).encode("ascii") == sha, "artifact digest mismatch")
+        files[name] = data
+        pos += size
+    require(files.get("index.html"), "missing artifact entrypoint")
+    for name in files:
+        require(not any(str(parent) in files for parent in Path(name).parents),
+                "artifact file/directory conflict")
+    return files, output[pos + len(DIST_END):]
+
+
+def artifact_manifest(files, p, trial, script):
+    return json.dumps({
+        "version": "build-browser-dist-v1",
+        "commit": TRIAL_COMMIT, "tree": TRIAL_TREE, "policySha256": POLICY_HASH,
+        "image": p["image_id"], "probeSha256": digest(script.encode()),
+        "invocation": settings(p) | trial, "command": p["command"],
+        "files": {name: {"bytes": len(data), "sha256": digest(data)}
+                  for name, data in files.items()},
+    }, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def verify_browser_input(root, manifest):
+    """Use the trusted original manifest, never a digest read from the artifact slot."""
+    entries = json.loads(manifest)["files"]
+    require(root.lstat().st_mode == (stat.S_IFDIR | 0o700), "artifact layout drift")
+    names = {"manifest.json", "dist"}
+    for path in root.iterdir():
+        require(path.name in names, "artifact layout drift")
+        names.remove(path.name)
+    require(not names, "artifact layout drift")
+
+    def read(path, size):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as file:
+            st = os.fstat(file.fileno())
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                    and stat.S_IMODE(st.st_mode) == 0o444 and st.st_size == size,
+                    "artifact file metadata drift")
+            data = file.read(size + 1)
+            require(len(data) == size, "artifact size drift")
+            return data
+
+    require(read(root / "manifest.json", len(manifest)) == manifest, "artifact manifest drift")
+    expected = {}
+    for name, entry in entries.items():
+        parts = name.split("/")
+        for i, part in enumerate(parts):
+            expected.setdefault(tuple(parts[:i]), {})[part] = entry if i + 1 == len(parts) else None
+
+    def walk(path, parts):
+        require(path.lstat().st_mode == (stat.S_IFDIR | 0o555), "artifact directory drift")
+        missing = expected[parts].copy()
+        for child in path.iterdir():
+            require(child.name in missing, "unexpected artifact path")
+            entry = missing.pop(child.name)
+            if entry is None:
+                walk(child, (*parts, child.name))
+            else:
+                require(digest(read(child, entry["bytes"])) == entry["sha256"], "artifact byte drift")
+        require(not missing, "missing artifact path")
+
+    walk(root / "dist", ())
+
+
+@contextmanager
+def browser_input(scratch, files, manifest):
+    """A private one-use snapshot. Only dist is eligible for a read-only Browser bind."""
+    with tempfile.TemporaryDirectory(prefix="browser-artifact-", dir=scratch) as path:
+        root = Path(path)
+        dist = root / "dist"
+        dist.mkdir()
+        for name, data in files.items():
+            target = dist / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as file:
+                file.write(data)
+            target.chmod(0o444)
+        for directory, _, _ in os.walk(dist, topdown=False):
+            Path(directory).chmod(0o555)
+        (root / "manifest.json").write_bytes(manifest)
+        (root / "manifest.json").chmod(0o444)
+        verify_browser_input(root, manifest)
+        try:
+            yield dist, digest(manifest)
+        finally:
+            verify_browser_input(root, manifest)
+
+
 def run_probe(docker, name, pending, inspect_inputs, script, p, trial=None):
     require(not pending.exists(), "previous cleanup unconfirmed; inspect disposable container first")
     # Name is deterministic under an exclusive lock. Never remove a pre-existing
@@ -263,6 +384,7 @@ def run_probe(docker, name, pending, inspect_inputs, script, p, trial=None):
             "pre-existing disposable container")
     args = create_args(p, name, inspect_inputs, script, trial)
     pending.touch(mode=0o600, exist_ok=False)
+    export = trial is not None and "ARTIFACT_BYTES" in trial
     ident = docker(*args).decode("ascii").strip()
     require(re.fullmatch("[a-f0-9]{64}", ident), "unconfirmed create")
     try:
@@ -278,6 +400,7 @@ def run_probe(docker, name, pending, inspect_inputs, script, p, trial=None):
         output = docker("start", "--attach", ident, seconds=p["outer_deadline_seconds"],
                         limit=p["trial_capture_limit_bytes"])
         elapsed = time.monotonic() - started
+        files, output = decode_dist(output) if export else (None, output)
         match = re.fullmatch(rb"memory_peak=([1-9][0-9]*) pids_peak=([1-9][0-9]*) "
                              rb"cpu_throttled=([0-9]+)\n" + MARKER, output) if trial else None
         if trial:
@@ -296,7 +419,10 @@ def run_probe(docker, name, pending, inspect_inputs, script, p, trial=None):
                 and not docker("ps", "-aq", "--no-trunc", "--filter", f"name=^/{name}$").strip(),
                 "cleanup unconfirmed")
         pending.unlink()
-    return (*map(int, match.groups()), elapsed) if trial else None
+    if trial:
+        metrics = (*map(int, match.groups()), elapsed)
+        return (metrics, files) if export else metrics
+    return None
 
 
 def acquire_lock(lock):
@@ -312,6 +438,8 @@ def main():
                         help="operator-controlled disposable copy of the pinned trial distribution")
     parser.add_argument("--cache-seed", type=Path,
                         help="run the pinned frontend suite using this local content-v2 parent")
+    parser.add_argument("--verify-browser-artifact", action="store_true",
+                        help="verify the exact Build v1 dist handoff; do not launch a browser")
     parser.add_argument("--compare-node22", action="store_true",
                         help="separate Node 22 feasibility trial under the same controls")
     parser.add_argument("--node22-inline-wasm-checks", action="store_true",
@@ -321,6 +449,8 @@ def main():
             "inline Wasm comparison requires --compare-node22")
     suite = args.cache_seed is not None
     require(suite or not args.compare_node22, "Node 22 comparison requires a cache seed")
+    require(not args.verify_browser_artifact or (suite and not args.compare_node22),
+            "artifact handoff requires the exact Build v1 cache and toolchain")
     p, script = policy(), probe_script(suite)
     tool = args.node_distribution.resolve(strict=True)
     require(tool.is_dir() and tool.parent == Path("/tmp") and tool.stat().st_uid == os.getuid()
@@ -356,7 +486,18 @@ def main():
             } | (NODE22 if args.compare_node22 else {})
             if args.node22_inline_wasm_checks:
                 trial["NODE_OPTIONS"] = "--disable-wasm-trap-handler"
+        if args.verify_browser_artifact:
+            trial.update(ARTIFACT_LIMITS)
         result = run_probe(docker, root.name, root / "pending", inputs, script, p, trial)
+        manifest_sha = None
+        if args.verify_browser_artifact:
+            result, files = result
+            manifest = artifact_manifest(files, p, trial, script)
+            with browser_input(scratch, files, manifest) as (_, manifest_sha):
+                require(policy() == p and probe_script(True) == script, "policy/probe drift")
+    if manifest_sha:
+        print(f"Browser input verified and removed; manifest_sha256={manifest_sha} "
+              f"files={len(files)} bytes={sum(map(len, files.values()))}; no browser launched")
     if result:
         mem, tasks, throttled, elapsed = result
         version = "Node 22 compatibility-only" if args.compare_node22 else "Build v1 Node 24"

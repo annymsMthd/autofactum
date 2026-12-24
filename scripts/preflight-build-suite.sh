@@ -46,3 +46,33 @@ suite_metrics() {
     [[ "$mem" =~ ^[1-9][0-9]*$ && "$tasks" =~ ^[1-9][0-9]*$ && "$throttled" =~ ^[0-9]+$ ]]
     printf 'memory_peak=%s pids_peak=%s cpu_throttled=%s\n' "$mem" "$tasks" "$throttled"
 }
+
+# Emit only inert dist bytes, never source, logs or cache. The host treats
+# this protocol as data and independently checks every path, size and digest.
+suite_export() (
+    export LC_ALL=C
+    cd /work/frontend
+    test -d dist && test ! -L dist
+    cd dist
+    printf 'build-dist-v1\n'
+    find . -mindepth 1 -print0 | sort -z | (
+        local file size used=0 count=0 hash
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            [[ ${#file} -le 192 && "$file" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(/[a-zA-Z0-9_][a-zA-Z0-9_.-]*){0,7}$ ]]
+            test ! -L "$file"
+            if test -d "$file"; then
+                test -n "$(find "$file" -maxdepth 1 -mindepth 1 -printf x -quit)"
+                continue
+            fi
+            test -f "$file"
+            check "$(stat -c %h -- "$file")" 1
+            size=$(stat -c %s -- "$file")
+            (( (used += size) <= ARTIFACT_BYTES && size <= ARTIFACT_FILE_BYTES && ++count <= ARTIFACT_FILES ))
+            hash=$(sha256sum <"$file" | cut -d ' ' -f1)
+            printf '%s %s %s\n' "$size" "$hash" "$file"
+            cat -- "$file"
+        done
+    )
+    printf 'end-dist\n'
+)
