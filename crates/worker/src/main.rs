@@ -50,6 +50,21 @@ async fn main() -> anyhow::Result<()> {
         Some(root) => harness.with_candidate_provision(&PathBuf::from(root))?,
         None => harness,
     };
+    #[cfg(unix)]
+    let harness = match std::env::var_os("AUTOFACUM_CANDIDATE_EVIDENCE_ROOT") {
+        Some(root) => harness.with_candidate_evidence(
+            &PathBuf::from(root),
+            PathBuf::from(
+                std::env::var_os("AUTOFACUM_EVIDENCE_TESSERACT")
+                    .context("missing evidence OCR executable")?,
+            ),
+            PathBuf::from(
+                std::env::var_os("AUTOFACUM_EVIDENCE_TESSDATA")
+                    .context("missing evidence OCR data path")?,
+            ),
+        )?,
+        None => harness,
+    };
     let discord_api = HttpDiscordApi::new()?;
     let secret_directory = state_directory.join("secrets");
     let human_approval = HumanApprovalWorker::new(

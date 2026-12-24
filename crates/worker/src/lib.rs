@@ -108,6 +108,21 @@ impl<A, C> Harness<A, C> {
         self.candidate_provision = Some(artifact_scheduler::CandidateProvision::open(root)?);
         Ok(self)
     }
+
+    /// Enable private sidecar intake for opt-in Runs with explicit image grants.
+    #[cfg(unix)]
+    pub fn with_candidate_evidence(
+        mut self,
+        root: &Path,
+        executable: std::path::PathBuf,
+        trained_data: std::path::PathBuf,
+    ) -> Result<Self, HarnessError> {
+        self.candidate_provision
+            .as_mut()
+            .ok_or(HarnessError::ArtifactIntakeDenied)?
+            .configure_evidence(root, executable, trained_data)?;
+        Ok(self)
+    }
 }
 
 impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider> Harness<A, C> {
@@ -876,6 +891,9 @@ pub enum HarnessError {
     ArtifactIntakeDenied,
     #[cfg(unix)]
     #[error(transparent)]
+    ReviewEvidence(artifact_staging::EvidenceError),
+    #[cfg(unix)]
+    #[error(transparent)]
     ArtifactManifest(#[from] autofactum_workflow_schema::ArtifactError),
     #[error("script runner rejected the node")]
     ScriptRejected,
@@ -904,6 +922,8 @@ impl HarnessError {
             Self::Candidate(error) => error.to_string(),
             #[cfg(unix)]
             Self::ArtifactIntakeDenied => self.to_string(),
+            #[cfg(unix)]
+            Self::ReviewEvidence(error) => error.to_string(),
             #[cfg(unix)]
             Self::ArtifactManifest(error) => error.code().into(),
             Self::ScriptRejected => "isolated script execution failed".into(),

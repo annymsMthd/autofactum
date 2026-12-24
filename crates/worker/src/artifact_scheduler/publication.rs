@@ -1,6 +1,7 @@
 use super::*;
 use crate::artifact_staging::{
     ArtifactPrMetadata, ArtifactPrObservation, ArtifactPrProvider, ArtifactPullRequest,
+    EvidenceError,
 };
 use autofactum_storage::{NodeExecutionRecord, RunRecord};
 
@@ -64,7 +65,7 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
         self.repository
             .verify_candidate_test_intake(run.id, &producer.id, &binding)
             .await?;
-        let (candidate, test_receipt) = self
+        let (candidate, test_receipt, prepared) = self
             .run_or_recover_artifact_test(
                 run.id,
                 &grant,
@@ -129,9 +130,21 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
             pr: &pr.id,
             binding,
         };
-        let result = candidate
-            .submit_pull_request(&action, &approved, &provider)
-            .await?;
+        let result = if let Some(evidence) = &grant.evidence {
+            evidence
+                .store()
+                .submit_preflighted(&candidate, &action, &approved, &provider, &prepared)
+                .await
+                .map_err(|error| match error {
+                    EvidenceError::Handoff(error) => HarnessError::Candidate(error),
+                    EvidenceError::Validation(error) => HarnessError::ArtifactManifest(error),
+                    other => HarnessError::ReviewEvidence(other),
+                })?
+        } else {
+            candidate
+                .submit_pull_request(&action, &approved, &provider)
+                .await?
+        };
         let output = json!({"url": result.pull_request_url, "number": result.pull_request_number, "headSha": result.commit_sha});
         bundle.validate_output(pr, &output)?;
         self.repository

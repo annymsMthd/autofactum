@@ -6,6 +6,7 @@ use axum::{
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::Mutex;
 
 const HEAD: &str = "dddddddddddddddddddddddddddddddddddddddd";
@@ -134,6 +135,15 @@ async fn github(State(remote): State<Arc<Mutex<Remote>>>, request: Request) -> R
 
 #[sqlx::test(migrations = "../storage/migrations")]
 async fn artifact_scheduler_exact_publication_approval_revocation_and_restart(pool: PgPool) {
+    exact_publication(pool, false).await;
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn artifact_scheduler_private_evidence_approval_and_restart(pool: PgPool) {
+    exact_publication(pool, true).await;
+}
+
+async fn exact_publication(pool: PgPool, with_evidence: bool) {
     let mut fixture = Fixture::new(pool.clone()).await;
     let mut definition = serde_json::to_value(&fixture.bundle).unwrap();
     definition["workflow"]["spec"]["nodes"][2]["approval"] = json!({"policy":"manual"});
@@ -141,7 +151,8 @@ async fn artifact_scheduler_exact_publication_approval_revocation_and_restart(po
     fixture.bundle.validate().unwrap();
     fixture.grant.blueprint_sha256 =
         digest_json(&serde_json::to_value(&fixture.bundle).unwrap()).unwrap();
-    fixture.init(fixture.structured()).await;
+    let producer_output = fixture.structured();
+    fixture.init(producer_output.clone()).await;
     let db = &fixture.database;
     let id = fixture.grant.run_id;
     let run = db.load_run(id).await.unwrap();
@@ -176,12 +187,57 @@ async fn artifact_scheduler_exact_publication_approval_revocation_and_restart(po
         .join("grants")
         .join(format!("{}.json", id.into_uuid()));
     let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let grant_bytes = serde_json::to_vec(&json!({
+    let mut grant_file = json!({
         "runId": id, "runInputSha256": hex(run.input_sha256),
         "blueprintSha256": hex(fixture.grant.blueprint_sha256), "repository": REPOSITORY,
         "inspectedBase": fixture.grant.inspected_base, "localRepository": fixture.grant.local_repository,
         "textPaths": ["hello.txt"], "secretPatterns": ["FIXTURE_SECRET"]
-    })).unwrap();
+    });
+    let evidence_root = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(evidence_root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["intake", "published"] {
+        let dir = evidence_root.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let ocr = evidence_root.path().join("fake-ocr");
+    let set_ocr = |script: &str| {
+        fs::write(&ocr, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&ocr, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    set_ocr("exit 0");
+    let mut png = vec![];
+    {
+        let mut encoder = png::Encoder::new(&mut png, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[0, 0, 0])
+            .unwrap();
+    }
+    let png_digest = hex(Sha256::digest(&png).into());
+    let body = json!({
+        "version": 1, "runId": id, "implementationNode": "implement",
+        "implementationOutputSha256": hex(digest_json(&producer_output).unwrap()),
+        "reviewArtifacts": [{
+            "name": "review.png", "mediaType": "image/png", "sha256": png_digest,
+            "sizeBytes": png.len(), "contentBase64": STANDARD.encode(&png)
+        }]
+    });
+    let input_path = evidence_root
+        .path()
+        .join("intake")
+        .join(format!("{}.json", id.into_uuid()));
+    let install = |input: &Value| {
+        fs::write(&input_path, serde_json::to_vec(input).unwrap()).unwrap();
+        fs::set_permissions(&input_path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    if with_evidence {
+        grant_file["reviewArtifactNames"] = json!(["review.png"]);
+    }
+    let grant_bytes = serde_json::to_vec(&grant_file).unwrap();
     let restore = || {
         fs::write(&path, &grant_bytes).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -213,7 +269,7 @@ async fn artifact_scheduler_exact_publication_approval_revocation_and_restart(po
     let router = Router::new().fallback(github).with_state(remote.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let new_harness = || {
-        Harness {
+        let harness = Harness {
             repository: db.clone(),
             reader: GithubRepositoryReader::new(credentials.clone()).unwrap(),
             intake: CredentialedGithubIssueIntake::new(
@@ -241,7 +297,18 @@ async fn artifact_scheduler_exact_publication_approval_revocation_and_restart(po
         )
         .unwrap()
         .with_candidate_provision(fixture.root.path())
-        .unwrap()
+        .unwrap();
+        if with_evidence {
+            harness
+                .with_candidate_evidence(
+                    evidence_root.path(),
+                    ocr.clone(),
+                    evidence_root.path().into(),
+                )
+                .unwrap()
+        } else {
+            harness
+        }
     };
     let harness = new_harness();
     let (_, binding) = harness
@@ -263,6 +330,50 @@ async fn artifact_scheduler_exact_publication_approval_revocation_and_restart(po
         let bundle = &fixture.bundle;
         async move { h.advance_run(db.load_run(id).await.unwrap(), bundle).await }
     };
+    if with_evidence {
+        assert!(matches!(
+            advance(new_harness()).await,
+            Err(HarnessError::ArtifactIntakeDenied)
+        ));
+        let mut wrong = body.clone();
+        wrong["implementationOutputSha256"] = json!(hex([0; 32]));
+        install(&wrong);
+        assert!(matches!(
+            advance(new_harness()).await,
+            Err(HarnessError::ArtifactIntakeDenied)
+        ));
+        wrong = body.clone();
+        wrong["reviewArtifacts"][0]["name"] = json!("other.png");
+        install(&wrong);
+        assert!(matches!(
+            advance(new_harness()).await,
+            Err(HarnessError::ArtifactManifest(ArtifactError::PolicyDenied))
+        ));
+        install(&body);
+        fs::set_permissions(&input_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            advance(new_harness()).await,
+            Err(HarnessError::ArtifactIntakeDenied)
+        ));
+        install(&body);
+        set_ocr("printf FIXTURE_SECRET");
+        assert!(matches!(
+            advance(new_harness()).await,
+            Err(HarnessError::ArtifactManifest(
+                ArtifactError::SecretDetected
+            ))
+        ));
+        set_ocr("exit 1");
+        assert!(matches!(
+            advance(new_harness()).await,
+            Err(HarnessError::ArtifactManifest(
+                ArtifactError::ScannerUnavailable
+            ))
+        ));
+        set_ocr("exit 0");
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.status().await, NodeExecutionStatus::Pending);
+    }
     assert!(advance(harness).await.unwrap()); // tests
     assert!(advance(new_harness()).await.unwrap()); // requests approval, no provider call
     assert!(!advance(new_harness()).await.unwrap()); // waiting
@@ -300,10 +411,39 @@ async fn artifact_scheduler_exact_publication_approval_revocation_and_restart(po
         .await
         .unwrap();
 
-    let (candidate, _) = new_harness()
-        .run_or_recover_artifact_test(id, &fixture.grant, fixture.staging(), fixture.root.path())
+    let harness = new_harness();
+    let (grant, _) = harness
+        .candidate_provision
+        .as_ref()
+        .unwrap()
+        .grant(db, &run, &fixture.bundle, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let (candidate, _, _) = harness
+        .run_or_recover_artifact_test(id, &grant, fixture.staging(), fixture.root.path())
         .await
         .unwrap();
+    if with_evidence {
+        let mut changed_png = vec![];
+        {
+            let mut encoder = png::Encoder::new(&mut changed_png, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[255, 255, 255])
+                .unwrap();
+        }
+        let mut changed = body.clone();
+        changed["reviewArtifacts"][0]["sha256"] = json!(hex(Sha256::digest(&changed_png).into()));
+        changed["reviewArtifacts"][0]["sizeBytes"] = json!(changed_png.len());
+        changed["reviewArtifacts"][0]["contentBase64"] = json!(STANDARD.encode(&changed_png));
+        install(&changed);
+        assert!(advance(new_harness()).await.is_err());
+        install(&body);
+    }
     {
         let mut remote = remote.lock().unwrap();
         assert_eq!(remote.reads, 0);
@@ -322,10 +462,40 @@ async fn artifact_scheduler_exact_publication_approval_revocation_and_restart(po
         Err(HarnessError::Candidate(HandoffError::RemoteDrift))
     ));
     remote.lock().unwrap().pull = Some(accepted);
+    if with_evidence {
+        assert_eq!(
+            fs::read_dir(evidence_root.path().join("published"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
     assert!(advance(new_harness()).await.unwrap()); // read-only reconciliation
+    if with_evidence {
+        let published = evidence_root.path().join("published");
+        let mut paths = vec![published];
+        let mut found = 0;
+        while let Some(dir) = paths.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    paths.push(entry.path());
+                } else if entry.file_name().to_str() == Some(&png_digest) {
+                    assert_eq!(fs::read(entry.path()).unwrap(), png);
+                    found += 1;
+                }
+            }
+        }
+        assert_eq!(found, 1);
+    }
     assert!(advance(new_harness()).await.unwrap()); // completes Run
     assert_eq!(db.load_run(id).await.unwrap().status, RunStatus::Succeeded);
     let nodes = db.load_node_executions(id).await.unwrap();
+    let implement = nodes
+        .iter()
+        .find(|node| node.node_id == "implement")
+        .unwrap();
+    assert_eq!(implement.output.as_ref(), Some(&producer_output));
     let pr = nodes.iter().find(|node| node.node_id == "pr").unwrap();
     assert_eq!(pr.output.as_ref().unwrap()["headSha"], HEAD);
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);

@@ -12,7 +12,8 @@ use artifact_staging::{
 };
 use autofactum_workflow_schema::{
     ArtifactError, ArtifactGuard, ArtifactPolicy, ImplementationArtifact, InspectedArtifactBase,
-    LegacyTextChange, WorkspaceAccess, prepare_implementation_artifact,
+    LegacyTextChange, PreparedImplementationArtifact, WorkspaceAccess,
+    prepare_implementation_artifact,
 };
 use std::path::PathBuf;
 
@@ -27,6 +28,7 @@ pub(super) struct ArtifactTestGrant {
     pub inspected_base: String,
     pub local_repository: PathBuf,
     pub guard: Arc<dyn ArtifactGuard + Send + Sync>,
+    evidence: Option<Arc<provision::EvidenceGrant>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,7 +123,14 @@ impl<A, C> Harness<A, C> {
         grant: &ArtifactTestGrant,
         staging: Arc<ArtifactStagingStore>,
         scratch: &Path,
-    ) -> Result<(VerifiedCandidate, CandidateTestReceipt), HarnessError> {
+    ) -> Result<
+        (
+            VerifiedCandidate,
+            CandidateTestReceipt,
+            Arc<PreparedImplementationArtifact>,
+        ),
+        HarnessError,
+    > {
         let run = self.repository.load_run(run_id).await?;
         let pinned = self
             .repository
@@ -159,6 +168,9 @@ impl<A, C> Harness<A, C> {
         {
             return Err(HarnessError::ArtifactIntakeDenied);
         }
+        if grant.evidence.is_some() && candidate_pr_node(&bundle, test).is_none() {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
         let output = producer
             .output
             .as_ref()
@@ -191,6 +203,8 @@ impl<A, C> Harness<A, C> {
         let base_sha = grant.inspected_base.clone();
         let repository = grant.repository.clone();
         let guard = grant.guard.clone();
+        let evidence = grant.evidence.clone();
+        let producer_id = implementation.id.clone();
         let prepared = tokio::task::spawn_blocking(move || -> Result<_, HarnessError> {
             let entries =
                 inspect_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
@@ -204,6 +218,15 @@ impl<A, C> Harness<A, C> {
                 Manifest::Structured(artifact) => artifact,
                 Manifest::Legacy(files) => ImplementationArtifact::from_legacy(&base, files),
             };
+            if let Some(evidence) = evidence {
+                return evidence.prepare(
+                    run_id,
+                    &producer_id,
+                    implementation_output_sha256,
+                    artifact,
+                    &base,
+                );
+            }
             struct Guard(Arc<dyn ArtifactGuard + Send + Sync>);
             impl ArtifactGuard for Guard {
                 fn allows_repository(&self, repository: &str) -> bool {
@@ -252,10 +275,12 @@ impl<A, C> Harness<A, C> {
         let local_repository = grant.local_repository.clone();
         let base_sha = grant.inspected_base.clone();
         let repository = grant.repository.clone();
+        let prepared = Arc::new(prepared);
+        let staged_input = prepared.clone();
         let candidate = tokio::task::spawn_blocking(move || -> Result<_, HarnessError> {
             check_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
             let candidate = if recovering {
-                staging.retrieve(run_id, &producer_id, &prepared)
+                staging.retrieve(run_id, &producer_id, &staged_input)
             } else {
                 staging.stage(
                     run_id,
@@ -264,7 +289,7 @@ impl<A, C> Harness<A, C> {
                         repository: &repository,
                         local_repository: &local_repository,
                     },
-                    &prepared,
+                    &staged_input,
                 )
             }
             .map_err(HandoffError::from)?;
@@ -291,7 +316,7 @@ impl<A, C> Harness<A, C> {
             {
                 return Err(HarnessError::ArtifactIntakeDenied);
             }
-            return Ok((candidate, receipt.test));
+            return Ok((candidate, receipt.test, prepared));
         }
 
         self.repository
@@ -341,7 +366,7 @@ impl<A, C> Harness<A, C> {
                 &serde_json::to_value(&receipt)?,
             )
             .await?;
-        Ok((candidate, receipt.test))
+        Ok((candidate, receipt.test, prepared))
     }
 }
 
@@ -493,6 +518,7 @@ spec:
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let policy = Arc::new(Policy(AtomicBool::new(true)));
             let grant = ArtifactTestGrant {
+                evidence: None,
                 run_id: RunId::new(),
                 blueprint_sha256: digest_json(&serde_json::to_value(&bundle).unwrap()).unwrap(),
                 repository: REPOSITORY.into(),
@@ -613,7 +639,7 @@ spec:
                     self.root.path(),
                 )
                 .await
-                .map(|(_, receipt)| receipt)
+                .map(|(_, receipt, _)| receipt)
         }
 
         async fn legacy_held(&self) {

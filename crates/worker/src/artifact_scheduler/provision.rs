@@ -1,7 +1,11 @@
 //! Worker/operator-only authorization for opt-in candidate Runs.
 use super::*;
-use crate::review_evidence::{SecretRules, SecretScanner};
+use crate::{
+    artifact_staging::ReviewEvidenceStore,
+    review_evidence::{ReviewEvidenceGuard, SecretRules, SecretScanner, Tesseract},
+};
 use autofactum_storage::RunRecord;
+use autofactum_workflow_schema::{PreparedImplementationArtifact, ReviewArtifact};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
@@ -22,12 +26,15 @@ struct GrantFile {
     local_repository: PathBuf,
     text_paths: BTreeSet<String>,
     secret_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    review_artifact_names: BTreeSet<String>,
 }
 
 struct Guard {
     repository: String,
     paths: BTreeSet<String>,
-    scanner: SecretRules,
+    scanner: Arc<SecretRules>,
+    evidence_names: BTreeSet<String>,
 }
 
 impl ArtifactGuard for Guard {
@@ -39,13 +46,19 @@ impl ArtifactGuard for Guard {
         self.allows_repository(repository) && self.paths.contains(path)
     }
 
+    fn allows_review_artifact(&self, repository: &str, name: &str) -> bool {
+        self.allows_repository(repository) && self.evidence_names.contains(name)
+    }
+
     fn scan_bytes(&self, bytes: &[u8]) -> Result<(), ArtifactError> {
         self.scanner.scan(bytes).map_err(Into::into)
     }
 }
 
 pub(crate) struct CandidateProvision {
+    root: PathBuf,
     grants: PathBuf,
+    evidence: Option<Arc<PrivateEvidence>>,
     pub(crate) staging: Arc<ArtifactStagingStore>,
     pub(crate) scratch: PathBuf,
 }
@@ -62,8 +75,14 @@ fn denied<T>(_: T) -> HarnessError {
     HarnessError::ArtifactIntakeDenied
 }
 
-fn read_grant(directory: &Path, id: RunId) -> Result<Option<GrantFile>, HarnessError> {
-    private_directory(directory)?;
+fn read_private<T: serde::de::DeserializeOwned>(
+    directory: &Path,
+    id: RunId,
+    max_bytes: usize,
+) -> Result<Option<T>, HarnessError> {
+    if private_directory(directory)? != directory {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
     let path = directory.join(format!("{}.json", id.into_uuid()));
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -82,10 +101,10 @@ fn read_grant(directory: &Path, id: RunId) -> Result<Option<GrantFile>, HarnessE
         return Err(HarnessError::ArtifactIntakeDenied);
     }
     let mut body = Vec::new();
-    file.take((MAX_GRANT_BYTES + 1) as u64)
+    file.take((max_bytes + 1) as u64)
         .read_to_end(&mut body)
         .map_err(denied)?;
-    if body.len() > MAX_GRANT_BYTES {
+    if body.len() > max_bytes {
         return Err(HarnessError::ArtifactIntakeDenied);
     }
     serde_json::from_slice(&body).map(Some).map_err(denied)
@@ -98,7 +117,36 @@ impl CandidateProvision {
             grants: private_directory(&root.join("grants"))?,
             staging: Arc::new(ArtifactStagingStore::open(&root.join("staging")).map_err(denied)?),
             scratch: private_directory(&root.join("scratch"))?,
+            root,
+            evidence: None,
         })
+    }
+
+    pub(crate) fn configure_evidence(
+        &mut self,
+        root: &Path,
+        executable: PathBuf,
+        trained_data: PathBuf,
+    ) -> Result<(), HarnessError> {
+        let supplied = root;
+        let root = private_directory(root)?;
+        if root != supplied || overlaps(&root, &self.root) {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        // Both children must be canonical and outside all Git worktrees.
+        let intake = private_directory(&root.join("intake"))?;
+        let published = private_directory(&root.join("published"))?;
+        let store = ReviewEvidenceStore::open(&published).map_err(denied)?;
+        if intake != root.join("intake") || published != root.join("published") {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        self.evidence = Some(Arc::new(PrivateEvidence {
+            intake,
+            root,
+            store,
+            ocr: Tesseract::new(executable, trained_data).map_err(denied)?,
+        }));
+        Ok(())
     }
 
     pub(crate) async fn grant(
@@ -110,9 +158,11 @@ impl CandidateProvision {
     ) -> Result<Option<(ArtifactTestGrant, [u8; 32])>, HarnessError> {
         let grants = self.grants.clone();
         let id = run.id;
-        let Some(file) = tokio::task::spawn_blocking(move || read_grant(&grants, id))
-            .await
-            .map_err(denied)??
+        let Some(file) = tokio::task::spawn_blocking(move || {
+            read_private::<GrantFile>(&grants, id, MAX_GRANT_BYTES)
+        })
+        .await
+        .map_err(denied)??
         else {
             return Ok(None);
         };
@@ -145,6 +195,7 @@ impl CandidateProvision {
         {
             return Err(HarnessError::ArtifactIntakeDenied);
         }
+        let evidence = self.evidence.clone();
         tokio::task::spawn_blocking(move || {
             let binding = digest_json(&json!({"purpose": "candidate-producer/v1", "grant": file}))?;
             let local_repository = file.local_repository.canonicalize().map_err(denied)?;
@@ -157,6 +208,28 @@ impl CandidateProvision {
                 .map(String::as_str)
                 .collect::<Vec<_>>();
             let scanner = SecretRules::compile(&rules).map_err(denied)?;
+            let scanner = Arc::new(scanner);
+            let guard = Arc::new(Guard {
+                repository: file.repository.clone(),
+                paths: file.text_paths,
+                evidence_names: file.review_artifact_names,
+                scanner: scanner.clone(),
+            });
+            let evidence = if guard.evidence_names.is_empty() {
+                None
+            } else {
+                let private = evidence.ok_or(HarnessError::ArtifactIntakeDenied)?;
+                if overlaps(&private.root, &local_repository)
+                    || guard.evidence_names.len() > ArtifactPolicy::default().max_review_artifacts
+                {
+                    return Err(HarnessError::ArtifactIntakeDenied);
+                }
+                Some(Arc::new(EvidenceGrant {
+                    private,
+                    guard: guard.clone(),
+                    scanner,
+                }))
+            };
             if inspect {
                 inspect_source(&local_repository, &file.inspected_base).map_err(denied)?;
             } else {
@@ -169,16 +242,82 @@ impl CandidateProvision {
                     repository: file.repository.clone(),
                     inspected_base: file.inspected_base,
                     local_repository,
-                    guard: Arc::new(Guard {
-                        repository: file.repository,
-                        paths: file.text_paths,
-                        scanner,
-                    }),
+                    guard,
+                    evidence,
                 },
                 binding,
             )))
         })
         .await
         .map_err(denied)?
+    }
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+struct PrivateEvidence {
+    root: PathBuf,
+    intake: PathBuf,
+    store: ReviewEvidenceStore,
+    ocr: Tesseract,
+}
+
+pub(super) struct EvidenceGrant {
+    private: Arc<PrivateEvidence>,
+    guard: Arc<Guard>,
+    scanner: Arc<SecretRules>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct EvidenceIntake {
+    version: u32,
+    run_id: RunId,
+    implementation_node: String,
+    implementation_output_sha256: String,
+    review_artifacts: Vec<ReviewArtifact>,
+}
+
+impl EvidenceGrant {
+    pub(super) fn store(&self) -> &ReviewEvidenceStore {
+        &self.private.store
+    }
+
+    pub(super) fn prepare(
+        &self,
+        run_id: RunId,
+        producer: &str,
+        output_sha256: [u8; 32],
+        mut artifact: ImplementationArtifact,
+        base: &InspectedArtifactBase<'_>,
+    ) -> Result<PreparedImplementationArtifact, HarnessError> {
+        let intake: EvidenceIntake =
+            read_private(&self.private.intake, run_id, MAX_MANIFEST_BYTES)?
+                .ok_or(HarnessError::ArtifactIntakeDenied)?;
+        if intake.version != 1
+            || intake.run_id != run_id
+            || intake.implementation_node != producer
+            || parse_digest(&intake.implementation_output_sha256).map_err(denied)? != output_sha256
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        let names = intake
+            .review_artifacts
+            .iter()
+            .map(|image| image.name.clone())
+            .collect::<BTreeSet<_>>();
+        if names != self.guard.evidence_names || names.len() != intake.review_artifacts.len() {
+            return Err(ArtifactError::PolicyDenied.into());
+        }
+        artifact.review_artifacts = intake.review_artifacts;
+        let guard = ReviewEvidenceGuard::new(&*self.guard, &*self.scanner, &self.private.ocr);
+        Ok(prepare_implementation_artifact(
+            &artifact,
+            base,
+            &ArtifactPolicy::default(),
+            &guard,
+        )?)
     }
 }

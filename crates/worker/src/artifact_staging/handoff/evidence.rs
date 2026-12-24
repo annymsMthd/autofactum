@@ -132,6 +132,60 @@ impl ReviewEvidenceStore {
             impl VisibleTextReader,
         >,
     ) -> Result<GithubPullRequestResult, EvidenceError> {
+        let descriptors = self.verify_submission(candidate, action, approved_digest, prepared)?;
+        if !guard.allows_repository(prepared.repository()) {
+            return Err(ArtifactError::PolicyDenied.into());
+        }
+        for image in prepared.review_artifacts() {
+            if !guard.allows_review_artifact(prepared.repository(), image.name()) {
+                return Err(ArtifactError::PolicyDenied.into());
+            }
+            guard.scan_bytes(image.name().as_bytes())?;
+            guard.scan_bytes(image.bytes())?;
+            guard.validate_and_scan_image(image)?;
+        }
+        self.submit_verified(
+            candidate,
+            action,
+            approved_digest,
+            provider,
+            prepared,
+            descriptors,
+        )
+        .await
+    }
+
+    /// For the scheduler only: the same immutable prepared value was just
+    /// built by the concrete image guard in blocking preflight under the
+    /// current exact-Run grant. Still verify candidate, evidence and approval
+    /// before interacting with the provider.
+    pub(crate) async fn submit_preflighted(
+        &self,
+        candidate: &VerifiedCandidate,
+        action: &ArtifactPullRequest,
+        approved_digest: &[u8; 32],
+        provider: &impl ArtifactPrProvider,
+        prepared: &PreparedImplementationArtifact,
+    ) -> Result<GithubPullRequestResult, EvidenceError> {
+        let descriptors = self.verify_submission(candidate, action, approved_digest, prepared)?;
+        self.submit_verified(
+            candidate,
+            action,
+            approved_digest,
+            provider,
+            prepared,
+            descriptors,
+        )
+        .await
+    }
+
+    fn verify_submission(
+        &self,
+        candidate: &VerifiedCandidate,
+        action: &ArtifactPullRequest,
+        approved_digest: &[u8; 32],
+        prepared: &PreparedImplementationArtifact,
+    ) -> Result<Vec<Image>, EvidenceError> {
         if &action.approval_digest() != approved_digest {
             return Err(HandoffError::ApprovalMismatch.into());
         }
@@ -158,17 +212,18 @@ impl ReviewEvidenceStore {
             return Err(EvidenceError::Mismatch);
         }
         check_limits(&descriptors)?;
-        if !guard.allows_repository(prepared.repository()) {
-            return Err(ArtifactError::PolicyDenied.into());
-        }
-        for image in prepared.review_artifacts() {
-            if !guard.allows_review_artifact(prepared.repository(), image.name()) {
-                return Err(ArtifactError::PolicyDenied.into());
-            }
-            guard.scan_bytes(image.name().as_bytes())?;
-            guard.scan_bytes(image.bytes())?;
-            guard.validate_and_scan_image(image)?;
-        }
+        Ok(descriptors)
+    }
+
+    async fn submit_verified(
+        &self,
+        candidate: &VerifiedCandidate,
+        action: &ArtifactPullRequest,
+        approved_digest: &[u8; 32],
+        provider: &impl ArtifactPrProvider,
+        prepared: &PreparedImplementationArtifact,
+        descriptors: Vec<Image>,
+    ) -> Result<GithubPullRequestResult, EvidenceError> {
         check_dir(&self.root)?;
         let result = candidate
             .submit_pull_request_inner(action, approved_digest, provider)

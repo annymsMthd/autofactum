@@ -400,8 +400,9 @@ parts, not just the decoded manifest. Oversize input fails with
 `size_exceeded`; the post-parse manifest limit remains independently in
 force. The worker accepts a direct v1 manifest or a legacy object with
 `files` and optional `summary`. Legacy files inherit the reserved base.
-This route rejects evidence-bearing manifests: ordinary node outputs are
-visible in lineage and must not carry image bytes.
+The A2A route rejects evidence-bearing manifests: ordinary node outputs are
+visible in lineage and must not carry image bytes. Use the private intake
+below for an explicitly granted screenshot.
 
 After preflight the worker reserves a durable digest covering the Run and
 pinned workflow, producer output, resolved test request, repository, base
@@ -423,7 +424,7 @@ cargo test --locked -p autofactum-worker --lib artifact_scheduler
 
 ### Opt-in scheduler publication (task 4.1 prerequisite)
 
-To use this text-only route, the pinned workflow must have exactly one
+To use this exact publication route, the pinned workflow must have exactly one
 `github.pull-request` node with `needs: [<marked test node>]` and
 `approval: {policy: manual}`. Its output schema must accept `url`, `number`,
 and `headSha`. The worker targets `main` at the granted commit, reserves a
@@ -453,9 +454,67 @@ through the exact GitHub adapter.
 
 No candidate provisioning is enabled in a deployed worker by this change.
 Live rollout still needs operator review and validation of the deployment
-resource envelope and toolchains, private evidence intake and authenticated
-retrieval, the UI, and a reviewed live Run with the tested tree, screenshots
+resource envelope and toolchains, the private intake and authenticated
+retrieval deployment, the UI, and a reviewed live Run with the tested tree, screenshots
 and PR. No live verification is claimed.
+
+### Opt-in scheduler private screenshot intake (task 4.1 prerequisite)
+
+This is an operator-only filesystem handoff, not a producer upload or API.
+When intentionally configuring it, set `AUTOFACUM_CANDIDATE_EVIDENCE_ROOT`
+to an absolute canonical, durable, private directory separate from the
+candidate root, Git, web roots, and runner mounts. Pre-create its `intake`
+and `published` children (all directories mode `0700`); protect all parents.
+Set `AUTOFACUM_EVIDENCE_TESSERACT` and `AUTOFACUM_EVIDENCE_TESSDATA` to the
+trusted executable and English trained-data directory (absolute paths).
+Keep these paths and the private directories out of producer/test control.
+
+Before producer dispatch, add an exact nonempty `reviewArtifactNames` list
+to that Run's grant (for example, `["review.png"]`). The grant is immutable
+once bound. Omit the list for existing text-only behavior; the worker will
+not open a sidecar for those Runs. An evidence grant requires the same
+manual PR route documented above and never falls back to text-only.
+
+After successful implementation output is persisted, an authorized operator
+verifies the sanitized screenshot was captured from the corresponding
+candidate in a trusted environment, then atomically installs mode `0600`
+`intake/<run UUID>.json`. Use the exact producer node and SHA-256 of the
+persisted producer output as serialized by the worker's JSON serializer
+(not the original A2A body or user-provided digest):
+
+```json
+{
+  "version": 1,
+  "runId": "<run UUID>",
+  "implementationNode": "implement",
+  "implementationOutputSha256": "<64 hex characters>",
+  "reviewArtifacts": [{
+    "name": "review.png",
+    "mediaType": "image/png",
+    "sizeBytes": 123,
+    "sha256": "<64 hex characters of decoded bytes>",
+    "contentBase64": "<base64 of decoded image bytes>"
+  }]
+}
+```
+
+The sidecar must match the complete granted name set and is capped at
+24 MiB before JSON decoding. The merged prepared batch obeys the regular
+artifact limits and screenshot guard below. Missing, mismatched, or rejected
+input holds testing/publication. The worker does not capture screenshots or
+independently attest what rendered them. Keep the same authorized sidecar
+through PR reconciliation; recovery rescans that input and verifies the
+durable test binding before deriving the existing approval digest. Changed
+evidence after test reservation requires a new governed Run. Only after
+verified PR readback is the attachment published to private storage; a
+failed publish leaves the PR node unresolved for read-only retry. No image
+bytes are added to workflow lineage, Git, the test runner or PR metadata.
+No intake retention/reaping is automatic; secure and retain input through
+handoff and apply the operator's private retention policy afterward.
+
+The local scheduler fixture uses a simulated OCR executable, runner and
+GitHub endpoint to exercise rejection and read-only restart recovery. The
+authenticated retrieval endpoint and review UI are not implemented.
 
 ### Local screenshot preflight (task 3.1)
 
