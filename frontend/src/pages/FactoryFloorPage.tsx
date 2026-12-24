@@ -1,19 +1,65 @@
 import {useCallback, useEffect, useState} from 'react';
 import {Link} from 'react-router-dom';
 import {api, jsonRequest, submitManifest} from '../api/client';
-import type {Approval, ApprovalData, RunDetails, RunSummary, StatusSettings} from '../api/types';
+import type {
+  Approval,
+  ApprovalData,
+  Destination,
+  DiscordSettings,
+  RunDetails,
+  RunSummary,
+  StatusSettings
+} from '../api/types';
 
 type RunsResponse = {runs: RunSummary[]};
 type SetupStart = {action_url: string; manifest: string};
+type ApprovalScope = {
+  connection: string;
+  guild_id: string;
+  channel_id: string;
+  thread_id?: string;
+};
 type Automation = {
   status?: string;
   target_repository?: string;
   workflow_repository?: string;
   workflow_path?: string;
   workflow_ref?: string;
+  approval_scope?: ApprovalScope;
 };
+type DiscordConnectionsResponse = {connections: DiscordSettings[]};
 type OpenClaw = {status: string; endpoint?: string; agent_id?: string};
 type OpenAi = {status: string; selected_model?: string; available_models?: string[]};
+
+type ApprovalDestinationOption = {value: string; label: string};
+
+function approvalScopeValue(scope?: ApprovalScope): string {
+  if (!scope) return '';
+  return JSON.stringify({
+    connection: scope.connection,
+    guild_id: scope.guild_id,
+    channel_id: scope.channel_id,
+    ...(scope.thread_id ? {thread_id: scope.thread_id} : {})
+  });
+}
+
+function approvalDestinationOptions(connections: DiscordSettings[]): ApprovalDestinationOption[] {
+  return connections.flatMap((connection) => {
+    if (connection.status !== 'ready' || !connection.id) return [];
+    return connection.destinations.map((destination: Destination) => {
+      const scope: ApprovalScope = {
+        connection: connection.id as string,
+        guild_id: destination.guildId,
+        channel_id: destination.channelId,
+        ...(destination.threadId ? {thread_id: destination.threadId} : {})
+      };
+      const target = destination.threadId
+        ? `${destination.guildId}/${destination.channelId}/${destination.threadId}`
+        : `${destination.guildId}/${destination.channelId}`;
+      return {value: approvalScopeValue(scope), label: `${connection.id} · ${target}`};
+    });
+  });
+}
 
 const emptyApprovals: ApprovalData = {
   approvals: [],
@@ -281,6 +327,7 @@ export function FactoryFloorPage() {
   const [github, setGithub] = useState<StatusSettings | null>(null);
   const [merge, setMerge] = useState<StatusSettings | null>(null);
   const [automation, setAutomation] = useState<Automation | null>(null);
+  const [discordConnections, setDiscordConnections] = useState<DiscordSettings[]>([]);
   const [openclaw, setOpenclaw] = useState<OpenClaw | null>(null);
   const [openai, setOpenai] = useState<OpenAi | null>(null);
   const [openclawToken, setOpenclawToken] = useState('');
@@ -308,6 +355,13 @@ export function FactoryFloorPage() {
     async () => setAutomation(await api<Automation>('/v1/automation/settings')),
     []
   );
+  const loadDiscordConnections = useCallback(
+    async () =>
+      setDiscordConnections(
+        (await api<DiscordConnectionsResponse>('/v1/discord/connections')).connections
+      ),
+    []
+  );
   const loadOpenClaw = useCallback(
     async () => setOpenclaw(await api<OpenClaw>('/v1/model-providers/openclaw')),
     []
@@ -325,6 +379,7 @@ export function FactoryFloorPage() {
         loadGithub(),
         loadMerge(),
         loadAutomation(),
+        loadDiscordConnections(),
         loadOpenClaw(),
         loadOpenAi()
       ]).catch(showError);
@@ -337,6 +392,7 @@ export function FactoryFloorPage() {
   }, [
     loadApprovals,
     loadAutomation,
+    loadDiscordConnections,
     loadGithub,
     loadMerge,
     loadOpenAi,
@@ -365,13 +421,15 @@ export function FactoryFloorPage() {
   async function saveAutomation(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
+    const approvalDestination = String(form.get('approvalDestination') ?? '');
     await api(
       '/v1/automation/settings',
       jsonRequest('PUT', {
         target_repository: form.get('target'),
         workflow_repository: form.get('workflowRepository'),
         workflow_path: form.get('workflowPath'),
-        workflow_ref: form.get('workflowRef')
+        workflow_ref: form.get('workflowRef'),
+        approval_scope: approvalDestination ? JSON.parse(approvalDestination) : null
       })
     );
     await loadAutomation();
@@ -536,6 +594,32 @@ export function FactoryFloorPage() {
                     Workflow ref
                     <input name="workflowRef" defaultValue={automation.workflow_ref ?? 'main'} />
                   </label>
+                  <label>
+                    Discord approval destination
+                    <select
+                      key={`${automation.approval_scope?.connection ?? 'none'}:${discordConnections.length}`}
+                      name="approvalDestination"
+                      defaultValue={approvalScopeValue(automation.approval_scope)}
+                    >
+                      <option value="">Not configured</option>
+                      {approvalDestinationOptions(discordConnections).map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                      {automation.approval_scope &&
+                      !approvalDestinationOptions(discordConnections).some(
+                        (option) => option.value === approvalScopeValue(automation.approval_scope)
+                      ) ? (
+                        <option value={approvalScopeValue(automation.approval_scope)} disabled>
+                          Saved destination is no longer ready or allowlisted
+                        </option>
+                      ) : null}
+                    </select>
+                  </label>
+                  <p className="muted">
+                    New runs receive this exact scope. Existing runs keep their pinned input.
+                  </p>
                   <button className="approve" type="submit">
                     Save automation
                   </button>

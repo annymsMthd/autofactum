@@ -25,6 +25,7 @@ export type ApprovalData = {
 };
 export type Destination = {guildId: string; channelId: string; threadId?: string};
 export type DiscordSettings = {
+  id?: string;
   status: string;
   application_id?: string;
   destinations: Destination[];

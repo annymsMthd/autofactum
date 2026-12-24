@@ -8,12 +8,29 @@ function responseFor(path: string): unknown {
   if (path === '/v1/runs') return {runs: []};
   if (path === '/v1/approvals')
     return {approvals: [], pull_request_gates: [], discord_human_gates: [], github_merges: []};
-  if (path === '/v1/automation/settings') return {repository: '', poll_interval_seconds: 30};
+  if (path === '/v1/automation/settings')
+    return {
+      status: 'ready',
+      target_repository: 'example/project',
+      workflow_repository: 'example/workflows',
+      workflow_path: 'workflows/issue-to-pr.yaml',
+      workflow_ref: 'main'
+    };
   if (path === '/v1/model-providers/openclaw') return {status: 'not_configured'};
   if (path === '/v1/model-providers/openai')
     return {status: 'not_configured', available_models: []};
   if (path === '/v1/github/settings' || path === '/v1/github/merge-settings')
     return {status: 'not_configured', repositories: [], available_repositories: []};
+  if (path === '/v1/discord/connections')
+    return {
+      connections: [
+        {
+          id: 'production',
+          status: 'ready',
+          destinations: [{guildId: '456', channelId: '789'}]
+        }
+      ]
+    };
   if (path === '/v1/discord/connections/production')
     return {status: 'not_configured', destinations: []};
   if (path === '/v1/discord/humans') return {humans: []};
@@ -59,5 +76,56 @@ describe('application routes', () => {
 
   it('renders accessible Discord management on a direct route', async () => {
     await expectAccessibleRoute('/discord', /^Discord$/i);
+  });
+
+  it('offers only ready allowlisted Discord approval destinations', async () => {
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <App />
+      </MemoryRouter>
+    );
+    const select = await screen.findByLabelText('Discord approval destination');
+    expect(select).toHaveTextContent('Not configured');
+    expect(select).toHaveTextContent('production · 456/789');
+  });
+
+  it('renders a stale saved approval destination as invalid', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = String(input);
+        const body =
+          path === '/v1/automation/settings'
+            ? {
+                status: 'ready',
+                target_repository: 'example/project',
+                workflow_repository: 'example/workflows',
+                workflow_path: 'workflows/issue-to-pr.yaml',
+                workflow_ref: 'main',
+                approval_scope: {
+                  connection: 'retired',
+                  guild_id: '456',
+                  channel_id: '789'
+                }
+              }
+            : path === '/v1/discord/connections'
+              ? {connections: []}
+              : responseFor(path);
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: {'content-type': 'application/json'}
+        });
+      })
+    );
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <App />
+      </MemoryRouter>
+    );
+    expect(
+      await screen.findByRole('option', {
+        name: 'Saved destination is no longer ready or allowlisted'
+      })
+    ).toBeDisabled();
   });
 });

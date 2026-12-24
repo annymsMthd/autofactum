@@ -245,6 +245,14 @@ Axum serves hashed files under `/assets/` and the SPA entry point for applicatio
 
 Frontend rollback uses the same immutable `AUTOFACUM_IMAGE_TAG` procedure as the API because the matching UI assets are packaged in that image. Keep PostgreSQL and `autofactum-state` intact. After rollback, verify `/ready`, load `/discord` directly, and confirm the entry point references a resolvable hashed asset.
 
+## Factory Discord approval destination
+
+The portable issue-to-PR workflow never contains deployment Discord IDs. Configure the exact approval destination in **Factory Floor → Automation** after the Discord connection is ready and its guild/channel/thread is allowlisted. The API accepts only a currently ready connection and an exact allowlisted destination, persists identifiers only, and returns no bot token or credential material.
+
+New governed issue runs receive the saved scope only when their pinned workflow declares the `approvalScope` input. Existing runs retain their original input and digest when settings change. A disconnected, invalid, or removed destination prevents creation of a new scoped run; repair the Discord connection or select another allowlisted destination before retrying. Clearing the selector stores an explicit not-configured state.
+
+Migration 0018 is additive and survives ordinary image rollback. Database backup/restore preserves the selected identifiers, while the Discord token remains in the protected state volume and must still match its stored fingerprint. After restore, verify both `/ready` and `/v1/automation/settings` before enabling issue intake.
+
 ## Production Line persistence
 
 Production Line identities, mutable drafts, and immutable published versions are stored in PostgreSQL. Draft updates require the current positive revision; stale or concurrent writers receive a conflict and change nothing. Publication validates through the v1alpha1 schema contract, stores canonical JSON with its exact SHA-256 digest, and assigns the next per-line version transactionally. Publishing the same unchanged draft revision is idempotent.

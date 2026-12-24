@@ -14,7 +14,8 @@ use autofactum_model_provider::{
 };
 use autofactum_runtime::{FixtureScheduler, SchedulerError};
 use autofactum_storage::{
-    AutomationSettingsRecord, NewBlueprintVersion, NewRun, PgRunRepository, StoreError,
+    AutomationSettingsRecord, DiscordApprovalScopeRecord, NewBlueprintVersion, NewRun,
+    PgRunRepository, StoreError,
 };
 use autofactum_workflow_schema::Blueprint;
 use axum::{
@@ -253,11 +254,23 @@ async fn automation_settings(State(state): State<ApiState>) -> Result<Json<Value
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SaveAutomationSettingsRequest {
     target_repository: String,
     workflow_repository: String,
     workflow_path: String,
     workflow_ref: String,
+    approval_scope: Option<DiscordApprovalScopeRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscordApprovalScopeRequest {
+    connection: String,
+    guild_id: String,
+    channel_id: String,
+    #[serde(default)]
+    thread_id: Option<String>,
 }
 
 async fn save_automation_settings(
@@ -284,6 +297,24 @@ async fn save_automation_settings(
     {
         return Err(ApiError::BadRequest("invalid automation settings".into()));
     }
+    let approval_scope = request
+        .approval_scope
+        .map(|scope| DiscordApprovalScopeRecord {
+            connection: scope.connection,
+            guild_id: scope.guild_id,
+            channel_id: scope.channel_id,
+            thread_id: scope.thread_id.filter(|value| !value.is_empty()),
+        });
+    if let Some(scope) = &approval_scope
+        && !state
+            .repository
+            .discord_approval_scope_is_ready(scope)
+            .await?
+    {
+        return Err(ApiError::BadRequest(
+            "Discord approval destination is not ready or allowlisted".into(),
+        ));
+    }
     let github = state.github_setup.settings().await?;
     let mut selected = github.repositories;
     for repository in [&request.target_repository, &request.workflow_repository] {
@@ -299,6 +330,7 @@ async fn save_automation_settings(
             workflow_repository: request.workflow_repository,
             workflow_path: request.workflow_path,
             workflow_ref: request.workflow_ref,
+            approval_scope,
         })
         .await?;
     automation_settings(State(state)).await
@@ -936,6 +968,9 @@ fn is_commit_identifier(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use autofactum_storage::{
+        AutomationSettingsRecord, DiscordApprovalScopeRecord, PgRunRepository,
+    };
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -972,7 +1007,8 @@ mod tests {
         )
         .unwrap();
         std::fs::write(ui.path().join("assets/index-test.js"), "export {};").unwrap();
-        let app = router(ApiState::new(pool).with_ui_directory(ui.path().into()));
+        let repository = PgRunRepository::new(pool.clone());
+        let app = router(ApiState::new(pool.clone()).with_ui_directory(ui.path().into()));
 
         for route in ["/", "/discord", "/runs/example"] {
             let response = app
@@ -1049,6 +1085,68 @@ mod tests {
             response_json(automation_settings).await["status"],
             "not_configured"
         );
+
+        let stale_scope = app
+            .clone()
+            .oneshot(
+                Request::put("/v1/automation/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "target_repository": "example/project",
+                            "workflow_repository": "example/workflows",
+                            "workflow_path": "workflows/issue-to-pr.yaml",
+                            "workflow_ref": "main",
+                            "approval_scope": {
+                                "connection": "missing",
+                                "guild_id": "456",
+                                "channel_id": "789"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_scope.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response_json(stale_scope).await["error"],
+            "Discord approval destination is not ready or allowlisted"
+        );
+
+        let approval_scope = DiscordApprovalScopeRecord {
+            connection: "production".into(),
+            guild_id: "456".into(),
+            channel_id: "789".into(),
+            thread_id: None,
+        };
+        repository
+            .save_automation_settings(&AutomationSettingsRecord {
+                target_repository: "example/project".into(),
+                workflow_repository: "example/workflows".into(),
+                workflow_path: "workflows/issue-to-pr.yaml".into(),
+                workflow_ref: "main".into(),
+                approval_scope: Some(approval_scope.clone()),
+            })
+            .await
+            .unwrap();
+        let configured = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/automation/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(configured.status(), StatusCode::OK);
+        let configured = response_json(configured).await;
+        assert_eq!(configured["approval_scope"]["connection"], "production");
+        assert_eq!(configured["approval_scope"]["guild_id"], "456");
+        assert_eq!(configured["approval_scope"]["channel_id"], "789");
+        assert!(configured["approval_scope"].get("thread_id").is_none());
+        assert!(!configured.to_string().contains("token"));
 
         let openclaw_settings = app
             .clone()

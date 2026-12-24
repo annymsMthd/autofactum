@@ -62,6 +62,12 @@ Credentials, authorization headers, message content, mutable profile fields, and
 
 Migration 0013 is additive and must not be reversed during application rollback. Do not delete identity, verification, watch, delivery, or interaction rows. Historical evidence remains non-authoritative to older application versions.
 
+## Factory approval destination
+
+Factory's standard delivery workflow receives its Discord scope from deployment-owned Automation settings rather than hardcoded workflow content. Factory Floor offers only ready connections and their exact allowlisted destinations. Saving revalidates the selection, and governed issue intake revalidates again before creating a new scoped run. Existing runs keep their pinned input even if the deployment selection later changes.
+
+This setting stores only connection and destination identifiers. The bot token remains in the protected service volume. A stale saved selection is shown as invalid and cannot authorize a new run until an operator selects a ready allowlisted destination or clears the scope.
+
 ## Discord-backed human approval gates
 
 A `gate.human-approval` node may reference the configured Discord connection and one exact allowlisted guild/channel/optional-thread destination. The worker persists a canonical subject containing the run, node, policy version, action digest, and, for pull requests, repository, pull-request number, and expected head SHA. It sends one approval message, seeds ✅ and ❌ reactions, and binds the reaction watch to that exact message and subject.

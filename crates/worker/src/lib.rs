@@ -12,7 +12,8 @@ use autofactum_github_adapter::{
 };
 use autofactum_model_provider::openclaw_a2a::OpenClawA2aService;
 use autofactum_storage::{
-    NewBlueprintVersion, NewPullRequestApprovalGate, NewRun, NodeExecutionStatus, PgRunRepository,
+    AutomationSettingsRecord, NewBlueprintVersion, NewPullRequestApprovalGate, NewRun,
+    NodeExecutionStatus, PgRunRepository,
 };
 use autofactum_workflow_schema::{Workflow, WorkflowBundle, WorkflowNode, WorkflowSource};
 use reqwest::Client;
@@ -88,16 +89,23 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             .await?
         {
             let run_id = deterministic_run_id(&settings.target_repository, issue.id);
-            let input = json!({
+            let base_input = json!({
                 "repository": settings.target_repository,
                 "issueNumber": issue.number,
                 "issue": issue,
             });
-            bundle.validate_input(&input)?;
-            match self.repository.load_run(run_id).await {
-                Ok(existing) if existing.input_sha256 == digest_json(&input)? => {}
-                Ok(_) => return Err(HarnessError::RunInputConflict),
+            let input = match self.repository.load_run(run_id).await {
+                Ok(existing) => {
+                    let expected = preserve_existing_approval_scope(base_input, &existing.input);
+                    if existing.input_sha256 != digest_json(&expected)? {
+                        return Err(HarnessError::RunInputConflict);
+                    }
+                    existing.input
+                }
                 Err(autofactum_storage::StoreError::RunNotFound(_)) => {
+                    let input =
+                        new_issue_run_input(&self.repository, &bundle, &settings, base_input)
+                            .await?;
                     self.repository
                         .ensure_run(&NewRun {
                             id: run_id,
@@ -106,9 +114,10 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                             input_sha256: digest_json(&input)?,
                         })
                         .await?;
+                    input
                 }
                 Err(error) => return Err(error.into()),
-            }
+            };
             let imported = self
                 .intake
                 .import(
@@ -584,6 +593,40 @@ fn bundle_file_path(file: &str) -> Result<&str, HarnessError> {
     Ok(file)
 }
 
+fn preserve_existing_approval_scope(mut base_input: Value, existing_input: &Value) -> Value {
+    if let Some(scope) = existing_input.get("approvalScope") {
+        base_input["approvalScope"] = scope.clone();
+    }
+    base_input
+}
+
+async fn new_issue_run_input(
+    repository: &PgRunRepository,
+    bundle: &WorkflowBundle,
+    settings: &AutomationSettingsRecord,
+    mut input: Value,
+) -> Result<Value, HarnessError> {
+    if bundle.workflow.spec.inputs.contains_key("approvalScope") {
+        input["approvalScope"] = match &settings.approval_scope {
+            Some(scope) => {
+                if !repository.discord_approval_scope_is_ready(scope).await? {
+                    return Err(HarnessError::ApprovalScopeNotReady);
+                }
+                json!({
+                    "status": "configured",
+                    "connection": scope.connection,
+                    "guildId": scope.guild_id,
+                    "channelId": scope.channel_id,
+                    "threadId": scope.thread_id,
+                })
+            }
+            None => json!({"status": "not_configured"}),
+        };
+    }
+    bundle.validate_input(&input)?;
+    Ok(input)
+}
+
 fn deterministic_run_id(repository: &str, issue_id: u64) -> RunId {
     RunId::from_uuid(uuid_from_digest(
         Sha256::digest(format!("github\0{repository}\0{issue_id}")).into(),
@@ -637,6 +680,8 @@ pub enum HarnessError {
     InvalidBundlePath,
     #[error("external issue run input conflicts with its existing durable run")]
     RunInputConflict,
+    #[error("Discord approval scope is not ready or allowlisted")]
+    ApprovalScopeNotReady,
     #[error("workflow node configuration is invalid")]
     InvalidNode,
     #[error("model output was not strict JSON")]
@@ -667,6 +712,9 @@ impl HarnessError {
             Self::InvalidNode | Self::RunInputConflict => {
                 "workflow node configuration is invalid".into()
             }
+            Self::ApprovalScopeNotReady => {
+                "Discord approval scope is not ready or allowlisted".into()
+            }
             Self::InvalidRuntimeDigest => "script runner runtime digest is invalid".into(),
             Self::UnsupportedMachine(_) => "workflow machine is unsupported".into(),
         }
@@ -685,12 +733,141 @@ mod tests {
         GithubPullRequestReviewApi, GithubToken, GithubWriteApi, PullRequestApprovalObservation,
         PullRequestApprovalPolicy, PullRequestPlan, PullRequestReceipt, PushReceipt,
     };
-    use autofactum_storage::{NewBlueprintVersion, NewRun};
+    use autofactum_storage::{DiscordApprovalScopeRecord, NewBlueprintVersion, NewRun};
     use axum::{Json, Router, extract::State, routing::post};
     use serde_json::{Value, json};
     use sqlx::PgPool;
 
     use super::*;
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn new_issue_inputs_receive_only_ready_declared_approval_scope(pool: PgPool) {
+        sqlx::query(
+            "INSERT INTO discord_connections
+                (id, application_id, public_key, bot_token_sha256)
+             VALUES ('production', '123', $1, $2)",
+        )
+        .bind(vec![1_u8; 32])
+        .bind(vec![2_u8; 32])
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO discord_connection_lifecycle (connection_id, status)
+             VALUES ('production', 'ready')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO discord_connection_destinations
+                (connection_id, guild_id, channel_id, thread_id)
+             VALUES ('production', '456', '789', '')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repository = PgRunRepository::new(pool.clone());
+        let settings = AutomationSettingsRecord {
+            target_repository: "example/project".into(),
+            workflow_repository: "example/workflows".into(),
+            workflow_path: "workflows/issue-to-pr.yaml".into(),
+            workflow_ref: "main".into(),
+            approval_scope: Some(DiscordApprovalScopeRecord {
+                connection: "production".into(),
+                guild_id: "456".into(),
+                channel_id: "789".into(),
+                thread_id: None,
+            }),
+        };
+        let scoped = WorkflowBundle::parse(
+            r#"
+apiVersion: autofactum.dev/v1alpha1
+kind: Workflow
+metadata: {name: scoped-input}
+spec:
+  inputs:
+    repository: {type: string, required: true}
+    issueNumber: {type: integer, required: true}
+    issue: {type: object, required: true}
+    approvalScope: {type: object, required: true}
+  nodes:
+    - id: inspect
+      machine: fixture.inspect
+      output:
+        schema:
+          inline: {type: object}
+"#,
+            BTreeMap::new(),
+            WorkflowSource {
+                repository: "example/workflows".into(),
+                commit: "a".repeat(40),
+                path: "workflows/scoped.yaml".into(),
+            },
+        )
+        .unwrap();
+        let input = new_issue_run_input(
+            &repository,
+            &scoped,
+            &settings,
+            json!({"repository":"example/project","issueNumber":73,"issue":{}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(input["approvalScope"]["status"], "configured");
+        assert_eq!(input["approvalScope"]["connection"], "production");
+        assert_eq!(input["approvalScope"]["guildId"], "456");
+        assert_eq!(input["approvalScope"]["channelId"], "789");
+
+        let unscoped = new_issue_run_input(
+            &repository,
+            &bundle(),
+            &settings,
+            json!({"repository":"example/project","issueNumber":73}),
+        )
+        .await
+        .unwrap();
+        assert!(unscoped.get("approvalScope").is_none());
+
+        sqlx::query(
+            "UPDATE discord_connection_lifecycle
+             SET status = 'disconnected' WHERE connection_id = 'production'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            new_issue_run_input(
+                &repository,
+                &scoped,
+                &settings,
+                json!({"repository":"example/project","issueNumber":74,"issue":{}}),
+            )
+            .await,
+            Err(HarnessError::ApprovalScopeNotReady)
+        ));
+    }
+
+    #[test]
+    fn existing_run_input_preserves_only_its_original_approval_scope() {
+        let base = json!({"repository":"example/project","issueNumber":73,"issue":{}});
+        assert_eq!(preserve_existing_approval_scope(base.clone(), &base), base);
+        let configured = json!({
+            "repository":"example/project",
+            "issueNumber":73,
+            "issue":{},
+            "approvalScope": {
+                "status":"configured",
+                "connection":"production",
+                "guildId":"456",
+                "channelId":"789"
+            }
+        });
+        assert_eq!(
+            preserve_existing_approval_scope(base, &configured),
+            configured
+        );
+    }
 
     #[test]
     fn bundle_file_references_are_repository_root_relative() {

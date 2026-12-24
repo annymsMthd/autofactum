@@ -144,11 +144,21 @@ pub struct GithubMergeAppCandidateRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscordApprovalScopeRecord {
+    pub connection: String,
+    pub guild_id: String,
+    pub channel_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AutomationSettingsRecord {
     pub target_repository: String,
     pub workflow_repository: String,
     pub workflow_path: String,
     pub workflow_ref: String,
+    pub approval_scope: Option<DiscordApprovalScopeRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1643,19 +1653,49 @@ impl PgRunRepository {
     ) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO automation_settings
-                (singleton, target_repository, workflow_repository, workflow_path, workflow_ref)
-             VALUES (true, $1, $2, $3, $4)
+                (singleton, target_repository, workflow_repository, workflow_path, workflow_ref,
+                 approval_connection_id, approval_guild_id, approval_channel_id,
+                 approval_thread_id)
+             VALUES (true, $1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (singleton) DO UPDATE SET
                 target_repository = EXCLUDED.target_repository,
                 workflow_repository = EXCLUDED.workflow_repository,
                 workflow_path = EXCLUDED.workflow_path,
                 workflow_ref = EXCLUDED.workflow_ref,
+                approval_connection_id = EXCLUDED.approval_connection_id,
+                approval_guild_id = EXCLUDED.approval_guild_id,
+                approval_channel_id = EXCLUDED.approval_channel_id,
+                approval_thread_id = EXCLUDED.approval_thread_id,
                 updated_at = now()",
         )
         .bind(&settings.target_repository)
         .bind(&settings.workflow_repository)
         .bind(&settings.workflow_path)
         .bind(&settings.workflow_ref)
+        .bind(
+            settings
+                .approval_scope
+                .as_ref()
+                .map(|scope| scope.connection.as_str()),
+        )
+        .bind(
+            settings
+                .approval_scope
+                .as_ref()
+                .map(|scope| scope.guild_id.as_str()),
+        )
+        .bind(
+            settings
+                .approval_scope
+                .as_ref()
+                .map(|scope| scope.channel_id.as_str()),
+        )
+        .bind(
+            settings
+                .approval_scope
+                .as_ref()
+                .and_then(|scope| scope.thread_id.as_deref()),
+        )
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1665,20 +1705,61 @@ impl PgRunRepository {
         &self,
     ) -> Result<Option<AutomationSettingsRecord>, StoreError> {
         let row = sqlx::query(
-            "SELECT target_repository, workflow_repository, workflow_path, workflow_ref
+            "SELECT target_repository, workflow_repository, workflow_path, workflow_ref,
+                    approval_connection_id, approval_guild_id, approval_channel_id,
+                    approval_thread_id
              FROM automation_settings WHERE singleton = true",
         )
         .fetch_optional(&self.pool)
         .await?;
         row.map(|row| {
+            let connection: Option<String> = row.try_get("approval_connection_id")?;
+            let approval_scope = if let Some(connection) = connection {
+                Some(DiscordApprovalScopeRecord {
+                    connection,
+                    guild_id: row.try_get("approval_guild_id")?,
+                    channel_id: row.try_get("approval_channel_id")?,
+                    thread_id: row.try_get("approval_thread_id")?,
+                })
+            } else {
+                None
+            };
             Ok(AutomationSettingsRecord {
                 target_repository: row.try_get("target_repository")?,
                 workflow_repository: row.try_get("workflow_repository")?,
                 workflow_path: row.try_get("workflow_path")?,
                 workflow_ref: row.try_get("workflow_ref")?,
+                approval_scope,
             })
         })
         .transpose()
+    }
+
+    pub async fn discord_approval_scope_is_ready(
+        &self,
+        scope: &DiscordApprovalScopeRecord,
+    ) -> Result<bool, StoreError> {
+        let thread_id = scope.thread_id.as_deref().unwrap_or("");
+        let ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM discord_connection_lifecycle lifecycle
+                JOIN discord_connection_destinations destination
+                  ON destination.connection_id = lifecycle.connection_id
+                WHERE lifecycle.connection_id = $1
+                  AND lifecycle.status = 'ready'
+                  AND destination.guild_id = $2
+                  AND destination.channel_id = $3
+                  AND destination.thread_id = $4
+            )",
+        )
+        .bind(&scope.connection)
+        .bind(&scope.guild_id)
+        .bind(&scope.channel_id)
+        .bind(thread_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(ready)
     }
 
     pub async fn save_model_provider_connection(
@@ -1896,14 +1977,93 @@ mod tests {
     use serde_json::json;
     use sqlx::PgPool;
 
-    use super::{MIGRATOR, NewBlueprintVersion, NewRun, PgRunRepository, StoreError};
+    use super::{
+        AutomationSettingsRecord, DiscordApprovalScopeRecord, MIGRATOR, NewBlueprintVersion,
+        NewRun, PgRunRepository, StoreError,
+    };
 
     #[test]
     fn embeds_all_migrations() {
         let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
         assert_eq!(
             versions,
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            [
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+            ]
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn automation_discord_scope_is_durable_and_must_remain_allowlisted(pool: PgPool) {
+        sqlx::query(
+            "INSERT INTO discord_connections
+                (id, application_id, public_key, bot_token_sha256)
+             VALUES ('production', '123', $1, $2)",
+        )
+        .bind(vec![1_u8; 32])
+        .bind(vec![2_u8; 32])
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO discord_connection_lifecycle (connection_id, status)
+             VALUES ('production', 'ready')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO discord_connection_destinations
+                (connection_id, guild_id, channel_id, thread_id)
+             VALUES ('production', '456', '789', '')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let repository = PgRunRepository::new(pool.clone());
+        let scope = DiscordApprovalScopeRecord {
+            connection: "production".into(),
+            guild_id: "456".into(),
+            channel_id: "789".into(),
+            thread_id: None,
+        };
+        assert!(
+            repository
+                .discord_approval_scope_is_ready(&scope)
+                .await
+                .unwrap()
+        );
+        let settings = AutomationSettingsRecord {
+            target_repository: "example/project".into(),
+            workflow_repository: "example/workflows".into(),
+            workflow_path: "workflows/issue-to-pr.yaml".into(),
+            workflow_ref: "main".into(),
+            approval_scope: Some(scope.clone()),
+        };
+        repository
+            .save_automation_settings(&settings)
+            .await
+            .unwrap();
+        drop(repository);
+
+        let restarted = PgRunRepository::new(pool.clone());
+        assert_eq!(
+            restarted.load_automation_settings().await.unwrap(),
+            Some(settings)
+        );
+        sqlx::query(
+            "UPDATE discord_connection_lifecycle
+             SET status = 'disconnected' WHERE connection_id = 'production'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            !restarted
+                .discord_approval_scope_is_ready(&scope)
+                .await
+                .unwrap()
         );
     }
 
