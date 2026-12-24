@@ -156,15 +156,40 @@ a fresh staging call discarded the scratch directory and produced the complete
 tree, and another restart after publication returned the same receipt without
 writing again. It also checks that a changed candidate ref is rejected.
 
-### Test and PR handoff (task 2.2, not enabled)
+### Exact-candidate test and PR handoff (task 2.2, local only)
 
-Persist the canonical prepared input or enough trusted data to reproduce it
-for the same Run/node/base/batch, and retain its candidate receipt. Materialize
-the receipt's tree into a separate runner checkout, without giving the runner
-write access to the durable object store. Bind the successful test receipt to
-that exact tree and verify the tested tree again before PR planning. Derive the
-full text changes for the existing PR adapter from verified objects rather
-than from the model output or a writable test checkout. On uncertain submission,
-reconcile the existing remote branch and PR for the recorded lineage before
-any retry. This slice does not perform provider reconciliation or UI dogfood
-verification.
+Persist the canonical prepared input (or enough trusted data to reproduce it
+for the same Run/node/base/batch) and retain the candidate receipt. The worker
+library materializes verified Git blobs with their executable bits into a
+separate source snapshot. The trusted runner must isolate the test process
+from the staging store and credentials, wait for all descendants to stop, and
+write generated outputs outside the snapshot. Symlinks and gitlinks in the
+candidate are not supported by this local runner handoff. A successful test
+receipt binds the Run, implementation node, repository, base, batch, tree,
+test node and runtime digest; store it in trusted worker state, not model
+outputs. A changed source snapshot or published candidate blocks handoff.
+
+PR planning rebuilds text changes from the verified Git tree, retaining file
+modes alongside the existing adapter's text plan. The approval digest includes
+the candidate, successful test and exact PR action. An approved action
+rechecks the candidate and observes the provider before a first submission.
+The provider must use the pinned parent and tested tree, and reject drift
+before publication. The worker records an intent durably before calling the
+provider. After a timeout or restart, it only reads provider state for that
+intent: a matching branch, parent, tree, action lineage and PR are reused.
+An absent, partial, unreadable or conflicting state does **not** authorize a
+second attempt; leave the intent intact and investigate. This includes a
+restart after recording intent but before sending a request.
+
+Reproduce the handoff fixtures with no external provider or database:
+
+```sh
+cargo test --locked -p autofactum-worker --lib artifact_staging
+```
+
+The fixtures exercise exact source bytes and modes, rejection of changed
+checkouts and published trees, approval mismatch, and a simulated lost
+acknowledgement recovered without a second submission. They use a local runner
+fixture and fake PR provider. The production Harness, script-runner transport,
+and live GitHub adapter are not wired to this contract; do not send these plans
+through the legacy publisher. No live PR or UI dogfood verification is claimed.

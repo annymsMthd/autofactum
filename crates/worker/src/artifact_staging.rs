@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+mod handoff;
+pub use handoff::*;
+
 const BASE: &str = "refs/autofactum/base";
 const CANDIDATE: &str = "refs/autofactum/candidate";
 
@@ -341,15 +344,7 @@ fn verify_tree(
     receipt: &CandidateReceipt,
     prepared: &PreparedImplementationArtifact,
 ) -> Result<(), StagingError> {
-    if oid(git, &format!("{BASE}^{{commit}}"))? != receipt.identity.base_sha
-        || oid(git, &format!("{CANDIDATE}^{{tree}}"))? != receipt.tree_sha
-        || oid(git, CANDIDATE)? != receipt.tree_sha
-    {
-        return Err(StagingError::InvalidCandidate);
-    }
-    let mut cmd = repo(git);
-    cmd.args(["fsck", "--full", "--no-reflogs", "--no-dangling"]);
-    run(cmd, None)?;
+    verify_objects(git, receipt)?;
     let mut cmd = repo(git);
     cmd.args([
         "diff-tree",
@@ -382,6 +377,19 @@ fn verify_tree(
             return Err(StagingError::InvalidCandidate);
         }
     }
+    Ok(())
+}
+
+fn verify_objects(git: &Path, receipt: &CandidateReceipt) -> Result<(), StagingError> {
+    if oid(git, &format!("{BASE}^{{commit}}"))? != receipt.identity.base_sha
+        || oid(git, &format!("{CANDIDATE}^{{tree}}"))? != receipt.tree_sha
+        || oid(git, CANDIDATE)? != receipt.tree_sha
+    {
+        return Err(StagingError::InvalidCandidate);
+    }
+    let mut cmd = repo(git);
+    cmd.args(["fsck", "--full", "--no-reflogs", "--no-dangling"]);
+    run(cmd, None)?;
     Ok(())
 }
 
@@ -597,7 +605,7 @@ mod tests {
         }
     }
 
-    fn source_git(path: &Path, args: &[&str]) -> Vec<u8> {
+    pub(super) fn source_git(path: &Path, args: &[&str]) -> Vec<u8> {
         let mut cmd = git_command();
         cmd.current_dir(path)
             .args([
@@ -610,7 +618,7 @@ mod tests {
         run(cmd, None).unwrap()
     }
 
-    fn fixture(root: &Path) {
+    pub(super) fn fixture(root: &Path) {
         let source = root.join("source");
         private_dir(&source).unwrap();
         private_dir(&root.join("store")).unwrap();
@@ -625,7 +633,7 @@ mod tests {
         source_git(&source, &["commit", "-qm", "fixture"]);
     }
 
-    fn run_id() -> RunId {
+    pub(super) fn run_id() -> RunId {
         RunId::from_uuid(uuid::Uuid::nil())
     }
 
@@ -658,7 +666,7 @@ mod tests {
         .unwrap()
     }
 
-    fn prepared(source: &Path) -> PreparedImplementationArtifact {
+    pub(super) fn prepared(source: &Path) -> PreparedImplementationArtifact {
         let original = "before\nkeep me\n";
         prepare(
             &base(source),
@@ -690,7 +698,7 @@ mod tests {
         parse_oid(source_git(source, &["rev-parse", "HEAD"])).unwrap()
     }
 
-    fn trusted(path: &Path) -> TrustedArtifactSource<'_> {
+    pub(super) fn trusted(path: &Path) -> TrustedArtifactSource<'_> {
         TrustedArtifactSource {
             repository: REPOSITORY,
             local_repository: path,
@@ -906,5 +914,300 @@ mod tests {
         );
         assert_eq!(fs::read(root.join("outside")).unwrap(), b"outside");
         assert!(source_git(&source, &["status", "--porcelain"]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::{tests::*, *};
+    use autofactum_github_adapter::GithubPullRequestResult;
+    use std::cell::Cell;
+
+    fn setup(root: &Path) -> VerifiedCandidate {
+        fixture(root);
+        let source = root.join("source");
+        source_git(&source, &["rm", "link"]);
+        source_git(&source, &["commit", "-qm", "regular-files-only"]);
+        ArtifactStagingStore::open(&root.join("store"))
+            .unwrap()
+            .stage(
+                run_id(),
+                "implementation",
+                &trusted(&source),
+                &prepared(&source),
+            )
+            .unwrap()
+    }
+
+    fn metadata() -> ArtifactPrMetadata<'static> {
+        ArtifactPrMetadata {
+            node_id: "open-pr",
+            base_branch: "main",
+            title: "Fixture",
+            commit_message: "Implement fixture",
+            body: "Fixture PR",
+        }
+    }
+
+    fn tested(candidate: &VerifiedCandidate, root: &Path) -> CandidateTestReceipt {
+        candidate
+            .test_in(root, "test", |checkout| {
+                assert_eq!(
+                    fs::read(checkout.join("a.rs")).unwrap(),
+                    b"after\nkeep me\n"
+                );
+                assert_eq!(
+                    fs::read(checkout.join("untouched.css")).unwrap(),
+                    b"\xff\r\n"
+                );
+                assert_eq!(
+                    fs::read(checkout.join("styles/new.css")).unwrap(),
+                    b".test {}\n"
+                );
+                assert_eq!(
+                    fs::metadata(checkout.join("a.rs"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o755
+                );
+                assert!(!checkout.join(".git").exists());
+                Ok([3; 32])
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn handoff_rejects_failed_tests_checkout_drift_and_foreign_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let candidate = setup(root.path());
+        assert_eq!(
+            candidate.test_in(root.path(), "test", |_| Err(HandoffError::TestFailed)),
+            Err(HandoffError::TestFailed)
+        );
+        for change in ["modify", "add", "delete", "symlink", "mode"] {
+            let outcome = candidate.test_in(root.path(), "test", |checkout| {
+                let file = checkout.join("b.ts");
+                match change {
+                    "modify" => fs::write(&file, b"drift").unwrap(),
+                    "add" => fs::write(checkout.join("extra"), b"extra").unwrap(),
+                    "delete" => fs::remove_file(file).unwrap(),
+                    "symlink" => {
+                        fs::remove_file(&file).unwrap();
+                        std::os::unix::fs::symlink("a.rs", file).unwrap();
+                    }
+                    "mode" => {
+                        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap()
+                    }
+                    _ => unreachable!(),
+                }
+                Ok([3; 32])
+            });
+            assert_eq!(outcome, Err(HandoffError::CheckoutDrift));
+        }
+        let receipt = tested(&candidate, root.path());
+        let source = root.path().join("source");
+        let foreign = ArtifactStagingStore::open(&root.path().join("store"))
+            .unwrap()
+            .stage(
+                RunId::from_uuid(uuid::Uuid::now_v7()),
+                "implementation",
+                &trusted(&source),
+                &prepared(&source),
+            )
+            .unwrap();
+        assert_eq!(candidate.receipt().tree_sha(), foreign.receipt().tree_sha());
+        assert_eq!(
+            foreign.plan_pull_request(&receipt, metadata()).unwrap_err(),
+            HandoffError::TestMismatch
+        );
+    }
+
+    struct FakeProvider {
+        submissions: Cell<usize>,
+        state: Cell<&'static str>,
+        publish_on_attempt: bool,
+    }
+
+    impl ArtifactPrProvider for FakeProvider {
+        async fn observe(
+            &self,
+            action: &ArtifactPullRequest,
+        ) -> Result<ArtifactPrObservation, HandoffError> {
+            let parent_sha = action.candidate().base_sha().into();
+            let sha = "a".repeat(40);
+            match self.state.get() {
+                "absent" => Ok(ArtifactPrObservation::Absent {
+                    base_sha: parent_sha,
+                }),
+                "advanced-base" => Ok(ArtifactPrObservation::Absent { base_sha: sha }),
+                "partial" => Ok(ArtifactPrObservation::Conflict),
+                "outage" => Err(HandoffError::Unresolved),
+                state => Ok(ArtifactPrObservation::Present {
+                    branch_head: sha.clone(),
+                    parent_sha,
+                    tree_sha: if state == "wrong-tree" {
+                        "b".repeat(40)
+                    } else {
+                        action.candidate().tree_sha().into()
+                    },
+                    action_digest: if state == "foreign-lineage" {
+                        [0; 32]
+                    } else {
+                        action.approval_digest()
+                    },
+                    base_branch: action.plan().base_branch.clone(),
+                    result: Box::new(GithubPullRequestResult {
+                        repository: action.plan().repository.clone(),
+                        branch: action.plan().head_branch.clone(),
+                        commit_sha: sha,
+                        pull_request_number: 42,
+                        pull_request_url: "https://example.test/fixture/repo/pull/42".into(),
+                        provider_request_ids: vec![],
+                    }),
+                }),
+            }
+        }
+
+        async fn submit_once(&self, _: &ArtifactPullRequest) -> Result<(), HandoffError> {
+            self.submissions.set(self.submissions.get() + 1);
+            if self.publish_on_attempt {
+                self.state.set("published");
+            }
+            Err(HandoffError::Unresolved)
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_recovers_lost_ack_and_never_submits_twice() {
+        let root = tempfile::tempdir().unwrap();
+        let candidate = setup(root.path());
+        let receipt = tested(&candidate, root.path());
+        let action = candidate.plan_pull_request(&receipt, metadata()).unwrap();
+        assert_eq!(
+            action
+                .plan()
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            ["a.rs", "b.ts", "styles/new.css"]
+        );
+        assert_eq!(action.plan().files[0].content, "after\nkeep me\n");
+        assert_eq!(action.modes()["a.rs"], "100755");
+        let approval = action.approval_digest();
+        let provider = FakeProvider {
+            submissions: Cell::new(0),
+            state: Cell::new("absent"),
+            publish_on_attempt: true,
+        };
+        assert_eq!(
+            candidate
+                .submit_pull_request(&action, &[0; 32], &provider)
+                .await,
+            Err(HandoffError::ApprovalMismatch)
+        );
+        assert_eq!(provider.submissions.get(), 0);
+        assert_eq!(
+            candidate
+                .submit_pull_request(&action, &approval, &provider)
+                .await,
+            Err(HandoffError::Unresolved)
+        );
+        assert_eq!(provider.submissions.get(), 1);
+        drop(candidate);
+        let source = root.path().join("source");
+        let restarted = ArtifactStagingStore::open(&root.path().join("store"))
+            .unwrap()
+            .stage(
+                run_id(),
+                "implementation",
+                &trusted(&source),
+                &prepared(&source),
+            )
+            .unwrap();
+        let receipt = serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let action = restarted.plan_pull_request(&receipt, metadata()).unwrap();
+        assert_eq!(action.approval_digest(), approval);
+        assert_eq!(
+            restarted
+                .submit_pull_request(&action, &approval, &provider)
+                .await
+                .unwrap()
+                .pull_request_number,
+            42
+        );
+        let changed = restarted
+            .plan_pull_request(
+                &receipt,
+                ArtifactPrMetadata {
+                    title: "Changed after first intent",
+                    ..metadata()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            restarted
+                .submit_pull_request(&changed, &changed.approval_digest(), &provider)
+                .await,
+            Err(HandoffError::Unresolved)
+        );
+        for state in ["foreign-lineage", "wrong-tree", "partial"] {
+            provider.state.set(state);
+            assert_eq!(
+                restarted
+                    .submit_pull_request(&action, &approval, &provider)
+                    .await,
+                Err(HandoffError::RemoteDrift)
+            );
+        }
+        for state in ["absent", "outage"] {
+            provider.state.set(state);
+            assert_eq!(
+                restarted
+                    .submit_pull_request(&action, &approval, &provider)
+                    .await,
+                Err(HandoffError::Unresolved)
+            );
+        }
+        assert_eq!(provider.submissions.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn handoff_blocks_base_and_published_tree_drift_before_submission() {
+        let root = tempfile::tempdir().unwrap();
+        let candidate = setup(root.path());
+        let receipt = tested(&candidate, root.path());
+        let action = candidate.plan_pull_request(&receipt, metadata()).unwrap();
+        let provider = FakeProvider {
+            submissions: Cell::new(0),
+            state: Cell::new("advanced-base"),
+            publish_on_attempt: false,
+        };
+        let digest = action.approval_digest();
+        assert_eq!(
+            candidate
+                .submit_pull_request(&action, &digest, &provider)
+                .await,
+            Err(HandoffError::RemoteDrift)
+        );
+        provider.state.set("absent");
+        let mut git = repo(candidate.git_dir());
+        git.args(["update-ref", CANDIDATE, &format!("{BASE}^{{tree}}")]);
+        run(git, None).unwrap();
+        assert_eq!(
+            candidate
+                .plan_pull_request(&receipt, metadata())
+                .unwrap_err(),
+            HandoffError::Staging(StagingError::InvalidCandidate)
+        );
+        assert_eq!(
+            candidate
+                .submit_pull_request(&action, &digest, &provider)
+                .await,
+            Err(HandoffError::Staging(StagingError::InvalidCandidate))
+        );
+        assert_eq!(provider.submissions.get(), 0);
     }
 }
