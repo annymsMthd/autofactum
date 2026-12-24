@@ -945,7 +945,14 @@ async fn insert_event(
     payload: &Value,
 ) -> Result<(), sqlx::Error> {
     let sequence: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM run_events WHERE run_id = $1",
+        "UPDATE workflow_runs
+         SET next_event_sequence = GREATEST(
+                 next_event_sequence,
+                 (SELECT COALESCE(MAX(sequence), 0) + 1
+                  FROM run_events WHERE run_id = $1)
+             ) + 1
+         WHERE id = $1
+         RETURNING next_event_sequence - 1",
     )
     .bind(run_id.into_uuid())
     .fetch_one(&mut **transaction)
@@ -1476,6 +1483,17 @@ spec:
                 .count(),
             1
         );
+        let cursor_is_current: bool = sqlx::query_scalar(
+            "SELECT next_event_sequence =
+                    (SELECT COALESCE(MAX(sequence), 0) + 1
+                     FROM run_events WHERE run_id = $1)
+             FROM workflow_runs WHERE id = $1",
+        )
+        .bind(run_id.into_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(cursor_is_current);
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]

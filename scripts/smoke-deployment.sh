@@ -61,7 +61,7 @@ fi
 MIGRATIONS=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
   psql --username autofactum --dbname autofactum --tuples-only --no-align \
   --command 'SELECT count(*) FROM _sqlx_migrations WHERE success')
-test "$MIGRATIONS" -ge 18
+test "$MIGRATIONS" -ge 19
 
 FACTORY_FLOOR=$(curl --fail --silent "http://127.0.0.1:$PORT/")
 ASSET_PATH=$(sed -n 's/.*src="\(\/assets\/[^"]*\)".*/\1/p' <<<"$FACTORY_FLOOR")
