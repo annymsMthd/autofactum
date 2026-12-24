@@ -1,5 +1,4 @@
 import {useCallback, useEffect, useState} from 'react';
-import {Link} from 'react-router-dom';
 import {api, jsonRequest} from '../api/client';
 import type {
   Destination,
@@ -119,15 +118,6 @@ export function DiscordPage() {
 
   return (
     <>
-      <header>
-        <div>
-          <p className="eyebrow">Autofactum / Settings</p>
-          <h1>Discord</h1>
-        </div>
-        <nav>
-          <Link to="/">← Factory Floor</Link>
-        </nav>
-      </header>
       {error ? (
         <div className="error-banner" role="alert">
           <span>{error}</span>

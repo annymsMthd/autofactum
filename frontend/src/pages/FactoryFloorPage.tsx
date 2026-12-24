@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useState} from 'react';
-import {Link} from 'react-router-dom';
+import {useSearchParams} from 'react-router-dom';
 import {api, jsonRequest, submitManifest} from '../api/client';
 import type {
   Approval,
@@ -88,13 +88,15 @@ function GithubSettings({
   settings,
   merge,
   reload,
-  onError
+  onError,
+  hidden = false
 }: {
   title: string;
   settings: StatusSettings | null;
   merge: boolean;
   reload: () => Promise<void>;
   onError: (error: unknown) => void;
+  hidden?: boolean;
 }) {
   const [selected, setSelected] = useState<string[]>([]);
   useEffect(() => setSelected(settings?.repositories ?? []), [settings]);
@@ -128,7 +130,11 @@ function GithubSettings({
   }
   const run = (action: () => Promise<void>) => () => action().catch(onError);
   return (
-    <section id={merge ? 'github-merge-settings' : 'github-settings'} className="wide">
+    <section
+      id={merge ? 'github-merge-settings' : 'github-settings'}
+      className="wide"
+      hidden={hidden}
+    >
       <h2>{title}</h2>
       <div className="content settings-grid">
         {!settings ? (
@@ -318,7 +324,7 @@ function ApprovalCards({
   );
 }
 
-export function FactoryFloorPage() {
+export function FactoryFloorPage({area}: {area: 'operations' | 'automation' | 'integrations'}) {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [selectedRun, setSelectedRun] = useState<string>();
   const [details, setDetails] = useState<RunDetails>();
@@ -333,6 +339,7 @@ export function FactoryFloorPage() {
   const [openclawToken, setOpenclawToken] = useState('');
   const [openaiKey, setOpenaiKey] = useState('');
   const [error, setError] = useState('');
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const showError = useCallback(
     (value: unknown) => setError(value instanceof Error ? value.message : 'Unexpected error'),
@@ -401,10 +408,20 @@ export function FactoryFloorPage() {
     showError
   ]);
 
-  async function inspect(runId: string) {
+  async function inspect(runId: string, updateLocation = true) {
     setSelectedRun(runId);
+    if (updateLocation) setSearchParams({run: runId});
     setDetails(await api<RunDetails>(`/v1/runs/${encodeURIComponent(runId)}`));
   }
+
+  const requestedRun = searchParams.get('run');
+  useEffect(() => {
+    if (!requestedRun || requestedRun === selectedRun) return;
+    setSelectedRun(requestedRun);
+    void api<RunDetails>(`/v1/runs/${encodeURIComponent(requestedRun)}`)
+      .then(setDetails)
+      .catch(showError);
+  }, [requestedRun, selectedRun, showError]);
   async function decide(approval: Approval, decision: 'approve' | 'reject') {
     if (!actor.trim()) throw new Error('Decision actor is required.');
     await api(
@@ -458,18 +475,9 @@ export function FactoryFloorPage() {
   const safe = (action: () => Promise<void>) => () => action().catch(showError);
   return (
     <>
-      <header>
-        <div>
-          <p className="eyebrow">Autofactum / Operations</p>
-          <h1>Factory Floor</h1>
-        </div>
-        <nav aria-label="Operator areas">
-          <Link to="/discord">Discord settings</Link>
-        </nav>
-      </header>
       {error ? <ErrorBanner message={error} clear={() => setError('')} /> : null}
-      <main className="dashboard">
-        <section>
+      <main className={`dashboard area-${area}`}>
+        <section hidden={area !== 'operations'}>
           <h2>Recent runs</h2>
           <div className="content">
             {runs.length ? (
@@ -489,7 +497,7 @@ export function FactoryFloorPage() {
             )}
           </div>
         </section>
-        <section>
+        <section hidden={area !== 'operations'}>
           <h2>Inspection lineage</h2>
           <div className="content">
             {details ? (
@@ -518,7 +526,7 @@ export function FactoryFloorPage() {
             )}
           </div>
         </section>
-        <section>
+        <section hidden={area !== 'operations'}>
           <h2>Pending approvals</h2>
           <div className="content">
             <label htmlFor="actor">Decision actor</label>
@@ -541,6 +549,7 @@ export function FactoryFloorPage() {
           merge={false}
           reload={loadGithub}
           onError={showError}
+          hidden={area !== 'integrations'}
         />
         <GithubSettings
           title="GitHub merge identity"
@@ -548,8 +557,9 @@ export function FactoryFloorPage() {
           merge
           reload={loadMerge}
           onError={showError}
+          hidden={area !== 'integrations'}
         />
-        <section className="wide">
+        <section className="wide" hidden={area !== 'automation'}>
           <h2>Automation</h2>
           <div className="content">
             {automation ? (
@@ -630,7 +640,7 @@ export function FactoryFloorPage() {
             )}
           </div>
         </section>
-        <section className="wide">
+        <section className="wide" hidden={area !== 'integrations'}>
           <h2>AI providers</h2>
           <div className="content settings-grid">
             <form onSubmit={(event) => void configureOpenClaw(event).catch(showError)}>

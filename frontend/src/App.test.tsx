@@ -6,6 +6,8 @@ import {App} from './App';
 
 function responseFor(path: string): unknown {
   if (path === '/v1/runs') return {runs: []};
+  if (path === '/v1/runs/test-run')
+    return {id: 'test-run', status: 'running', events: [], nodes: []};
   if (path === '/v1/approvals')
     return {approvals: [], pull_request_gates: [], discord_human_gates: [], github_merges: []};
   if (path === '/v1/automation/settings')
@@ -64,23 +66,51 @@ async function expectAccessibleRoute(route: string, heading: RegExp) {
       <App />
     </MemoryRouter>
   );
-  await screen.findByRole('heading', {name: heading});
+  await screen.findByRole('heading', {name: heading, level: 1});
   await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
   expect((await axe(container)).violations).toEqual([]);
 }
 
 describe('application routes', () => {
-  it('renders an accessible Factory Floor', async () => {
-    await expectAccessibleRoute('/', /Factory Floor/i);
+  it('renders accessible focused operator areas', async () => {
+    await expectAccessibleRoute('/', /^Operations$/i);
+    cleanup();
+    await expectAccessibleRoute('/automation', /^Automation$/i);
+    cleanup();
+    await expectAccessibleRoute('/integrations', /^Integrations$/i);
+    cleanup();
+    await expectAccessibleRoute('/discord', /^Discord$/i);
   });
 
-  it('renders accessible Discord management on a direct route', async () => {
-    await expectAccessibleRoute('/discord', /^Discord$/i);
+  it('exposes the shared primary navigation with an active route', async () => {
+    render(
+      <MemoryRouter initialEntries={['/integrations']}>
+        <App />
+      </MemoryRouter>
+    );
+    expect(await screen.findByRole('navigation', {name: 'Primary'})).toBeInTheDocument();
+    expect(screen.getByRole('link', {name: 'Integrations'})).toHaveAttribute(
+      'aria-current',
+      'page'
+    );
+    expect(screen.getByRole('link', {name: 'Operations'})).toBeInTheDocument();
+    expect(screen.getByRole('link', {name: 'Automation'})).toBeInTheDocument();
+    expect(screen.getByRole('link', {name: 'Discord'})).toBeInTheDocument();
+  });
+
+  it('preserves direct run query links on the operations route', async () => {
+    render(
+      <MemoryRouter initialEntries={['/?run=test-run']}>
+        <App />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText('test-run')).toBeInTheDocument();
+    expect(screen.getByText('running')).toBeInTheDocument();
   });
 
   it('offers only ready allowlisted Discord approval destinations', async () => {
     render(
-      <MemoryRouter initialEntries={['/']}>
+      <MemoryRouter initialEntries={['/automation']}>
         <App />
       </MemoryRouter>
     );
@@ -118,7 +148,7 @@ describe('application routes', () => {
       })
     );
     render(
-      <MemoryRouter initialEntries={['/']}>
+      <MemoryRouter initialEntries={['/automation']}>
         <App />
       </MemoryRouter>
     );

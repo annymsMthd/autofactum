@@ -72,8 +72,10 @@ if grep -q 'Private key PEM' <<<"$FACTORY_ASSET"; then
   echo "Factory Floor unexpectedly exposes merge private-key entry" >&2
   exit 1
 fi
-DISCORD_ROUTE=$(curl --fail --silent "http://127.0.0.1:$PORT/discord")
-test "$DISCORD_ROUTE" = "$FACTORY_FLOOR"
+for route in operations automation integrations discord; do
+  DIRECT_ROUTE=$(curl --fail --silent "http://127.0.0.1:$PORT/$route")
+  test "$DIRECT_ROUTE" = "$FACTORY_FLOOR"
+done
 curl --fail --silent "http://127.0.0.1:$PORT/health" | jq -e '.status == "ok"' >/dev/null
 test "$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:$PORT/v1/not-a-route")" = "404"
 test "$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:$PORT/assets/missing.js")" = "404"
