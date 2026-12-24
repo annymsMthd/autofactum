@@ -803,3 +803,58 @@ Build stays denied until effective controls, dependency provisioning and
 cleanup are enforced and tested. Browser has no runnable policy. The #80
 deployment canary, rendered browser interaction, and reviewed live proof
 remain outstanding.
+
+### Offline Build v1 control probe (#90 enforcement)
+
+This operator-only probe runs fixed diagnostic code, not the frontend suite or
+candidate input. It does not listen for requests, issue receipts, or enable a
+profile. Use a disposable Linux cgroup-v2 environment with the exact trial
+image already present in the local Docker daemon. The operator needs existing
+daemon access; do not change host privileges or grant that access to a task.
+No image pulls, network traffic from the probe, credentials, repository
+worktrees, or daemon sockets belong in the container.
+
+First run the daemon-free regression fixtures:
+
+```sh
+python3 scripts/test-preflight-build.py
+```
+
+For the live control probe, use a trusted checkout and an operator-owned,
+disposable copy of the pinned Node distribution. Keep that copy immutable
+for the duration of the probe; a bind mount is read-only inside the container,
+not against changes from the host.
+
+```sh
+d=$(mktemp -d /tmp/autofactum-build-tool-fixture.XXXXXX)
+trap 'find "$d" -depth -delete' EXIT
+cp -a /path/to/trusted/pinned-node-distribution/. "$d"
+python3 scripts/preflight-build.py "$d"
+```
+
+The host checks container configuration before launch and after exit. Inside
+the pinned image the fixture checks cgroup-v2 CPU, RAM, swap and task limits,
+soft and hard process limits, bounded tmpfs and shared memory, effective
+read-only mounts, unprivileged identity, capabilities, seccomp, no new
+privileges, loopback-only networking, and the pinned distribution and
+Node/npm versions. It repeats control and toolchain checks before success and
+requires no OOM events. The host serializes invocations per operator, bounds
+combined output and attach time, and requires clean exit and confirmed
+container removal. Container runtime logging is disabled; the probe retains
+no stdout/stderr payload. The only writable test state is disposable.
+
+Fail closed on missing controls, drift, or failed cleanup. If the probe reports
+uncertain cleanup, or is interrupted and leaves a `pending` marker in
+`/tmp/autofactum-build-preflight-<uid>/`, inspect the local daemon for the exact
+disposable container name `autofactum-build-preflight-<uid>` before any retry.
+Confirm ownership (including the recorded container ID when present) before
+removing a leftover container, confirm its absence,
+then remove the marker with no probe active. Do not remove a container of
+unknown provenance or use this procedure on live state.
+
+Passing is evidence for this fixture on this host only. The probe does not
+establish effective resource limits under a full frontend build, verify an
+immutable candidate copy and lockfile-scoped dependency cache, reconcile the
+trial with Node 22 CI, or exercise a rendered browser with its sandbox intact.
+Build and Browser remain denied, Lightweight remains unchanged, and live
+intake stays off.
