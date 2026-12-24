@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 umask 077
-case ${1:-rehearse} in rehearse|serve) mode=${1:-rehearse} ;; *) echo "Usage: $0 [rehearse|serve]" >&2; exit 2 ;; esac
+case ${1:-rehearse} in rehearse|serve|rehearse-decisions) mode=${1:-rehearse} ;; *) echo "Usage: $0 [rehearse|serve|rehearse-decisions]" >&2; exit 2 ;; esac
 [[ $# -le 1 && $EUID -ne 0 ]] || exit 2
 export CANARY_DIR
 CANARY_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -24,14 +24,22 @@ version=$(docker version --format '{{.Server.Version}}')
 [[ ${version%%.*} =~ ^[0-9]+$ && ${version%%.*} -ge 28 ]] || { echo 'Docker Engine 28+ required' >&2; exit 1; }
 for image in "$CANARY_POSTGRES" "$CANARY_NGINX"; do docker image inspect "$image" >/dev/null; done
 [[ $(docker image inspect "$CANARY_API_RUNTIME" --format '{{.Id}}') == "$expected_api" ]] || { echo "Unexpected or unavailable API runtime image" >&2; exit 1; }
-[[ $(docker image inspect "$CANARY_WORKER_RUNTIME" --format '{{.Id}}') == "$expected_worker" ]] || { echo "Unexpected or unavailable OCR runtime image" >&2; exit 1; }
+if [[ $mode != rehearse-decisions ]]; then
+    [[ $(docker image inspect "$CANARY_WORKER_RUNTIME" --format '{{.Id}}') == "$expected_worker" ]] || { echo "Unexpected or unavailable OCR runtime image" >&2; exit 1; }
+fi
 # FROM tags are local preparation inputs; do not change them during the build.
 export CANARY_ROOT CANARY_PROJECT CANARY_DB_PASSWORD
 CANARY_ROOT=$(mktemp -d /tmp/autofactum-canary.XXXXXXXX)
 CANARY_PROJECT="autofactum-canary-${CANARY_ROOT##*.}"
 CANARY_PROJECT=${CANARY_PROJECT,,}
+compose_args=(-f "$CANARY_DIR/compose.yaml")
+if [[ $mode == rehearse-decisions ]]; then
+    compose_args+=(-f "$CANARY_DIR/decisions.compose.yaml")
+else
+    compose_args+=(--profile worker)
+fi
 compose() {
-    docker compose --project-name "$CANARY_PROJECT" --env-file /dev/null -f "$CANARY_DIR/compose.yaml" "$@"
+    docker compose --project-name "$CANARY_PROJECT" --env-file /dev/null "${compose_args[@]}" "$@"
 }
 resources() {
     local kind
@@ -94,9 +102,13 @@ issue() {
 }
 issue server server 127.0.0.1 1 serverAuth
 issue reviewer reviewer canary-reviewer 2 clientAuth
+if [[ $mode == rehearse-decisions ]]; then
+    # A trusted issuer and matching CN are not sufficient without serial 02.
+    issue reviewer ungranted canary-reviewer 3 clientAuth
+fi
 cp "$tls/server/ca.crt" "$tls/reviewer/ca.crt"
 rm -- "$tls/ca.key" "$tls/leaf.ext" "$tls/request.csr"
-if [[ $mode == rehearse ]]; then
+if [[ $mode != serve ]]; then
     # Same CN/serial, untrusted issuer: must not impersonate the reviewer.
     openssl req -x509 -newkey rsa:2048 -noenc -days 1 -set_serial 2 -subj /CN=canary-reviewer \
         -keyout "$tls/reviewer/rogue.key" -out "$tls/reviewer/rogue.crt" 2>/dev/null
@@ -104,15 +116,27 @@ fi
 
 # Avoid a concurrent fixture build replacing the root target/debug binaries.
 export CARGO_TARGET_DIR=${CANARY_CARGO_TARGET_DIR:-"$CANARY_ROOT/target"}
-cargo build --locked --offline --no-default-features -p autofactum-api -p autofactum-worker
-for binary in autofactum-api autofactum-worker; do
+packages=(-p autofactum-api)
+services=(api)
+features=()
+if [[ $mode == rehearse-decisions ]]; then
+    features=(--features autofactum-api/canary-review-decisions)
+else
+    packages+=(-p autofactum-worker)
+    services+=(worker)
+fi
+cargo build --locked --offline --no-default-features "${packages[@]}" "${features[@]}"
+for service in "${services[@]}"; do
+    binary="autofactum-$service"
     install -m 0755 "$CARGO_TARGET_DIR/debug/$binary" "$tls/build/$binary"
     strip "$tls/build/$binary"
 done
-install -m 0755 "${CANARY_GIT:-/usr/bin/git}" "$tls/build/git"
-compose build --pull=false api worker
+if [[ $mode != rehearse-decisions ]]; then
+    install -m 0755 "${CANARY_GIT:-/usr/bin/git}" "$tls/build/git"
+fi
+compose build --pull=false "${services[@]}"
 if ! compose up --no-build --pull never --wait --wait-timeout 90 -d; then
-    compose logs --no-color --tail 10 state-init api worker >&2 || true
+    compose logs --no-color --tail 10 state-init "${services[@]}" >&2 || true
     exit 1
 fi
 address=$(compose port ingress 8443)
@@ -130,6 +154,8 @@ curl_review --fail "$url/ready" >/dev/null
 if [[ $mode == serve ]]; then
     printf 'Read-only reviewer endpoint: %s\nReviewer material (local, private): %s\nCtrl-C to tear down.\n' "$url" "$tls/reviewer"
     while sleep 1; do :; done
+elif [[ $mode == rehearse-decisions ]]; then
+    source "$CANARY_DIR/rehearse-decisions.sh"
 else
     export CANARY_URL=$url
     source "$CANARY_DIR/rehearse.sh"

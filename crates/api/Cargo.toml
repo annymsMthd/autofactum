@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [features]
 docker-review-rehearsal = []
+canary-review-decisions = []
 
 [dependencies]
 autofactum-discord-adapter = { path = "../discord-adapter" }

@@ -1,3 +1,7 @@
+#[cfg(all(unix, feature = "canary-review-decisions"))]
+#[doc(hidden)]
+pub mod canary_review_decisions;
+
 #[cfg(all(unix, feature = "docker-review-rehearsal"))]
 mod docker_review_rehearsal;
 

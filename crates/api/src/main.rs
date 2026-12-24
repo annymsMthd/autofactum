@@ -10,6 +10,32 @@ async fn main() -> anyhow::Result<()> {
         .parse::<SocketAddr>()
         .context("AUTOFACUM_BIND must be a socket address")?;
     let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
+    let canary = match std::env::var("AUTOFACUM_CANARY_REVIEW_DECISIONS") {
+        Ok(value) if value == "1" => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("invalid synthetic canary mode"),
+    };
+    if canary {
+        #[cfg(all(unix, feature = "canary-review-decisions"))]
+        {
+            // Reject non-launcher connection targets before running migrations.
+            let options = database_url
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .map_err(|_| anyhow::anyhow!("invalid synthetic canary database URL"))?;
+            anyhow::ensure!(
+                options.get_host() == "postgres"
+                    && options.get_port() == 5432
+                    && options.get_database() == Some("canary")
+                    && options.get_username() == "canary"
+                    && options.get_socket().is_none(),
+                "synthetic canary requires the isolated Compose database"
+            );
+            let database = autofactum_storage::connect_and_migrate(&database_url).await?;
+            return autofactum_api::canary_review_decisions::serve(database).await;
+        }
+        #[cfg(not(all(unix, feature = "canary-review-decisions")))]
+        anyhow::bail!("synthetic canary mode is not compiled into this API");
+    }
     let database = autofactum_storage::connect_and_migrate(&database_url)
         .await
         .context("database startup migration failed")?;

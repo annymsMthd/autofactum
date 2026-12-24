@@ -51,6 +51,11 @@ services:
         mkdir -m 0700 /candidate/grants /candidate/staging /candidate/scratch
         chown 10001:10001 /candidate/grants /candidate/staging /candidate/scratch /candidate /intake /published
         chown 70:70 /database
+        if test -d /decision; then
+          test -z "$(ls -A /decision)"
+          chmod 0711 /decision
+          chown 10001:10001 /decision
+        fi
     volumes:
       - candidate:/candidate:nocopy
       - intake:/intake:nocopy
@@ -95,6 +100,7 @@ services:
     expose: ["3000"]
 
   worker:
+    profiles: [worker]
     <<: *runtime
     image: "${CANARY_PROJECT:?}-worker:local"
     build: {<<: *build, target: worker}

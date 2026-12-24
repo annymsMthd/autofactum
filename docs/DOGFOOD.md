@@ -40,6 +40,14 @@ Manual approval applies only to the exact digest in that lineage. Pull-request a
 
 A changed head or a missing, pending, or unsuccessful named check prevents the merge. The prior Discord decision cannot be reused for a changed head; the corrected action must receive a new bound decision.
 
+### Isolated #87 decision rehearsal
+
+For a one-shot HTTPS check of certificate-bound approve/reject against real
+storage, use [the synthetic decision rehearsal](../deploy/canary/README.md#one-shot-synthetic-decision-rehearsal).
+It uses a fresh disposable database and no worker, intake, provider, or
+publication path. The standard `serve` perimeter remains read-only. This
+does not authorize live review or satisfy the live #80 acceptance checklist.
+
 ## Recover after interruption
 
 Runs are recovered from their persisted Factory Floor state. After a restart or interruption:

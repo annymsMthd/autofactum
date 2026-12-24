@@ -107,13 +107,61 @@ volumes, and its exact `$project-api:local` and `$project-worker:local`
 tags. Check again before deleting the private scratch. Do not attach
 another project or reuse this database for a later run.
 
+## One-shot synthetic decision rehearsal
+
+On the same trusted local host, run:
+
+```sh
+deploy/canary/canary.sh rehearse-decisions
+```
+
+Use Docker Compose with `!override`/ `!reset` support (Compose 2.24.4+).
+Unlike `serve` and `rehearse`, this mode builds the API with
+`canary-review-decisions`, does not build or start the worker, and needs no OCR
+runtime. It opens a fresh disposable `canary` database, seeds two non-runnable
+synthetic manual approvals, and selects a separate API router that doesn't
+register intake, provider, evidence, settings, or publication routes. There
+is no TCP API listener. Only Nginx and the API mount the private decision
+socket volume after initialization. Nginx mounts it read-only and has no
+database network. Docker operators and the ingress process are trusted.
+
+The TLS CA issues one reviewer credential (serial 02) and one test credential
+with the same CN but ungranted serial 03. Only the verified serial 02 maps to
+`canary-reviewer`. Nginx authorizes the exact raw route and method, denies
+identity spoofing headers, strips client headers except Content-Type, and
+supplies its own actor assertion over the private socket. The backend
+requires that assertion, refuses unknown JSON fields (including
+`decided_by`), and independently checks the run, node and digest. Actual
+PostgreSQL storage transactions record the decisions; this router never calls
+the scheduler.
+
+The only decision endpoints are POST to
+`/v1/runs/00000000-0000-4000-8000-000000000087/approvals/synthetic-review` and
+the equivalent Run ending in `088`. The fixture digests are SHA-256 of the
+UTF-8 strings `canary-87 synthetic action A` and `canary-87 synthetic action B`
+(with no newline), respectively. The rehearsal exercises absent/untrusted
+and ungranted certificates, spoofed headers and body, wrong run/node,
+alternate paths, stale digests and replay. It approves A and rejects B over
+HTTPS and reads the actual decision rows and events from PostgreSQL, checking
+the exact actor, digest, node, status, and absence of provider/evidence
+side effects. An approved node is left in the normal storage transition
+(`running`); nothing executes it.
+
+The launcher automatically tears down the project, scratch and disposable
+database using the cleanup procedure above. This is not a persistent write
+endpoint: do not reuse or restart a seeded database, route real reviews here,
+or copy the socket/ingress trust model to production without separate review.
+The proof is for one dynamically issued synthetic principal and one-shot
+manual decisions, not human identity enrollment, revocation, recovery,
+real candidate review, or live publication.
+
 ## Remaining before a live canary
 
 This stack proves the perimeter and runtime startup, not the complete #80/#90
 pipeline. It does not stand up a GitHub installation, A2A peer, browser UI,
-candidate executor, evidence ACL delivery or approval mediator. A separately
-authorized live canary still needs trusted identity-to-decision mediation,
-an exact digest review, runnable candidate and coordinator agreement, complete
+candidate executor, evidence ACL delivery or production approval mediator. A
+separately authorized live canary still needs production identity-to-decision
+mediation, a real exact-digest review, runnable candidate and coordinator agreement, complete
 evidence/OCR acceptance fixtures (including rejection and revocation), exact
 live-head validation and operational cleanup/retention decisions. Do not
 turn on intake or forward the approval endpoint based on this rehearsal.

@@ -1,0 +1,23 @@
+# Only for the one-shot rehearse-decisions mode; never open a TCP API socket.
+services:
+  state-init:
+    volumes:
+      - decision:/decision:nocopy
+  api:
+    environment:
+      AUTOFACUM_CANARY_REVIEW_DECISIONS: "1"
+    networks: !override [api_db]
+    volumes: !override
+      - decision:/decision:nocopy
+    expose: !reset []
+  ingress:
+    networks: !override [edge]
+    volumes:
+      - type: bind
+        source: "${CANARY_DIR:?}/decisions.nginx.conf"
+        target: /canary/nginx.conf
+        read_only: true
+        bind: {create_host_path: false}
+      - decision:/decision:ro,nocopy
+volumes:
+  decision:
