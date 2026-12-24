@@ -1,6 +1,6 @@
 //! One-shot, worker-only OpenAI-compatible artifact transport.
 use reqwest::{Client, StatusCode, Url, header::HeaderValue};
-use serde::Deserialize;
+use serde::{Deserialize, de};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::PathBuf, time::Duration};
@@ -66,6 +66,8 @@ pub enum CompletionRejection {
     FinishNull,
     #[error("finish_reason")]
     FinishReason,
+    #[error("logprobs_non_null")]
+    LogprobsNonNull,
     #[error("message_schema")]
     MessageSchema,
     #[error("message_unknown_field")]
@@ -220,13 +222,16 @@ fn validate_completion(bytes: &[u8], key: &str) -> Result<String, CompletionReje
     use CompletionRejection::*;
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
     // Keep strict typed deserialization, including duplicate and unknown field rejection.
-    let completion: Completion =
+    let Object(completion): Object<Completion> =
         serde_path_to_error::deserialize(&mut decoder).map_err(classify_completion_error)?;
     decoder.end().map_err(|_| JsonSyntax)?;
-    let [choice] = completion.choices.as_slice() else {
+    let [Object(choice)] = completion.choices.as_slice() else {
         return Err(ChoiceCount);
     };
-    let message = &choice.message;
+    let Object(message) = &choice.message;
+    if choice.logprobs.is_some() {
+        return Err(LogprobsNonNull);
+    }
     let content = message.content.as_ref().ok_or(ContentMissing)?;
     if content.trim().is_empty() {
         return Err(ContentBlank);
@@ -379,10 +384,33 @@ fn read_key(path: &std::path::Path) -> Result<String, LiteLlmError> {
     Ok(trimmed.to_owned())
 }
 
+// JSON structs must arrive as objects, not as Serde's positional sequences.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct MapOnly<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> de::Visitor<'de> for MapOnly<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        d.deserialize_map(MapOnly(std::marker::PhantomData))
+    }
+}
+
 fn present_tool_usage<'de, D: serde::Deserializer<'de>>(
     d: D,
-) -> Result<Option<ToolUsage>, D::Error> {
-    ToolUsage::deserialize(d).map(Some)
+) -> Result<Option<Object<ToolUsage>>, D::Error> {
+    Object::deserialize(d).map(Some)
 }
 
 // LiteLLM's ChatGPT bridge may include accounting even for text-only
@@ -421,9 +449,9 @@ struct ImageUsage {
     #[serde(rename = "total_tokens")]
     _total: ZeroActivity,
     #[serde(rename = "input_tokens_details")]
-    _input_details: TokenDetails,
+    _input_details: Object<TokenDetails>,
     #[serde(rename = "output_tokens_details")]
-    _output_details: TokenDetails,
+    _output_details: Object<TokenDetails>,
 }
 
 #[derive(Deserialize)]
@@ -437,9 +465,9 @@ struct SearchUsage {
 #[serde(deny_unknown_fields)]
 struct ToolUsage {
     #[serde(rename = "image_gen")]
-    _image: ImageUsage,
+    _image: Object<ImageUsage>,
     #[serde(rename = "web_search")]
-    _search: SearchUsage,
+    _search: Object<SearchUsage>,
 }
 
 #[derive(Deserialize)]
@@ -456,6 +484,45 @@ struct AccessPrograms {
     _cyber: String,
 }
 
+// Allow only standard token accounting. Text/cached/reasoning token counts
+// are metadata; non-text or prediction activity is disallowed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Usage {
+    #[serde(rename = "prompt_tokens")]
+    _prompt: Option<u64>,
+    #[serde(rename = "completion_tokens")]
+    _completion: Option<u64>,
+    #[serde(rename = "total_tokens")]
+    _total: Option<u64>,
+    #[serde(rename = "prompt_tokens_details")]
+    _prompt_details: Option<Object<PromptTokenDetails>>,
+    #[serde(rename = "completion_tokens_details")]
+    _completion_details: Option<Object<CompletionTokenDetails>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PromptTokenDetails {
+    #[serde(rename = "cached_tokens")]
+    _cached: Option<u64>,
+    #[serde(rename = "audio_tokens")]
+    _audio: Option<ZeroActivity>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompletionTokenDetails {
+    #[serde(rename = "reasoning_tokens")]
+    _reasoning: Option<u64>,
+    #[serde(rename = "audio_tokens")]
+    _audio: Option<ZeroActivity>,
+    #[serde(rename = "accepted_prediction_tokens")]
+    _accepted_prediction: Option<ZeroActivity>,
+    #[serde(rename = "rejected_prediction_tokens")]
+    _rejected_prediction: Option<ZeroActivity>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Completion {
@@ -464,7 +531,7 @@ struct Completion {
         rename = "tool_usage",
         deserialize_with = "present_tool_usage"
     )]
-    _tool_usage: Option<ToolUsage>,
+    _tool_usage: Option<Object<ToolUsage>>,
     #[serde(default, rename = "input_transformations")]
     _transformations: [Value; 0],
     #[serde(rename = "frequency_penalty")]
@@ -472,10 +539,10 @@ struct Completion {
     #[serde(rename = "presence_penalty")]
     _presence_penalty: Option<f64>,
     #[serde(rename = "access_programs")]
-    _programs: Option<AccessPrograms>,
+    _programs: Option<Object<AccessPrograms>>,
     #[serde(rename = "image")]
-    _image: Option<ImageSettings>,
-    choices: Vec<Choice>,
+    _image: Option<Object<ImageSettings>>,
+    choices: Vec<Object<Choice>>,
     #[serde(default, rename = "id")]
     _id: Option<String>,
     #[serde(default, rename = "object")]
@@ -485,7 +552,7 @@ struct Completion {
     #[serde(default, rename = "model")]
     _model: Option<String>,
     #[serde(default, rename = "usage")]
-    _usage: Option<Value>,
+    _usage: Option<Object<Usage>>,
     #[serde(default, rename = "system_fingerprint")]
     _system_fingerprint: Option<String>,
     #[serde(default, rename = "service_tier")]
@@ -497,9 +564,8 @@ struct Completion {
 struct Choice {
     index: usize,
     finish_reason: String,
-    message: Message,
-    #[serde(default, rename = "logprobs")]
-    _logprobs: Option<Value>,
+    message: Object<Message>,
+    logprobs: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -576,6 +642,125 @@ mod tests {
             invalid.pointer_mut(parent).unwrap()[field] = value;
             assert!(check(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn litellm_requires_objects_for_completion_and_accounting() {
+        let mut body = completion("fixture");
+        let details = json!({"text_tokens":0,"image_tokens":0});
+        body["tool_usage"] = json!({"web_search":{"num_requests":0},"image_gen":{
+            "input_tokens":0,"output_tokens":0,"total_tokens":0,
+            "input_tokens_details":details,"output_tokens_details":details}});
+        body["image"] = json!({"context_compression":"fixture"});
+        body["access_programs"] = json!({"cyber":"fixture"});
+        body["usage"] = json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,
+            "prompt_tokens_details":{"cached_tokens":3,"audio_tokens":0},
+            "completion_tokens_details":{"reasoning_tokens":1,"audio_tokens":null,
+            "accepted_prediction_tokens":0,"rejected_prediction_tokens":0}});
+        body["choices"][0]["logprobs"] = Value::Null;
+
+        let check = |v: &Value| validate_completion(&serde_json::to_vec(v).unwrap(), KEY);
+        assert_eq!(check(&body).unwrap(), "fixture");
+        for path in [
+            "/usage",
+            "/usage/prompt_tokens_details",
+            "/usage/completion_tokens_details",
+        ] {
+            let mut nullable = body.clone();
+            *nullable.pointer_mut(path).unwrap() = Value::Null;
+            assert_eq!(check(&nullable).unwrap(), "fixture", "{path}");
+        }
+
+        for (path, value) in [
+            (
+                "",
+                json!([
+                    body["tool_usage"],
+                    [],
+                    null,
+                    null,
+                    null,
+                    null,
+                    body["choices"],
+                    null,
+                    null,
+                    null,
+                    null,
+                    body["usage"],
+                    null,
+                    null
+                ]),
+            ),
+            (
+                "/choices/0",
+                json!([0, "stop", body["choices"][0]["message"], null]),
+            ),
+            (
+                "/choices/0/message",
+                json!([
+                    "assistant",
+                    "fixture",
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null
+                ]),
+            ),
+            ("/image", json!(["fixture"])),
+            ("/access_programs", json!(["fixture"])),
+            (
+                "/tool_usage",
+                json!([
+                    body["tool_usage"]["image_gen"],
+                    body["tool_usage"]["web_search"]
+                ]),
+            ),
+            ("/tool_usage/image_gen", json!([0, 0, 0, details, details])),
+            ("/tool_usage/image_gen/input_tokens_details", json!([0, 0])),
+            ("/tool_usage/image_gen/output_tokens_details", json!([0, 0])),
+            ("/tool_usage/web_search", json!([0])),
+            ("/usage", json!([10, 2, 12, null, null])),
+            ("/usage", json!("not accounting")),
+            ("/usage", json!({"tool_calls":[]})),
+            ("/usage/prompt_tokens_details", json!([3, 0])),
+            ("/usage/prompt_tokens_details", json!({"tool_calls":[]})),
+            ("/usage/prompt_tokens_details/audio_tokens", json!(1)),
+            ("/usage/completion_tokens_details", json!([1, 0, 0, 0])),
+            (
+                "/usage/completion_tokens_details",
+                json!({"image_tokens":1}),
+            ),
+            ("/usage/completion_tokens_details/audio_tokens", json!(1)),
+            (
+                "/usage/completion_tokens_details/accepted_prediction_tokens",
+                json!(1),
+            ),
+            (
+                "/usage/completion_tokens_details/rejected_prediction_tokens",
+                json!(1),
+            ),
+            ("/usage/completion_tokens", json!(-1)),
+            ("/usage/prompt_tokens", json!("10")),
+            ("/usage/total_tokens", json!(12.5)),
+        ] {
+            let mut invalid = body.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(check(&invalid).is_err(), "accepted {path}: {invalid}");
+        }
+
+        for value in [json!({}), json!([]), json!(false)] {
+            let mut invalid = body.clone();
+            invalid["choices"][0]["logprobs"] = value;
+            assert_eq!(check(&invalid), Err(CompletionRejection::LogprobsNonNull));
+        }
+        let duplicate = body.to_string().replace(
+            r#""cached_tokens":3"#,
+            r#""cached_tokens":3,"cached_tokens":0"#,
+        );
+        assert!(validate_completion(duplicate.as_bytes(), KEY).is_err());
     }
 
     async fn listener() -> (tokio::net::TcpListener, String) {

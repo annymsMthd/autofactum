@@ -34,6 +34,13 @@ A2A session state, a model listing, or the general OpenAI settings.
 The provider submits once, with 128 KiB serialized request and 256 KiB response
 caps and a 60-second HTTP deadline. It accepts one complete assistant text
 choice; no tools, streaming, redirects, proxies, alternate routes or retries.
+The completion, choice, message and nested metadata must be JSON objects,
+not positional arrays. The optional usage object accepts only standard
+prompt, completion and total token counts and allowlisted nullable token
+details; audio and prediction counters must be zero when non-null. Separate
+tool accounting, if present, must report complete zero image and search
+counts. Unknown or duplicate keys, nonempty transformations, non-null
+logprobs and non-null message extensions are rejected.
 It accepts one patch and revalidates it against the approved Git context and
 workflow schema before completing the producer on the same Run. The ordinary
 node record holds only the validated artifact, schema digest and a provenance
@@ -62,8 +69,10 @@ instruction, schema, path, source hash and source bytes. Its only upstream
 is HTTP `127.0.0.1:4400/v1/chat/completions`, alias `factory-coding`.
 It never forwards worker headers, uses no proxy, follows no redirects,
 submits at most once, and passes the successful completion body unchanged
-to the strict worker. No master credential, provider body, or OAuth
-files are copied into the rehearsal or logged by the relay.
+to the strict worker only after the bounded body is complete. A premature
+EOF with bytes remaining under a declared Content-Length returns HTTP 502.
+No master credential, provider body, or OAuth files are copied into the
+rehearsal or logged by the relay.
 
 The host relay has a private Unix socket, not a TCP listener. The opt-in
 Compose overlay bridges this socket to worker loopback only; it mounts a
@@ -85,7 +94,18 @@ socket, and private files. If an upstream attempt fails or its submission
 state is uncertain, report it; do not resend the Run or normalize the
 gateway response. A disposable success does not enable production.
 
-### Sanitized attempt record — 2026-12-24
+### Passing real gateway rehearsal — 2026-12-24
+
+The opt-in rehearsal at commit `2e6ea9a` passed in 123.21 seconds on a
+fresh disposable Run with real LiteLLM and simulated GitHub
+([#94 rehearsal record](https://github.com/annymsMthd/autofactum/issues/94#issuecomment-8049080397)).
+This was an end-to-end rehearsal of that revision, not a real GitHub
+publication, production activation, or proof of gateway compatibility
+with the #94 parser and relay changes. Those changes were tested offline
+with synthetic responses, including a valid JSON body that was shorter
+than its declared Content-Length.
+
+### Earlier sanitized attempt record — 2026-12-24
 
 - **Real gateway, one fresh disposable Run:** the continuous worker imported
   the synthetic mock issue and sent the approved request over its loopback
@@ -110,9 +130,8 @@ gateway response. A disposable success does not enable production.
   environment; it is not a fresh end-to-end pass.
 - Both Compose projects verified removal of their containers, networks,
   volumes, trial images and private directories. No gateway configuration
-  or credentials were modified. Tasks 2.1 and 2.2 are not complete as
-  same-Run acceptance evidence. The next authorized attempt should capture
-  the sanitized worker reason without dumping or rewriting the completion.
+  or credentials were modified. This earlier trial did not provide
+  same-Run acceptance evidence; see the later passing rehearsal above.
 
 ### Offline follow-up
 
@@ -165,5 +184,6 @@ list and nested tool counters. It did not retain their values. The updated
 client accepts the observed accounting structure only with complete zero
 image and search counters. Settings are not instructions or permissions.
 Unknown fields, nonempty transformations and non-null message extensions
-remain forbidden. The fixtures use synthetic values; the original counter
-values and real end-to-end acceptance remain unverified.
+remain forbidden. The fixtures use synthetic values and do not establish
+what the earlier rejected responses contained. See the passing rehearsal
+above for real gateway evidence at `2e6ea9a`.

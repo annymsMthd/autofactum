@@ -119,6 +119,9 @@ def main(root):
                     while len(body) <= MAX_RESPONSE:
                         chunk = response.read1(min(8192, MAX_RESPONSE + 1 - len(body)))
                         if not chunk:
+                            # read1 returns EOF even when Content-Length bytes remain.
+                            if response.length not in (None, 0):
+                                raise ValueError("incomplete response")
                             break
                         body.extend(chunk)
                     if len(body) > MAX_RESPONSE or key.encode() in body or contains_key(json.loads(body), key):
