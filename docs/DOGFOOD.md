@@ -236,3 +236,41 @@ and resource-limit configuration, authenticated transport, and provisioned
 toolchains. The live exact-parent/tree GitHub adapter and evidence storage,
 authorization and review UI are also outstanding. No live run, PR or UI
 dogfood verification is claimed.
+
+### Local screenshot preflight (task 3.1)
+
+The Unix worker's `review_evidence::ReviewEvidenceGuard` wraps trusted
+repository/path policy. Evidence requires an explicit repository/name grant
+before base64 decoding; normal text-path permission is not an evidence grant.
+The guard also requires a trusted byte scanner (for example, local
+`SecretRules` compiled with nonempty operator-selected patterns) and an OCR
+reader. Neither the manifest nor the candidate may configure these components.
+
+- Keep the manifest's count and aggregate limits above. Each encoded image
+  after base64 decoding is at most 5 MiB, each side at most 4,096 pixels, and
+  each raster at most 8,388,608 pixels. The decoder allocation budget is
+  64 MiB, with a separate raster of at most 32 MiB. Run preflight with bounded
+  concurrency, away from request-serving and candidate processes.
+- Only still PNG and WebP are supported. PNG requires at most 4,096 chunks,
+  valid CRCs, contiguous pixel data, and no data after IEND. Ordinary color
+  and physical-dimension chunks and at most 64 KiB of literal PNG tEXt fields
+  are supported. Compressed text, EXIF, XMP, ICC profiles, and unknown
+  extensions are rejected as unscannable, not stripped and accepted. WebP
+  must have an exact RIFF length and a single VP8/VP8L image, optionally with
+  an extended still-image/alpha header. Animated images are rejected.
+- Scan the original filename and bytes, each supported metadata field, and
+  OCR text. OCR receives normalized RGB pixels as an anonymous temporary PPM
+  file, with white and (if transparent) black backgrounds. The local Tesseract
+  adapter requires trusted absolute executable/data paths and English trained
+  data. It has a 15-second deadline per pass, a 256 KiB stdout limit, and
+  rejects diagnostics, nonzero exit, invalid UTF-8, or missing OCR. No
+  screenshots, OCR output, or decoder/subprocess diagnostics belong in logs.
+- A clean scan is not proof of absence: byte rules only find configured
+  patterns, and English OCR can miss text (including stylized, small or
+  non-English text). Use only sanitized fixtures and do not accept an OCR or
+  scanner implementation that silently drops unsupported input.
+
+This preflight is not enabled in the deployed Factory. Task 3.2 must supply
+trusted Run authorization, private storage and retrieval, and bind evidence to
+the verified candidate tree and successful test receipt before attaching it
+to PR lineage. Do not put original images in Git, PR bodies, or public URLs.

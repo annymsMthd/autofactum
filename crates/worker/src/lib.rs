@@ -4,6 +4,8 @@ pub mod artifact_staging;
 mod candidate_execution;
 #[cfg(unix)]
 pub use candidate_execution::LocalCandidateTest;
+#[cfg(unix)]
+pub mod review_evidence;
 
 use std::{
     collections::{BTreeMap, HashMap},

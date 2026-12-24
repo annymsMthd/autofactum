@@ -7,6 +7,10 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+crc32fast = "1.5"
+image-webp = "0.2.5"
+png = "0.18.1"
+regex = "1.13"
 autofactum-discord-adapter = { path = "../discord-adapter" }
 autofactum-domain = { path = "../domain" }
 autofactum-github-adapter = { path = "../github-adapter" }
@@ -27,5 +31,6 @@ uuid.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 axum.workspace = true
 sqlx.workspace = true
