@@ -963,6 +963,70 @@ usable sandbox" diagnostic. No Chromium interaction was attempted in this
 run. The rendered trial below adds the actual Browser consumer; neither trial enables
 a Factory profile.
 
+#### Operator Docker adapter for a verified candidate (#90 / #80)
+
+`scripts/preflight-candidate-docker.py` is an operator-local, Docker-only
+adapter, not a deployed runner or a profile grant. From a trusted checkout,
+review and pin the adapter's own profile identity:
+
+```sh
+python3 scripts/preflight-candidate-docker.py profile browser  # or build
+python3 scripts/preflight-candidate-docker.py run browser \
+  --profile-sha256 "$reviewed_profile_digest" \
+  --receipt /private/staging/slot/published/receipt.json \
+  --receipt-sha256 "$verified_receipt_digest" \
+  --node-distribution "$d" --cache-seed /path/to/local/content-v2-parent
+```
+
+Use the exact `published/receipt.json` associated with the trusted Rust
+`VerifiedCandidate`; obtain the receipt digest from
+`VerifiedCandidate::docker_preflight_receipt_sha256()` on the verified
+handle (for example immediately after staging verification or retrieval).
+Do **not** compute the pin by hashing whatever receipt is currently on disk,
+or accept paths or pins from issue input or producer output. This change
+adds no live exporter. The operator, staging store, Docker daemon, local
+configuration and same-UID processes are trusted; the digest is a binding,
+not an authentication or authorization mechanism. Keep all host inputs
+immutable during the run. The adapter profiles are not interchangeable with
+Factory grant profiles, even when their names match.
+
+The adapter checks the base and candidate refs and Git objects before and
+after Docker, accepts only a nonempty frontend-only change, and copies only
+bounded, regular frontend blobs into private scratch. The package manifest,
+dependency lock and Node distribution must match the trial pins. Candidate
+code still executes *inside* the isolated build; this is not a general test
+for arbitrary repositories, dependencies, or back-end changes. The selected
+profile fixes the suite, image, mounts, and Browser configuration. The local
+Docker socket is used by the operator launcher only. Browser runs only
+after Build succeeds and its container is removed; it receives only the
+verified dist bind. No native fallback, remote Docker context, or image pull
+is offered. The same pending-marker recovery procedure applies.
+
+Only after success and cleanup does stdout receive one JSON preflight record
+with Run/repository/node/base/batch/tree lineage, receipt and profile digests,
+the tested frontend tree, Build identities and bounded metrics, and the
+Browser manifest/probe identities if selected. Keep the record private. It
+does not contain screenshots, raw logs, source bytes or approval, and it
+does not create a Factory test receipt, unlock a grant, or permit publishing.
+A failed preflight emits no success record.
+
+Daemon-free tests and disposable verified-candidate reproduction:
+
+```sh
+python3 scripts/test-preflight-build.py
+python3 scripts/test-preflight-candidate-docker.py
+AUTOFACTUM_PREFLIGHT_NODE="$d" AUTOFACTUM_PREFLIGHT_CACHE=/path/to/local/content-v2-parent \
+  cargo test --locked -p autofactum-worker --lib verified_candidate_docker_preflight -- --ignored --nocapture
+```
+
+Local reproduction staged and retrieved a synthetic frontend edit through
+`ArtifactStagingStore`, then passed both adapter profiles on the identical
+candidate tree `d6743839be522622a936f6a7542ef12c4c8801d0`. All six offline
+Build steps passed; the Browser run verified the dist manifest
+`2d9d67d92dd6e1b0bd120ee094b8fd2ed64cd8103ba83cd5f8f597b93549462b`
+and completed rendered navigation in sandboxed Chromium 145. This was a
+local fixture, not the reviewed #80 live canary.
+
 #### Opt-in rendered Browser trial
 
 On an already-provisioned, approved disposable **Linux amd64** runner, use

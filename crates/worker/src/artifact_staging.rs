@@ -91,6 +91,13 @@ impl VerifiedCandidate {
         &self.receipt
     }
 
+    /// Pin the published receipt bytes for the trusted operator preflight.
+    /// A digest must be obtained from this verified handle, not from intake
+    /// or by hashing an unverified receipt in the staging directory.
+    pub fn docker_preflight_receipt_sha256(&self) -> Result<String, StagingError> {
+        Ok(hex(&Sha256::digest(encode(&self.receipt)?)))
+    }
+
     /// Read-only object source. Never give a test process write access to this
     /// directory; use a separate checkout and verify the tree again at handoff.
     pub fn git_dir(&self) -> &Path {
@@ -800,6 +807,87 @@ mod tests {
         TrustedArtifactSource {
             repository: REPOSITORY,
             local_repository: path,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires operator-owned Node fixture, offline cache, and pinned local Docker images"]
+    fn verified_candidate_docker_preflight() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let store_root = tmp.path().join("store");
+        private_dir(&source).unwrap();
+        private_dir(&store_root).unwrap();
+        let archive = source_git(
+            &repo_root,
+            &[
+                "archive",
+                "363cf792425939954cd24e9c0a50b1823045a430",
+                "frontend",
+            ],
+        );
+        let mut tar = Command::new("/usr/bin/tar");
+        tar.current_dir(&source).arg("-xf").arg("-");
+        run(tar, Some(&archive)).unwrap();
+        source_git(&source, &["init", "--template=", "--object-format=sha1"]);
+        source_git(&source, &["add", "."]);
+        source_git(&source, &["commit", "-qm", "fixture"]);
+        let prepared = prepare(
+            &base(&source),
+            vec![TextChange::Add {
+                path: "frontend/src/docker-preflight-fixture.ts".into(),
+                content: "export const dockerPreflightFixture = true;\n".into(),
+            }],
+            &[],
+        );
+        let store = ArtifactStagingStore::open(&store_root).unwrap();
+        store
+            .stage(run_id(), NODE, &trusted(&source), &prepared)
+            .unwrap();
+        let verified = store.retrieve(run_id(), NODE, &prepared).unwrap();
+        let receipt = verified.git_dir().parent().unwrap().join("receipt.json");
+        let receipt_pin = verified.docker_preflight_receipt_sha256().unwrap();
+        assert_eq!(
+            receipt_pin,
+            hex(&Sha256::digest(fs::read(&receipt).unwrap()))
+        );
+        let adapter = || {
+            let mut python = Command::new("/usr/bin/python3");
+            python.arg(repo_root.join("scripts/preflight-candidate-docker.py"));
+            python
+        };
+        for name in ["build", "browser"] {
+            let mut profile_command = adapter();
+            profile_command.args(["profile", name]);
+            let profile: serde_json::Value =
+                serde_json::from_slice(&run(profile_command, None).unwrap()).unwrap();
+            let out = adapter()
+                .args(["run", name, "--receipt"])
+                .arg(&receipt)
+                .args(["--receipt-sha256", &receipt_pin, "--profile-sha256"])
+                .arg(profile["policySha256"].as_str().unwrap())
+                .arg("--node-distribution")
+                .arg(std::env::var_os("AUTOFACTUM_PREFLIGHT_NODE").unwrap())
+                .arg("--cache-seed")
+                .arg(std::env::var_os("AUTOFACTUM_PREFLIGHT_CACHE").unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let evidence: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(evidence["profile"], profile);
+            assert_eq!(
+                evidence["candidate"]["tree_sha"],
+                verified.receipt().tree_sha()
+            );
+            assert_eq!(evidence["receiptSha256"], receipt_pin);
+            assert_eq!(evidence["status"], "passed");
+            assert_eq!(evidence.get("browser").is_some(), name == "browser");
+            println!("{}", evidence);
         }
     }
 

@@ -116,18 +116,25 @@ def settings(p):
     }
 
 
+def git_command(*args, limit=1024 * 1024):
+    return command(("/usr/bin/git", "--no-replace-objects", *args), SETUP_TIMEOUT, limit,
+                   {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_LAZY_FETCH": "1",
+                    "GIT_ALLOW_PROTOCOL": ""})
+
+
 def snapshot(source):
-    """Materialize Git objects, not the index, working tree, filters or export attributes."""
-    def git(*args, limit=1024 * 1024):
-        return command(("/usr/bin/git", "--no-replace-objects",
-                        "-C", str(HERE.parent), *args), SETUP_TIMEOUT, limit,
-                       {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
-                        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_LAZY_FETCH": "1",
-                        "GIT_ALLOW_PROTOCOL": ""})
+    def git(*args):
+        return git_command("-C", str(HERE.parent), *args)
 
     require(git("rev-parse", f"{TRIAL_COMMIT}:frontend").strip() == TRIAL_TREE.encode(),
             "pinned frontend tree unavailable")
-    entries = git("ls-tree", "-rz", TRIAL_TREE).split(b"\0")
+    snapshot_tree(source, git, TRIAL_TREE)
+
+
+def snapshot_tree(source, git, tree):
+    """Materialize Git objects, not the index, working tree, filters or export attributes."""
+    entries = git("ls-tree", "-rz", tree).split(b"\0")
     require(entries.pop() == b"" and 0 < len(entries) <= 4096, "invalid frontend tree")
     total = 0
     for entry in entries:
@@ -188,7 +195,8 @@ def scoped_cache(lock, seed, dest, p):
 def archive_digest(path):
     with tempfile.TemporaryFile() as tar:
         subprocess.run(("/usr/bin/tar", *ARCHIVE_ARGS, "-C", str(path), "-cf", "-", "."),
-                       stdout=tar, stderr=subprocess.DEVNULL, check=True, timeout=SETUP_TIMEOUT)
+                       stdout=tar, stderr=subprocess.DEVNULL, check=True, timeout=SETUP_TIMEOUT,
+                       env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
         tar.seek(0)
         digest = hashlib.sha256()
         for chunk in iter(lambda: tar.read(65536), b""):
@@ -325,10 +333,11 @@ def decode_dist(output):
     return files, output[pos + len(DIST_END):]
 
 
-def artifact_manifest(files, p, trial, script):
+def artifact_manifest(files, p, trial, script, *, binding=None):
     return json.dumps({
         "version": "build-browser-dist-v1",
-        "commit": TRIAL_COMMIT, "tree": TRIAL_TREE, "policySha256": POLICY_HASH,
+        **({"commit": TRIAL_COMMIT, "tree": TRIAL_TREE} if binding is None else binding),
+        "policySha256": POLICY_HASH,
         "image": p["image_id"], "probeSha256": digest(script.encode()),
         "invocation": settings(p) | trial, "command": p["command"],
         "files": {name: {"bytes": len(data), "sha256": digest(data)}
@@ -653,6 +662,34 @@ def acquire_lock(lock):
         raise Denied("another Build preflight is active") from None
 
 
+def pinned_tool(path, p):
+    tool = path.resolve(strict=True)
+    require(tool.is_dir() and tool.parent == Path("/tmp") and tool.stat().st_uid == os.getuid()
+            and re.fullmatch(r"autofactum-build-tool-fixture[.][a-zA-Z0-9]+", tool.name),
+            "requires an operator-owned disposable Node copy under /tmp")
+    require(os.getuid() != 0 and p["concurrency"] == 1, "requires one non-root operator")
+    return tool
+
+
+@contextmanager
+def preflight_slot():
+    # No inherited credential helpers, remote Docker context, or proxy env.
+    def docker(*args, seconds=SETUP_TIMEOUT, limit=128 * 1024):
+        return command((*DOCKER, *args), seconds, limit, {"HOME": str(root), "PATH": "/usr/bin:/bin",
+                                                         "AUTOFACUM_PREFLIGHT_HOST_SENTINEL": "fixture"})
+
+    root = Path(f"/tmp/autofactum-build-preflight-{os.getuid()}")
+    root.mkdir(mode=0o700, exist_ok=True)
+    st = root.lstat()
+    require(not root.is_symlink() and st.st_uid == os.getuid() and st.st_mode & 0o777 == 0o700,
+            "unsafe lock directory")
+    with (root / "lock").open("a") as lock, tempfile.TemporaryDirectory(dir=root) as tmp:
+        acquire_lock(lock)
+        require(not (root / "native-pending").exists(),
+                "previous native Browser cleanup unconfirmed; inspect unit first")
+        yield docker, root, Path(tmp)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("node_distribution", type=Path,
@@ -683,26 +720,8 @@ def main():
     require(not handoff or (suite and not args.compare_node22),
             "artifact handoff requires the exact Build v1 cache and toolchain")
     p, script = policy(), probe_script(suite)
-    tool = args.node_distribution.resolve(strict=True)
-    require(tool.is_dir() and tool.parent == Path("/tmp") and tool.stat().st_uid == os.getuid()
-            and re.fullmatch(r"autofactum-build-tool-fixture[.][a-zA-Z0-9]+", tool.name),
-            "requires an operator-owned disposable Node copy under /tmp")
-    require(os.getuid() != 0 and p["concurrency"] == 1, "requires one non-root operator")
-    # No inherited credential helpers, remote Docker context, or proxy env.
-    def docker(*args, seconds=SETUP_TIMEOUT, limit=128 * 1024):
-        return command((*DOCKER, *args), seconds, limit, {"HOME": str(root), "PATH": "/usr/bin:/bin",
-                                                         "AUTOFACUM_PREFLIGHT_HOST_SENTINEL": "fixture"})
-
-    root = Path(f"/tmp/autofactum-build-preflight-{os.getuid()}")
-    root.mkdir(mode=0o700, exist_ok=True)
-    st = root.lstat()
-    require(not root.is_symlink() and st.st_uid == os.getuid() and st.st_mode & 0o777 == 0o700,
-            "unsafe lock directory")
-    with (root / "lock").open("a") as lock, tempfile.TemporaryDirectory(dir=root) as tmp:
-        acquire_lock(lock)
-        require(not (root / "native-pending").exists(),
-                "previous native Browser cleanup unconfirmed; inspect unit first")
-        scratch = Path(tmp)
+    tool = pinned_tool(args.node_distribution, p)
+    with preflight_slot() as (docker, root, scratch):
         inputs = {"/tool": tool, "/source": scratch / "source", "/cache": scratch / "cache"}
         for guest in ("/source", "/cache"):
             inputs[guest].mkdir(mode=0o755)
