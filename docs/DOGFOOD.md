@@ -1144,20 +1144,63 @@ schema, and the database receipt. Missing files are not recreated on
 successful-node recovery. The offline receipt is not accepted by the
 Lightweight runner or by the publication route.
 
+#### One-command offline orchestration
+
+Once the isolated Run, producer binding, and operator-reviewed slot are
+already provisioned as above, run the coordinator from a trusted checkout.
+It does not create either grant. Point `DATABASE_URL` at the already-migrated
+disposable PostgreSQL instance over TCP, then run:
+
+```sh
+/usr/bin/python3 -I scripts/coordinate-offline-candidate-docker.py \
+  --worker "$PWD/target/debug/autofactum-worker" \
+  --candidate-root /absolute/private/candidate-root \
+  --run RUN_UUID --slot /absolute/private/slot --grant GRANT_UUID --profile build \
+  --node-distribution "$d" --cache-seed /absolute/local/content-v2-parent
+```
+
+Use `browser` only with its matching grant; this runs its own fresh Build.
+The coordinator runs the compiled worker to reserve the request, uses the
+worker's verified staging key to locate the receipt, invokes the existing
+Docker-only adapter once, then reconciles through the worker again. Linux
+and `libseccomp.so.2` are required: the worker subprocess inherits no Docker
+descriptors or credentials and is denied Unix socket creation, including
+access to the local Docker socket even under the same operator account.
+The operator adapter does not receive `DATABASE_URL`.
+
+Only an exact durable worker pass returns exit 0. A pending worker exit 0,
+an adapter exit 0 without a verified result, or an unrecognized response
+does not count. Each worker invocation is capped at 60 seconds and the
+adapter invocation at 360 seconds (the tighter stage limits still apply).
+There is no indefinite polling or waiting on another process's claim.
+The coordinator atomically installs `coordinator-dispatch.json` before
+launch; the adapter's claim is still the execution authority. An existing
+dispatch marker or claim is never retried. Restart can verify or reconcile
+an already durable result, but cannot repeat an uncertain dispatch. On
+interruption or timeout, quarantine unresolved attempts; inspect the
+Docker pending marker and confirm cleanup as above. Do not delete either
+marker to retry. A new attempt needs separately reviewed authorization
+and a fresh slot after cleanup. Nothing here enables live intake, browser
+fallback, Run completion, or publication.
+
 Use only a disposable PostgreSQL database with permission to create test
 databases. Set `DATABASE_URL` to that instance after it is ready. Use the
 same trusted local npm cache and an operator-owned disposable copy of the
 exact pinned Node tree under `/tmp/autofactum-build-tool-fixture.*` for the
 operator test. Verify the full normalized tar digest, including directory
-modes; matching the Node and npm binaries alone is not enough:
+modes; matching the Node and npm binaries alone is not enough. The pinned
+Node 24.24.0 tree used here has a `0775` top-level directory; preserve it
+when copying rather than normalizing it to `0755`:
 
 ```sh
 cargo build --locked --offline -p autofactum-worker
 cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler
 export AUTOFACTUM_TEST_WORKER_BINARY="$PWD/target/debug/autofactum-worker"
 cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_isolated_docker_binary_restart -- --ignored --nocapture
+python3 scripts/test-coordinate-offline-candidate-docker.py
+cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_isolated_docker_coordinator_denials -- --ignored --nocapture
 AUTOFACTUM_PREFLIGHT_NODE="$d" AUTOFACTUM_PREFLIGHT_CACHE=/path/to/local/content-v2-parent \
-  cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_isolated_docker_binary_real -- --ignored --nocapture
+  cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_isolated_docker_coordinator_real -- --ignored --nocapture
 ```
 
 This proves test-node completion for isolated synthetic Build and Browser

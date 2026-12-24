@@ -12,6 +12,12 @@ pub(super) struct IsolatedDockerTest<'a> {
     pub profile: OfflineDockerProfile,
 }
 
+/// Reconciliation outcome and the verified staging key for operator dispatch.
+pub struct IsolatedDockerReconciliation {
+    pub state: OfflineDockerState,
+    pub staging_key: String,
+}
+
 /// Reconcile one previously prepared Run. Never drives a producer, runner,
 /// publication, approval, or Run-level transition.
 pub async fn reconcile_isolated_docker_run(
@@ -21,7 +27,7 @@ pub async fn reconcile_isolated_docker_run(
     slot: &Path,
     grant_id: Uuid,
     profile: OfflineDockerProfile,
-) -> Result<OfflineDockerState, HarnessError> {
+) -> Result<IsolatedDockerReconciliation, HarnessError> {
     let run = repository.load_run(run_id).await?;
     let pinned = repository
         .load_blueprint_version(run.blueprint_version_id)
@@ -76,7 +82,7 @@ pub(super) async fn reconcile_isolated_docker_test(
     grant: &ArtifactTestGrant,
     staging: Arc<ArtifactStagingStore>,
     config: IsolatedDockerTest<'_>,
-) -> Result<OfflineDockerState, HarnessError> {
+) -> Result<IsolatedDockerReconciliation, HarnessError> {
     let run_id = grant.run_id;
     let PinnedTest {
         bundle,
@@ -147,16 +153,25 @@ pub(super) async fn reconcile_isolated_docker_test(
     let (state, proof) = slot
         .reconcile_test(&candidate, task, recovering)
         .map_err(denied)?;
-    if state == OfflineDockerState::Failed {
+    let staging_key = candidate
+        .git_dir()
+        .parent() // published/
+        .and_then(Path::parent) // <staging key>/
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or(HarnessError::ArtifactIntakeDenied)?
+        .to_owned();
+    let outcome = IsolatedDockerReconciliation { state, staging_key };
+    if outcome.state == OfflineDockerState::Failed {
         repository.claim_candidate_test(run_id, &test.id).await?;
         repository
             .fail_node(run_id, &test.id, "isolated Docker test failed")
             .await?;
-        return Ok(state);
+        return Ok(outcome);
     }
     let Some(proof) = proof else {
         // No SQL claim while the external operator is waiting/running.
-        return Ok(state);
+        return Ok(outcome);
     };
     let output = json!({"status": "passed"});
     bundle.validate_output(test, &output)?;
@@ -188,7 +203,7 @@ pub(super) async fn reconcile_isolated_docker_test(
             .complete_candidate_test(run_id, &test.id, &output, &schema, &runtime, &receipt)
             .await?;
     }
-    Ok(state)
+    Ok(outcome)
 }
 
 fn denied(_: crate::offline_docker::DockerHandoffDenied) -> HarnessError {

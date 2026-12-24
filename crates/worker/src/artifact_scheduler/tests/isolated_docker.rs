@@ -156,6 +156,7 @@ impl Trial {
             config,
         )
         .await
+        .map(|outcome| outcome.state)
     }
 
     async fn reconcile(&self) -> Result<OfflineDockerState, HarnessError> {
@@ -449,6 +450,43 @@ impl Trial {
         path
     }
 
+    async fn coordinate(&self, pool: &PgPool, profile: &str, real: bool) -> std::process::Output {
+        use sqlx::ConnectOptions;
+        let mut command = tokio::process::Command::new("/usr/bin/python3");
+        let path = |name: &str| {
+            real.then(|| PathBuf::from(std::env::var_os(name).unwrap()))
+                .unwrap_or_else(|| self.slot.join("missing-fixture"))
+        };
+        command
+            .env(
+                "DATABASE_URL",
+                pool.connect_options().to_url_lossy().as_str(),
+            )
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../scripts/coordinate-offline-candidate-docker.py"),
+            )
+            .arg("--worker")
+            .arg(std::env::var_os("AUTOFACTUM_TEST_WORKER_BINARY").unwrap())
+            .arg("--candidate-root")
+            .arg(self.fixture.root.path())
+            .arg("--slot")
+            .arg(&self.slot)
+            .arg("--run")
+            .arg(self.fixture.grant.run_id.into_uuid().to_string())
+            .arg("--grant")
+            .arg(self.grant_id.to_string())
+            .arg("--profile")
+            .arg(profile)
+            .arg("--node-distribution")
+            .arg(path("AUTOFACTUM_PREFLIGHT_NODE"))
+            .arg("--cache-seed")
+            .arg(path("AUTOFACTUM_PREFLIGHT_CACHE"))
+            .output()
+            .await
+            .unwrap()
+    }
+
     async fn binary(&self, pool: &PgPool, profile: &str) -> std::process::Output {
         use sqlx::ConnectOptions;
         let binary = std::env::var_os("AUTOFACTUM_TEST_WORKER_BINARY").unwrap();
@@ -581,6 +619,119 @@ async fn artifact_scheduler_isolated_docker_binary_real(pool: PgPool) {
         assert!(trial.binary(&pool, arg).await.status.success());
         assert_eq!(trial.receipt().await.unwrap(), receipt);
         assert_eq!(trial.fixture.status().await, NodeExecutionStatus::Succeeded);
+        assert_eq!(trial.fixture.requests.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+#[ignore = "requires the compiled worker, Linux libseccomp and disposable PostgreSQL"]
+async fn artifact_scheduler_isolated_docker_coordinator_denials(pool: PgPool) {
+    let trial = Trial::prepare(pool.clone(), OfflineDockerProfile::Build, true).await;
+    let marker = trial.slot.join("coordinator-dispatch.json");
+    assert!(
+        !trial
+            .coordinate(&pool, "build", false)
+            .await
+            .status
+            .success()
+    );
+    assert!(!marker.exists());
+    assert!(!trial.slot.join("request.json").exists());
+    trial.record("grant.json", &trial.grant);
+    assert!(
+        !trial
+            .coordinate(&pool, "browser", false)
+            .await
+            .status
+            .success()
+    );
+    assert!(!marker.exists());
+    assert!(!trial.slot.join("request.json").exists());
+
+    // Existing claim without a result: the underlying worker exits zero, but
+    // orchestration must not return success or dispatch the adapter.
+    assert!(trial.binary(&pool, "build").await.status.success());
+    trial.record("claimed.json", &trial.grant);
+    let claim = fs::read(trial.slot.join("claimed.json")).unwrap();
+    let pending = trial.coordinate(&pool, "build", false).await;
+    assert!(!pending.status.success());
+    assert!(String::from_utf8_lossy(&pending.stderr).contains("claim is pending"));
+    assert!(!marker.exists());
+    assert_eq!(fs::read(trial.slot.join("claimed.json")).unwrap(), claim);
+    trial.assert_pending().await;
+
+    // A real adapter rejection produces a matching failure, not a receipt.
+    let rejected = Trial::prepare(pool.clone(), OfflineDockerProfile::Build, true).await;
+    rejected.record("grant.json", &rejected.grant);
+    assert!(
+        !rejected
+            .coordinate(&pool, "build", false)
+            .await
+            .status
+            .success()
+    );
+    assert!(rejected.slot.join("coordinator-dispatch.json").is_file());
+    let failed: Value =
+        serde_json::from_slice(&fs::read(rejected.slot.join("result.json")).unwrap()).unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(rejected.fixture.status().await, NodeExecutionStatus::Failed);
+    assert!(rejected.receipt().await.is_none());
+    assert!(
+        !rejected
+            .coordinate(&pool, "build", false)
+            .await
+            .status
+            .success()
+    );
+    assert_eq!(rejected.fixture.requests.load(Ordering::SeqCst), 0);
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+#[ignore = "requires the compiled worker, disposable PostgreSQL, and pinned Docker/Node/cache fixtures"]
+async fn artifact_scheduler_isolated_docker_coordinator_real(pool: PgPool) {
+    for (profile, arg) in [
+        (OfflineDockerProfile::Build, "build"),
+        (OfflineDockerProfile::Browser, "browser"),
+    ] {
+        let trial = Trial::prepare(pool.clone(), profile, true).await;
+        trial.record("grant.json", &trial.grant);
+        trial.assert_pending().await;
+        assert!(!trial.slot.join("request.json").exists());
+        let passed = trial.coordinate(&pool, arg, true).await;
+        assert!(
+            passed.status.success(),
+            "{arg}: {}",
+            String::from_utf8_lossy(&passed.stderr)
+        );
+        assert_eq!(passed.stdout, b"isolated test node passed (offline only)\n");
+        let receipt = trial.receipt().await.unwrap();
+        assert!(trial.slot.join("coordinator-dispatch.json").is_file());
+        assert_eq!(trial.fixture.status().await, NodeExecutionStatus::Succeeded);
+        assert_eq!(
+            trial
+                .fixture
+                .database
+                .load_run(trial.fixture.grant.run_id)
+                .await
+                .unwrap()
+                .status,
+            RunStatus::Running
+        );
+        assert!(
+            trial
+                .fixture
+                .database
+                .list_waiting_pull_request_approval_gates()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Recovery must not invoke the adapter: these fixture paths are absent.
+        assert!(trial.coordinate(&pool, arg, false).await.status.success());
+        assert_eq!(trial.receipt().await.unwrap(), receipt);
+        fs::remove_file(trial.slot.join("grant.json")).unwrap();
+        assert!(!trial.coordinate(&pool, arg, false).await.status.success());
+        assert_eq!(trial.receipt().await.unwrap(), receipt);
         assert_eq!(trial.fixture.requests.load(Ordering::SeqCst), 0);
     }
 }

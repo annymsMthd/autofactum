@@ -168,9 +168,13 @@ async fn main() -> anyhow::Result<()> {
 async fn reconcile_isolated_docker(args: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
     use autofactum_worker::offline_docker::{OfflineDockerProfile, OfflineDockerState};
 
-    let [run, slot, grant, profile] = args.as_slice() else {
+    let (machine, args) = match args.as_slice() {
+        [flag, rest @ ..] if flag == "--status-v1" => (true, rest),
+        rest => (false, rest),
+    };
+    let [run, slot, grant, profile] = args else {
         anyhow::bail!(
-            "usage: autofactum-worker --reconcile-isolated-docker RUN_UUID ABSOLUTE_SLOT GRANT_UUID build|browser"
+            "usage: autofactum-worker --reconcile-isolated-docker [--status-v1] RUN_UUID ABSOLUTE_SLOT GRANT_UUID build|browser"
         );
     };
     let parse_id = |value: &std::ffi::OsStr| {
@@ -204,7 +208,7 @@ async fn reconcile_isolated_docker(args: Vec<std::ffi::OsString>) -> anyhow::Res
         .connect(&database_url)
         .await
         .context("offline worker database connection failed")?;
-    let state = autofactum_worker::reconcile_isolated_docker_run(
+    let outcome = autofactum_worker::reconcile_isolated_docker_run(
         autofactum_storage::PgRunRepository::new(pool),
         &root,
         run_id,
@@ -214,7 +218,18 @@ async fn reconcile_isolated_docker(args: Vec<std::ffi::OsString>) -> anyhow::Res
     )
     .await
     .map_err(|error| anyhow::anyhow!("{}", error.safe_message()))?;
-    match state {
+    if machine {
+        match outcome.state {
+            OfflineDockerState::AwaitingOperator => {
+                println!("isolated-docker-v1 awaiting {}", outcome.staging_key);
+            }
+            OfflineDockerState::Claimed => println!("isolated-docker-v1 claimed"),
+            OfflineDockerState::Passed => println!("isolated-docker-v1 passed"),
+            OfflineDockerState::Failed => anyhow::bail!("isolated Docker test failed"),
+        }
+        return Ok(());
+    }
+    match outcome.state {
         OfflineDockerState::AwaitingOperator => println!("awaiting operator"),
         OfflineDockerState::Claimed => println!("operator claim pending or interrupted"),
         OfflineDockerState::Passed => println!("isolated test node passed (offline only)"),
