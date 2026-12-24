@@ -58,6 +58,17 @@ pub struct CandidateReceipt {
 }
 
 impl CandidateReceipt {
+    pub(crate) fn matches_run(
+        &self,
+        run: RunId,
+        repository: &str,
+        dependencies: &[String],
+    ) -> bool {
+        self.identity.run_id == run
+            && self.identity.repository == repository
+            && dependencies.contains(&self.identity.node_id)
+    }
+
     pub fn base_sha(&self) -> &str {
         &self.identity.base_sha
     }
@@ -928,6 +939,11 @@ mod handoff_tests {
         let source = root.join("source");
         source_git(&source, &["rm", "link"]);
         source_git(&source, &["commit", "-qm", "regular-files-only"]);
+        setup_existing(root)
+    }
+
+    fn setup_existing(root: &Path) -> VerifiedCandidate {
+        let source = root.join("source");
         ArtifactStagingStore::open(&root.join("store"))
             .unwrap()
             .stage(
@@ -937,6 +953,165 @@ mod handoff_tests {
                 &prepared(&source),
             )
             .unwrap()
+    }
+
+    fn runner_bundle(script: &str) -> crate::WorkflowBundle {
+        let workflow = serde_json::json!({
+            "apiVersion": "autofactum.dev/v1alpha1",
+            "kind": "Workflow",
+            "metadata": {"name": "candidate-test"},
+            "spec": {
+                "inputs": {"repository": {"type": "string", "required": true}},
+                "nodes": [
+                    {"id": "implementation", "machine": "openclaw.a2a", "prompt": {"inline": "fixture"},
+                     "output": {"schema": {"inline": {"type": "object"}}}},
+                    {"id": "test", "machine": "script.shell", "needs": ["implementation"],
+                     "script": {"source": {"inline": script}}, "timeoutSeconds": 2,
+                     "output": {"schema": {"inline": {"type": "object", "required": ["status"],
+                          "properties": {"status": {"const": "passed"}}}}}}
+                ]
+            }
+        });
+        crate::WorkflowBundle::parse(
+            &workflow.to_string(),
+            Default::default(),
+            crate::WorkflowSource {
+                repository: "fixture/workflows".into(),
+                commit: "c".repeat(40),
+                path: "test.yaml".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    async fn runner_address(candidate: bool) -> String {
+        let app = autofactum_script_runner::router(candidate).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{address}")
+    }
+
+    async fn run_candidate(
+        root: &Path,
+        address: &str,
+        candidate: VerifiedCandidate,
+        script: &str,
+    ) -> Result<(serde_json::Value, CandidateTestReceipt), crate::HarnessError> {
+        let database = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/no-database")
+            .unwrap();
+        let harness = crate::Harness::new(
+            autofactum_storage::PgRunRepository::new(database),
+            root,
+            "http://factory.invalid".into(),
+            address.into(),
+        )
+        .unwrap();
+        harness
+            .test_verified_candidate_local(
+                candidate,
+                root,
+                crate::LocalCandidateTest {
+                    run_id: run_id(),
+                    bundle: &runner_bundle(script),
+                    test_node: "test",
+                    input: &serde_json::json!({"repository": "fixture/repo"}),
+                    resolved: &serde_json::json!({"fixture": true}),
+                },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn candidate_test_never_falls_back_to_legacy_runner() {
+        let root = tempfile::tempdir().unwrap();
+        let address = runner_address(false).await;
+        let candidate = setup(root.path());
+        assert!(matches!(
+            run_candidate(
+                root.path(),
+                &address,
+                candidate,
+                r#"printf '{"status":"passed"}'"#
+            )
+            .await,
+            Err(crate::HarnessError::Candidate(HandoffError::TestFailed))
+        ));
+        let legacy = reqwest::Client::new()
+            .post(format!("{address}/execute"))
+            .json(&serde_json::json!({
+                "machine": "script.shell", "script": "printf true", "args": [],
+                "timeout_seconds": 2, "input": null
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(legacy.status().is_success());
+        assert_eq!(
+            legacy.json::<serde_json::Value>().await.unwrap()["output"],
+            true
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires a local bubblewrap installation and Linux namespaces"]
+    async fn candidate_harness_and_namespace_runner() {
+        let root = tempfile::tempdir().unwrap();
+        let address = runner_address(true).await;
+        let candidate = setup(root.path());
+        let script = format!(
+            r#"
+set -eu
+test "$AUTOFACUM_SOURCE_DIR" = /source
+test "$PWD" = "$AUTOFACUM_BUILD_DIR"
+test -x /source/a.rs
+printf 'after\nkeep me\n' > expected
+cmp expected /source/a.rs
+printf '\377\r\n' > expected-binary
+cmp expected-binary /source/untouched.css
+test "$(cat /source/styles/new.css)" = '.test {{}}'
+test ! -e /source/.git
+test ! -e '{root}/outside'
+test ! -e '{root}/store'
+if ( printf corrupt > /source/a.rs ) || ( touch /source/generated ); then exit 3; fi
+if python3 -c 'import socket; socket.create_connection(("127.0.0.1", {port}), 0.25)'; then exit 4; fi
+sleep 30 >/dev/null 2>&1 </dev/null &
+printf '{{"status":"passed"}}'
+"#,
+            root = root.path().display(),
+            port = address.rsplit_once(':').unwrap().1
+        );
+        let (output, receipt) = run_candidate(root.path(), &address, candidate, &script)
+            .await
+            .unwrap();
+        assert_eq!(output["status"], "passed");
+        let candidate = setup_existing(root.path());
+        let action = candidate.plan_pull_request(&receipt, metadata()).unwrap();
+        assert_eq!(action.candidate(), candidate.receipt());
+        for script in [
+            "exit 1",
+            "printf '{}'",
+            "sleep 30",
+            "head -c 1048577 /dev/zero",
+        ] {
+            assert!(
+                matches!(
+                    run_candidate(root.path(), &address, setup_existing(root.path()), script).await,
+                    Err(crate::HarnessError::Candidate(HandoffError::TestFailed))
+                ),
+                "{script} should not yield a test receipt"
+            );
+        }
+        let candidate = setup_existing(root.path());
+        fs::write(candidate.git_dir.with_file_name("receipt.json"), "{}").unwrap();
+        assert!(matches!(
+            run_candidate(root.path(), &address, candidate, &script).await,
+            Err(crate::HarnessError::Candidate(HandoffError::Staging(
+                StagingError::InvalidCandidate
+            )))
+        ));
     }
 
     fn metadata() -> ArtifactPrMetadata<'static> {

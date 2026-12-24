@@ -114,8 +114,8 @@ from text staging.
 ### Local staging and restart recovery (tasks 2.1 and 2.3)
 
 The Unix worker library can stage a prepared batch in a fresh private Git
-checkout at its inspected SHA. It is **not wired into the deployed Factory**
-and does not run tests, open PRs, or change approval behavior. The caller must
+checkout at its inspected SHA. It is **not wired into the deployed Factory**. Staging by itself does not run
+tests, open PRs, or change approval behavior. The caller must
 supply a trusted, local Git repository for the inspected repository identity
 with HEAD at the pinned SHA on a fresh attempt. Git must be installed. The
 worker requires a pre-created persistent local directory accessible only to its
@@ -189,7 +189,50 @@ cargo test --locked -p autofactum-worker --lib artifact_staging
 
 The fixtures exercise exact source bytes and modes, rejection of changed
 checkouts and published trees, approval mismatch, and a simulated lost
-acknowledgement recovered without a second submission. They use a local runner
-fixture and fake PR provider. The production Harness, script-runner transport,
-and live GitHub adapter are not wired to this contract; do not send these plans
-through the legacy publisher. No live PR or UI dogfood verification is claimed.
+acknowledgement recovered without a second submission. PR verification uses a
+fake provider; do not send these plans through the legacy publisher.
+
+### Opt-in local Harness and script runner
+
+The worker's `Harness::test_verified_candidate_local` accepts a verified
+candidate with trusted Run context and a pinned workflow bundle. It requires a
+read-only shell or Python node that directly depends on the candidate's
+implementation node, rejects nodes with approval gates, checks output against
+the pinned node schema, and returns a test receipt separately from the script's
+JSON. It does not claim or complete a Factory node or persist the test receipt.
+
+The local runner requires Linux namespaces, `/usr/bin/bwrap`, a trusted
+`/usr/bin` and `/usr/lib` toolchain (plus `/usr/lib64` when present), and a
+trusted private scratch directory outside the staging store. For a dedicated
+local fixture listener only, start the runner with
+`AUTOFACUM_LOCAL_CANDIDATE_RUNNER=1 BIND_ADDR=127.0.0.1:4000`. This mode exposes
+`/execute-candidate` instead of `/execute`; the client uses a literal loopback
+address with no redirects or proxies. Do not expose or forward this trusted
+local listener, or use it on a shared host. Legacy startup and the Compose
+configuration are unchanged.
+
+The transport accepts up to 4,096 regular files with UTF-8 paths, 16 MiB of
+decoded source and a 24 MiB request. The runner validates paths and materializes
+the verified snapshot as read-only `$AUTOFACUM_SOURCE_DIR` (`/source`), preserving
+bytes and executable bits. Run builds in `$AUTOFACUM_BUILD_DIR` (`/work`), the
+initial working directory and an ephemeral writable filesystem. Scripts must
+leave source unchanged and write one JSON value to stdout. The sandbox has its
+own network and PID namespaces, no staging store or credential mounts, and
+cannot return a successful response while processes from that job survive.
+The worker checks the returned source digest and re-verifies the snapshot and
+published candidate before issuing a receipt. Sandbox or transport failure
+does not fall back to legacy execution.
+
+Run the local Harness/runner fixture (no provider or database required):
+
+```sh
+cargo test --locked -p autofactum-worker --lib candidate_ -- --include-ignored
+```
+
+This opt-in test requires the sandbox prerequisites above. The deployed
+scheduler still needs trusted artifact intake, verified-candidate lookup and
+durable test receipts; the deployed runner needs a reviewed per-job isolation
+and resource-limit configuration, authenticated transport, and provisioned
+toolchains. The live exact-parent/tree GitHub adapter and evidence storage,
+authorization and review UI are also outstanding. No live run, PR or UI
+dogfood verification is claimed.

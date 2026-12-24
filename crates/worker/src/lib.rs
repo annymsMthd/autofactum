@@ -1,5 +1,9 @@
 #[cfg(unix)]
 pub mod artifact_staging;
+#[cfg(unix)]
+mod candidate_execution;
+#[cfg(unix)]
+pub use candidate_execution::LocalCandidateTest;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -446,21 +450,11 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 Ok((output, None))
             }
             "script.python" | "script.shell" => {
-                let script = node.script.as_ref().ok_or(HarnessError::InvalidNode)?;
-                let response = self
+                let (output, runtime) = self
                     .runner
-                    .execute(ScriptRequest {
-                        machine: node.machine.clone(),
-                        script: bundle.content(&script.source)?.to_owned(),
-                        args: script.args.clone(),
-                        input: resolved.clone(),
-                        timeout_seconds: node.timeout_seconds.unwrap_or(300),
-                    })
+                    .execute_script(ScriptRequest::from_node(node, bundle, resolved)?, None)
                     .await?;
-                Ok((
-                    response.output,
-                    Some(parse_digest(&response.runtime_sha256)?),
-                ))
+                Ok((output, Some(runtime)))
             }
             "github.pull-request" => {
                 let plan = pull_request_plan(run_id, input, resolved)?;
@@ -503,6 +497,24 @@ impl ScriptRunnerClient {
             base_url: base_url.trim_end_matches('/').into(),
         })
     }
+    async fn execute_script(
+        &self,
+        request: ScriptRequest,
+        source: Option<Vec<autofactum_script_runner::SourceFile>>,
+    ) -> Result<(Value, [u8; 32]), HarnessError> {
+        if let Some(source) = source {
+            #[cfg(unix)]
+            return self.execute_candidate_script(request, source).await;
+            #[cfg(not(unix))]
+            {
+                let _ = source;
+                return Err(HarnessError::ScriptRejected);
+            }
+        }
+        let response = self.execute(request).await?;
+        Ok((response.output, parse_digest(&response.runtime_sha256)?))
+    }
+
     async fn execute(&self, request: ScriptRequest) -> Result<ScriptResponse, HarnessError> {
         let response = self
             .client
@@ -525,6 +537,23 @@ struct ScriptRequest {
     input: Value,
     timeout_seconds: u64,
 }
+impl ScriptRequest {
+    fn from_node(
+        node: &WorkflowNode,
+        bundle: &WorkflowBundle,
+        resolved: &Value,
+    ) -> Result<Self, HarnessError> {
+        let script = node.script.as_ref().ok_or(HarnessError::InvalidNode)?;
+        Ok(Self {
+            machine: node.machine.clone(),
+            script: bundle.content(&script.source)?.to_owned(),
+            args: script.args.clone(),
+            input: resolved.clone(),
+            timeout_seconds: node.timeout_seconds.unwrap_or(300),
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct ScriptResponse {
     output: Value,
@@ -648,7 +677,7 @@ fn digest_json(value: &Value) -> Result<[u8; 32], HarnessError> {
     Ok(Sha256::digest(serde_json::to_vec(value)?).into())
 }
 fn parse_digest(value: &str) -> Result<[u8; 32], HarnessError> {
-    if value.len() != 64 {
+    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(HarnessError::InvalidRuntimeDigest);
     }
     let mut output = [0u8; 32];
@@ -689,6 +718,9 @@ pub enum HarnessError {
     InvalidNode,
     #[error("model output was not strict JSON")]
     InvalidModelOutput,
+    #[cfg(unix)]
+    #[error(transparent)]
+    Candidate(#[from] artifact_staging::HandoffError),
     #[error("script runner rejected the node")]
     ScriptRejected,
     #[error("script runner returned an invalid runtime digest")]
@@ -707,6 +739,8 @@ impl HarnessError {
             Self::InvalidModelOutput => {
                 "model output did not match the JSON transport contract".into()
             }
+            #[cfg(unix)]
+            Self::Candidate(error) => error.to_string(),
             Self::ScriptRejected => "isolated script execution failed".into(),
             Self::Workflow(_) => "workflow contract validation failed".into(),
             Self::Json(_) | Self::Yaml(_) => "workflow serialization failed".into(),

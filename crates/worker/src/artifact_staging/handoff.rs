@@ -97,6 +97,16 @@ impl VerifiedCandidate {
         test_node: &str,
         run_isolated: impl FnOnce(&Path) -> Result<[u8; 32], HandoffError>,
     ) -> Result<CandidateTestReceipt, HandoffError> {
+        self.test_snapshot(scratch_root, test_node, None, |path, _| run_isolated(path))
+    }
+
+    pub(crate) fn test_snapshot(
+        &self,
+        scratch_root: &Path,
+        test_node: &str,
+        limits: Option<(usize, usize)>,
+        run_isolated: impl FnOnce(&Path, Vec<(String, bool)>) -> Result<[u8; 32], HandoffError>,
+    ) -> Result<CandidateTestReceipt, HandoffError> {
         self.reverify()?;
         let scratch_root = store(scratch_root.canonicalize())?;
         let staging_root = self.git_dir.ancestors().nth(3).ok_or(StagingError::Store)?;
@@ -105,8 +115,10 @@ impl VerifiedCandidate {
         }
         let checkout = store(tempfile::tempdir_in(scratch_root))?;
         let mut cmd = repo(&self.git_dir);
-        cmd.args(["ls-tree", "-rz", "--full-tree", self.receipt.tree_sha()]);
+        cmd.args(["ls-tree", "-rzl", "--full-tree", self.receipt.tree_sha()]);
         let mut snapshot = BTreeMap::new();
+        let mut manifest = Vec::new();
+        let mut total_bytes = 0usize;
         for row in run(cmd, None)?
             .split(|byte| *byte == 0)
             .filter(|row| !row.is_empty())
@@ -133,9 +145,23 @@ impl VerifiedCandidate {
             {
                 return Err(HandoffError::UnsupportedTree);
             }
-            let (_, object) = header
-                .rsplit_once(' ')
-                .ok_or(HandoffError::UnsupportedTree)?;
+            let mut fields = header.split_ascii_whitespace();
+            let object = fields.nth(2).ok_or(HandoffError::UnsupportedTree)?;
+            if let Some((max_files, max_bytes)) = limits {
+                let size = fields
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or(HandoffError::UnsupportedTree)?;
+                total_bytes = total_bytes
+                    .checked_add(size)
+                    .filter(|total| *total <= max_bytes)
+                    .ok_or(HandoffError::UnsupportedTree)?;
+                if manifest.len() >= max_files {
+                    return Err(HandoffError::UnsupportedTree);
+                }
+                let name = path.to_str().ok_or(HandoffError::UnsupportedTree)?;
+                manifest.push((name.to_owned(), mode == 0o755));
+            }
             let bytes = blob(&self.git_dir, object)?;
             let target = checkout.path().join(path);
             store(fs::create_dir_all(
@@ -155,7 +181,7 @@ impl VerifiedCandidate {
             );
         }
 
-        let runtime_sha256 = run_isolated(checkout.path())?;
+        let runtime_sha256 = run_isolated(checkout.path(), manifest)?;
         if verify_checkout(checkout.path(), &snapshot).ok() != Some(snapshot.len()) {
             return Err(HandoffError::CheckoutDrift);
         }

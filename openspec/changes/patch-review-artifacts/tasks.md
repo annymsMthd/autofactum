@@ -5,7 +5,7 @@
 - [ ] 1.3 Enforce repository, path, size and secret policy; verify traversal, symlinks, oversized batches and secret fixtures yield redacted typed failures and no PR.
 ## 2. Application and recovery
 - [x] 2.1 Build isolated staging and durable receipts; inject failure after the first write and verify no partial result survives recovery.
-- [x] 2.2 Feed verified candidate to tests and PR planning; reject changed trees and simulate lost acknowledgement without duplicate submission (local handoff and simulated provider; live integration remains disabled).
+- [x] 2.2 Feed verified candidate to tests and PR planning; reject changed trees and simulate lost acknowledgement without duplicate submission (local Harness and namespace script runner; simulated PR provider only; live integration remains disabled).
 - [x] 2.3 Document recovery in DOGFOOD.md and exercise restart against an interrupted fixture.
 ## 3. Evidence
 - [ ] 3.1 Document limits and implement bounded PNG/WebP validation; test disguised, corrupt, oversized, unauthorized and secret-bearing images and scanner outage.

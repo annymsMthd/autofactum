@@ -12,6 +12,7 @@ autofactum-domain = { path = "../domain" }
 autofactum-github-adapter = { path = "../github-adapter" }
 autofactum-model-provider = { path = "../model-provider" }
 autofactum-runtime = { path = "../runtime" }
+autofactum-script-runner = { path = "../script-runner" }
 autofactum-storage = { path = "../storage" }
 autofactum-workflow-schema = { path = "../workflow-schema" }
 reqwest.workspace = true
