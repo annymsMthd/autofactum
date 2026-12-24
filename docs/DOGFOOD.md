@@ -982,12 +982,15 @@ backend service, or live credentials are needed. The runner needs the
 existing local Docker Unix socket, non-root operator access, cgroup v2
 (CPU, memory, swap, PID and peak telemetry), private IPC/PID/cgroup and
 network namespaces, and Docker support for non-recursive read-only binds.
-The **existing approved** kernel, Docker default seccomp policy and any
-LSM must allow the unprivileged user/PID/network namespace precheck and
-Chromium's nested renderer sandbox with seccomp still active, no new
-privileges, and no capabilities. A stock Docker policy or a host LSM may
-deny this. Do not change either on an unsuitable runner, run as root, or
-add privileged flags, capability exceptions, or `--no-sandbox`.
+Only Browser uses scripts/browser-seccomp.json, a modified copy of
+[Moby v28.2.2 default.json](https://github.com/moby/moby/blob/v28.2.2/profiles/seccomp/default.json)
+(Apache 2.0, scripts/browser-seccomp.LICENSE). The last six allow rules add
+unshare for USER or USER+PID+NET, clone with SIGCHLD for USER, USER+PID+NET
+or PID, and chroot for Chromium's inner filesystem sandbox. Kernel capability
+checks still apply. No setns exception, added capabilities, privileged mode,
+daemon changes or disabled Chromium sandbox. The launcher pins the policy
+digest and checks Docker's effective configuration. Review and re-pin the
+baseline when updating Docker; refuse an incompatible kernel or host LSM.
 
 Browser starts only after Build passes and its container is confirmed
 removed. It receives only the one-use read-only `dist` bind (no source,
@@ -1012,17 +1015,10 @@ It reports bounded peaks, Chromium version and probe/image/manifest
 identities only on success. For interrupted or uncertain cleanup, use the
 Build pending-marker procedure above; both stages use the same locked name.
 
-**Local result for this harness:** the offline suite and handoff reached the
-Browser precheck, which rejected nested user/PID/network namespace
-creation. The command exited 1 before Chromium launch; the disposable
-container, pending marker and private scratch were confirmed absent.
-Daemon-free fixtures cover successful receipt parsing (synthetic marker
-only), missing isolation and attestation, timeout, OOM, artifact drift and
-unconfirmed cleanup. They do not establish a rendered pass. Repeat the
-combined command on the approved runner and retain its successful bounded
-summary before claiming rendered evidence. The live #80 canary and
-reviewed live proof are separate and still outstanding. Build and Browser
-remain denied, Lightweight is unchanged, and intake stays off.
+**Local Docker proof:** the offline Node 24 build and rendered Chromium 145
+navigation passed on Docker 28.2.2 with the Browser-specific policy. This
+is operator preflight, not a scheduler grant or live #80 canary. Lightweight
+is unchanged; expanded profile dispatch and production intake remain off.
 
 #### Opt-in native Browser adapter (Bubblewrap)
 

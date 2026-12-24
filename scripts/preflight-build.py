@@ -200,11 +200,24 @@ def probe_script(suite):
     return (SUITE.read_text() + "\n" if suite else "") + CONTROLS.read_text() + PROBE.read_text()
 
 
+BROWSER_POLICY = HERE / "browser-seccomp.json"
+
+
+def security_options(p):
+    options = ["no-new-privileges"]
+    if p.get("image_id") == BROWSER_TRIAL["image_id"]:
+        raw = BROWSER_POLICY.read_bytes()
+        require(digest(raw) == "f48e863c3ac026970ce47c4809118e2b56c45afe7f6f562ab0dbf349c6f08300",
+                "Browser seccomp policy drift")
+        options.append("seccomp=" + json.dumps(json.loads(raw), separators=(",", ":")))
+    return options
+
+
 def expected(p, inputs):
     return {
         "NetworkMode": "none", "PidMode": "", "IpcMode": "private",
         "CgroupnsMode": "private", "Privileged": False, "ReadonlyRootfs": True,
-        "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges"],
+        "CapDrop": ["ALL"], "SecurityOpt": security_options(p),
         "AutoRemove": False, "PublishAllPorts": False,
         "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0},
         "Memory": p["memory_bytes"], "MemorySwap": p["memory_bytes"] + p["swap_bytes"],
@@ -231,6 +244,8 @@ def create_args(p, name, inputs, script, trial=None, *, base_env=None):
             "--user", p["user"], "--cap-drop", e["CapDrop"][0],
             "--security-opt", e["SecurityOpt"][0], "--log-driver", "none",
             "--entrypoint", "/usr/bin/env"]
+    if len(e["SecurityOpt"]) == 2:
+        args += ["--security-opt", "seccomp=" + str(BROWSER_POLICY)]
     for flag, key in [("cpu-quota", "CpuQuota"), ("cpu-period", "CpuPeriod"),
                       ("memory", "Memory"), ("memory-swap", "MemorySwap"),
                       ("pids-limit", "PidsLimit"), ("shm-size", "ShmSize")]:
@@ -479,7 +494,7 @@ def run_browser(docker, name, pending, dist, manifest):
     output, elapsed = run_disposable(docker, name, pending, inputs, p, args, check_pins)
     require(output != b"browser-namespace-unavailable\n",
             "Browser readiness rejected: nested user/PID/network namespace check failed")
-    identity = digest(canonical_json({"trial": p, "shell": script, "driver": driver}).encode())
+    identity = digest(canonical_json({"trial": p, "shell": script, "driver": driver, "security": security_options(p)}).encode())
     return browser_result(output, elapsed, identity)
 
 

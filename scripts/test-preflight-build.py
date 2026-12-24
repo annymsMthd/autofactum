@@ -234,6 +234,17 @@ limits
                         consume()
                 self.assertEqual(list(scratch.iterdir()), [])
 
+    def test_browser_only_pinned_seccomp(self):
+        options = M["security_options"]
+        self.assertEqual(options(POLICY), ["no-new-privileges"])
+        browser = M["BROWSER_TRIAL"]
+        self.assertEqual(len(options(browser)), 2)
+        profile = json.loads(options(browser)[1].removeprefix("seccomp="))
+        self.assertEqual(profile["defaultAction"], "SCMP_ACT_ERRNO")
+        with patch.object(Path, "read_bytes", return_value=b"{}"):
+            with self.assertRaisesRegex(M["Denied"], "policy drift"):
+                options(browser)
+
     def test_browser_consumes_exact_snapshot_and_requires_readiness_and_cleanup(self):
         browser = M["BROWSER_TRIAL"]
         files = {"assets/main.js": b"script", "index.html": b"<html>"}
