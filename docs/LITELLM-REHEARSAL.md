@@ -145,3 +145,13 @@ absent or null. Non-null provider metadata (which can carry tool information),
 reasoning items, tool calls, and incomplete or ambiguous completions remain
 rejected; artifact validation is unchanged. This confirms a compatibility
 mismatch in the synthetic path, not the cause of the unretained real response.
+
+The canary reports the durable worker diagnostic, including a fixed code
+after `LiteLLM producer completion envelope rejected:`. For example,
+`message_unknown_field` identifies the message level without exposing the
+key, `envelope_metadata_type` identifies invalid typed metadata, and
+`provider_metadata_non_null` distinguishes forbidden metadata from accepted
+nulls. Separate codes cover malformed JSON, envelope/choice/message schema,
+choice count/index, finish, missing or invalid content, and forbidden
+message fields. Only the first rejection is reported; no completion body,
+provider values, or unknown field names are logged or retained for diagnosis.

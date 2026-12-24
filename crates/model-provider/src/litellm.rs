@@ -32,8 +32,70 @@ pub enum LiteLlmError {
     HttpStatus,
     #[error("LiteLLM producer response exceeded its limit")]
     ResponseLimit,
-    #[error("LiteLLM producer completion envelope rejected")]
-    InvalidCompletion,
+    #[error("LiteLLM producer completion envelope rejected: {0}")]
+    InvalidCompletion(#[from] CompletionRejection),
+}
+
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum CompletionRejection {
+    #[error("json_syntax")]
+    JsonSyntax,
+    #[error("envelope_schema")]
+    EnvelopeSchema,
+    #[error("envelope_unknown_field")]
+    EnvelopeUnknownField,
+    #[error("envelope_duplicate_field")]
+    EnvelopeDuplicateField,
+    #[error("envelope_metadata_type")]
+    EnvelopeMetadataType,
+    #[error("choices_schema")]
+    ChoicesSchema,
+    #[error("choice_count")]
+    ChoiceCount,
+    #[error("choice_schema")]
+    ChoiceSchema,
+    #[error("choice_unknown_field")]
+    ChoiceUnknownField,
+    #[error("choice_duplicate_field")]
+    ChoiceDuplicateField,
+    #[error("choice_index")]
+    ChoiceIndex,
+    #[error("finish_type")]
+    FinishType,
+    #[error("finish_null")]
+    FinishNull,
+    #[error("finish_reason")]
+    FinishReason,
+    #[error("message_schema")]
+    MessageSchema,
+    #[error("message_unknown_field")]
+    MessageUnknownField,
+    #[error("message_duplicate_field")]
+    MessageDuplicateField,
+    #[error("message_role")]
+    MessageRole,
+    #[error("content_type")]
+    ContentType,
+    #[error("content_missing")]
+    ContentMissing,
+    #[error("content_blank")]
+    ContentBlank,
+    #[error("tool_calls_non_null")]
+    ToolCallsNonNull,
+    #[error("function_call_non_null")]
+    FunctionCallNonNull,
+    #[error("audio_non_null")]
+    AudioNonNull,
+    #[error("refusal_non_null")]
+    RefusalNonNull,
+    #[error("reasoning_non_null")]
+    ReasoningNonNull,
+    #[error("annotations_non_null")]
+    AnnotationsNonNull,
+    #[error("provider_metadata_non_null")]
+    ProviderMetadataNonNull,
+    #[error("content_credential")]
+    ContentCredential,
 }
 
 impl LiteLlmProducer {
@@ -149,38 +211,113 @@ impl LiteLlmProducer {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let completion: Completion =
-            serde_json::from_slice(&bytes).map_err(|_| LiteLlmError::InvalidCompletion)?;
-        let [choice] = completion.choices.as_slice() else {
-            return Err(LiteLlmError::InvalidCompletion);
-        };
-        let message = &choice.message;
-        let content = message
-            .content
-            .as_ref()
-            .filter(|text| !text.trim().is_empty())
-            .ok_or(LiteLlmError::InvalidCompletion)?;
-        if choice.index != 0
-            || choice.finish_reason != "stop"
-            || message.role != "assistant"
-            || [
-                &message.tool_calls,
-                &message.function_call,
-                &message.audio,
-                &message.refusal,
-                &message.reasoning_content,
-                &message.annotations,
-                &message.provider_specific_fields,
-            ]
-            .into_iter()
-            .any(Option::is_some)
-            || content.contains(&key)
-            || serde_json::from_str::<Value>(content)
-                .is_ok_and(|value| contains_secret(&value, &key))
-        {
-            return Err(LiteLlmError::InvalidCompletion);
+        let content = validate_completion(&bytes, &key)?;
+        Ok((content, provenance.finalize().into()))
+    }
+}
+
+fn validate_completion(bytes: &[u8], key: &str) -> Result<String, CompletionRejection> {
+    use CompletionRejection::*;
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    // Keep strict typed deserialization, including duplicate and unknown field rejection.
+    let completion: Completion =
+        serde_path_to_error::deserialize(&mut decoder).map_err(classify_completion_error)?;
+    decoder.end().map_err(|_| JsonSyntax)?;
+    let [choice] = completion.choices.as_slice() else {
+        return Err(ChoiceCount);
+    };
+    let message = &choice.message;
+    let content = message.content.as_ref().ok_or(ContentMissing)?;
+    if content.trim().is_empty() {
+        return Err(ContentBlank);
+    }
+    if choice.index != 0 {
+        return Err(ChoiceIndex);
+    }
+    if choice.finish_reason != "stop" {
+        return Err(FinishReason);
+    }
+    if message.role != "assistant" {
+        return Err(MessageRole);
+    }
+    for (field, reason) in [
+        (&message.tool_calls, ToolCallsNonNull),
+        (&message.function_call, FunctionCallNonNull),
+        (&message.audio, AudioNonNull),
+        (&message.refusal, RefusalNonNull),
+        (&message.reasoning_content, ReasoningNonNull),
+        (&message.annotations, AnnotationsNonNull),
+        (&message.provider_specific_fields, ProviderMetadataNonNull),
+    ] {
+        if field.is_some() {
+            return Err(reason);
         }
-        Ok((content.clone(), provenance.finalize().into()))
+    }
+    if content.contains(key)
+        || serde_json::from_str::<Value>(content).is_ok_and(|value| contains_secret(&value, key))
+    {
+        return Err(ContentCredential);
+    }
+    Ok(content.clone())
+}
+
+fn classify_completion_error(
+    error: serde_path_to_error::Error<serde_json::Error>,
+) -> CompletionRejection {
+    use CompletionRejection::*;
+    use serde_path_to_error::Segment::{Map, Seq};
+
+    if !error.inner().is_data() {
+        return JsonSyntax;
+    }
+
+    // Serde has no structured unknown/duplicate-field discriminator. Inspect
+    // only fixed Serde prefixes here; never return the text or path of the error.
+    let detail = error.inner().to_string();
+    let unknown = detail.starts_with("unknown field `");
+    let duplicate = detail.starts_with("duplicate field `");
+    let finish_null = detail.starts_with("invalid type: null,");
+    let mut path = error.path().iter();
+    if unknown {
+        return match (path.next(), path.next(), path.next(), path.next()) {
+            (Some(Map { key }), Some(Seq { .. }), Some(Map { key: message }), Some(_))
+                if key == "choices" && message == "message" =>
+            {
+                MessageUnknownField
+            }
+            (Some(Map { key }), Some(Seq { .. }), _, None) if key == "choices" => {
+                ChoiceUnknownField
+            }
+            _ => EnvelopeUnknownField,
+        };
+    }
+    match path.next() {
+        Some(Map { key }) if key == "choices" => match path.next() {
+            Some(Seq { .. }) => match path.next() {
+                _ if duplicate && error.path().iter().len() == 3 => MessageDuplicateField,
+                Some(Map { key }) if key == "message" => match path.next() {
+                    Some(Map { key }) if key == "content" => ContentType,
+                    Some(Map { key }) if key == "role" => MessageRole,
+                    _ => MessageSchema,
+                },
+                _ if duplicate => ChoiceDuplicateField,
+                Some(Map { key }) if key == "index" => ChoiceIndex,
+                Some(Map { key }) if key == "finish_reason" && finish_null => FinishNull,
+                Some(Map { key }) if key == "finish_reason" => FinishType,
+                _ => ChoiceSchema,
+            },
+            _ => ChoicesSchema,
+        },
+        _ if duplicate => EnvelopeDuplicateField,
+        Some(Map { key })
+            if matches!(
+                key.as_str(),
+                "id" | "object" | "created" | "model" | "system_fingerprint" | "service_tier"
+            ) =>
+        {
+            EnvelopeMetadataType
+        }
+        _ => EnvelopeSchema,
     }
 }
 
@@ -341,62 +478,168 @@ mod tests {
         });
         // ChatGPT Responses SSE -> LiteLLM v1.115.0 Chat Completions -> FastAPI JSON.
         let chatgpt = r#"{"id":"resp_fixture","created":1,"model":"gpt-fixture","object":"chat.completion","system_fingerprint":null,"choices":[{"finish_reason":"stop","index":0,"message":{"content":"fixture","role":"assistant","tool_calls":null,"function_call":null,"provider_specific_fields":null}}],"usage":{"completion_tokens":0,"prompt_tokens":0,"total_tokens":0,"completion_tokens_details":null,"prompt_tokens_details":null}}"#;
-        let mut cases = vec![
-            (correct.to_string(), Ok(())),
-            (proxy.to_string(), Ok(())),
-            (chatgpt.into(), Ok(())),
+        use CompletionRejection::*;
+        const SECRET: &str = "private peer value never log";
+        let cases = [
+            ("", "id", json!(SECRET), None),
+            ("", "created", Value::Null, None),
+            ("", "id", json!([SECRET]), Some(EnvelopeMetadataType)),
+            ("", "created", json!(SECRET), Some(EnvelopeMetadataType)),
+            ("", SECRET, json!(null), Some(EnvelopeUnknownField)),
+            ("", "choices", json!([]), Some(ChoiceCount)),
             (
-                chatgpt.replace(
-                    r#""provider_specific_fields":null"#,
-                    r#""provider_specific_fields":{"tool_search_items":[{}]},"provider_specific_fields":null"#,
-                ),
-                Err(LiteLlmError::InvalidCompletion),
+                "",
+                "choices",
+                json!([correct["choices"][0], correct["choices"][0]]),
+                Some(ChoiceCount),
+            ),
+            ("", "choices", json!(SECRET), Some(ChoicesSchema)),
+            ("", "choices", json!([SECRET]), Some(ChoiceSchema)),
+            ("/choices/0", SECRET, json!(null), Some(ChoiceUnknownField)),
+            ("/choices/0", "index", json!(1), Some(ChoiceIndex)),
+            ("/choices/0", "index", json!(-1), Some(ChoiceIndex)),
+            (
+                "/choices/0",
+                "finish_reason",
+                json!(SECRET),
+                Some(FinishReason),
             ),
             (
-                chatgpt.replace(r#""finish_reason":"stop""#, r#""finish_reason":"length""#),
-                Err(LiteLlmError::InvalidCompletion),
+                "/choices/0",
+                "finish_reason",
+                json!([SECRET]),
+                Some(FinishType),
             ),
-        ];
-        for (field, value) in [
-            ("tool_calls", json!([{"id":"tool"}])),
-            ("function_call", json!({"name":"tool"})),
-            ("refusal", json!("no")),
+            ("/choices/0", "finish_reason", Value::Null, Some(FinishNull)),
+            ("/choices/0", "message", json!(SECRET), Some(MessageSchema)),
             (
+                "/choices/0/message",
+                SECRET,
+                json!(null),
+                Some(MessageUnknownField),
+            ),
+            (
+                "/choices/0/message",
+                "reasoning_items",
+                json!([{"type":"reasoning"}]),
+                Some(MessageUnknownField),
+            ),
+            (
+                "/choices/0/message",
+                "role",
+                json!(SECRET),
+                Some(MessageRole),
+            ),
+            (
+                "/choices/0/message",
+                "tool_calls",
+                json!([]),
+                Some(ToolCallsNonNull),
+            ),
+            (
+                "/choices/0/message",
+                "function_call",
+                json!({"name":SECRET}),
+                Some(FunctionCallNonNull),
+            ),
+            (
+                "/choices/0/message",
+                "audio",
+                json!(SECRET),
+                Some(AudioNonNull),
+            ),
+            (
+                "/choices/0/message",
+                "refusal",
+                json!(SECRET),
+                Some(RefusalNonNull),
+            ),
+            (
+                "/choices/0/message",
+                "reasoning_content",
+                json!(SECRET),
+                Some(ReasoningNonNull),
+            ),
+            (
+                "/choices/0/message",
+                "annotations",
+                json!([]),
+                Some(AnnotationsNonNull),
+            ),
+            (
+                "/choices/0/message",
                 "provider_specific_fields",
                 json!({"tool_search_items":[{}]}),
+                Some(ProviderMetadataNonNull),
             ),
-            ("provider_specific_fields", json!({})),
-            ("unknown_extension", json!(null)),
-            ("reasoning_items", json!([{"type":"reasoning"}])),
-            ("reasoning_content", json!("not artifact text")),
-            ("content", json!([{"type":"text","text":"artifact"}])),
-            ("content", json!("")),
-            ("content", json!(KEY)),
-            ("content", json!(r#"{"key":"fixture-key-never-\u006cog"}"#)),
-        ] {
-            let mut answer = correct.clone();
-            answer["choices"][0]["message"][field] = value;
-            cases.push((answer.to_string(), Err(LiteLlmError::InvalidCompletion)));
-        }
-        for (field, value) in [("finish_reason", json!("length")), ("index", json!(1))] {
-            let mut answer = correct.clone();
-            answer["choices"][0][field] = value;
-            cases.push((answer.to_string(), Err(LiteLlmError::InvalidCompletion)));
-        }
-        let mut answer = correct.clone();
-        answer["choices"]
-            .as_array_mut()
-            .unwrap()
-            .push(correct["choices"][0].clone());
-        cases.push((answer.to_string(), Err(LiteLlmError::InvalidCompletion)));
-        cases.push(("{".into(), Err(LiteLlmError::InvalidCompletion)));
-        cases.push((
-            correct.to_string().replace(
-                r#""tool_calls":null"#,
-                r#""tool_calls":[{}],"tool_calls":null"#,
+            (
+                "/choices/0/message",
+                "provider_specific_fields",
+                json!({}),
+                Some(ProviderMetadataNonNull),
             ),
-            Err(LiteLlmError::InvalidCompletion),
-        ));
+            (
+                "/choices/0/message",
+                "content",
+                json!([SECRET]),
+                Some(ContentType),
+            ),
+            (
+                "/choices/0/message",
+                "content",
+                json!(null),
+                Some(ContentMissing),
+            ),
+            (
+                "/choices/0/message",
+                "content",
+                json!(" "),
+                Some(ContentBlank),
+            ),
+            (
+                "/choices/0/message",
+                "content",
+                json!(KEY),
+                Some(ContentCredential),
+            ),
+            (
+                "/choices/0/message",
+                "content",
+                json!(r#"{"key":"fixture-key-never-\u006cog"}"#),
+                Some(ContentCredential),
+            ),
+        ];
+        let malformed = [
+            ("{".into(), Some(JsonSyntax)),
+            (format!("{correct} {correct}"), Some(JsonSyntax)),
+            (json!(SECRET).to_string(), Some(EnvelopeSchema)),
+            ("{}".into(), Some(EnvelopeSchema)),
+            (format!(r#"{{"choices":[],"choices":{correct}}}"#), Some(EnvelopeDuplicateField)),
+            (correct.to_string().replace(r#""index":0"#, r#""index":0,"index":1"#), Some(ChoiceDuplicateField)),
+            (correct.to_string().replace(r#""tool_calls":null"#, r#""tool_calls":[{}],"tool_calls":null"#), Some(MessageDuplicateField)),
+            (chatgpt.replace(r#""provider_specific_fields":null"#, r#""provider_specific_fields":{"tool_search_items":[{}]},"provider_specific_fields":null"#), Some(MessageDuplicateField)),
+        ];
+        let mut cases: Vec<_> = [
+            (correct.to_string(), None),
+            (proxy.to_string(), None),
+            (chatgpt.into(), None),
+        ]
+        .into_iter()
+        .chain(cases.into_iter().map(|(path, field, value, reason)| {
+            let mut answer = correct.clone();
+            answer.pointer_mut(path).unwrap()[field] = value;
+            (answer.to_string(), reason)
+        }))
+        .chain(malformed)
+        .map(|(body, reason)| {
+            (
+                body,
+                reason.map_or(Ok(()), |reason| {
+                    Err(LiteLlmError::InvalidCompletion(reason))
+                }),
+            )
+        })
+        .collect();
         cases.push((
             "x".repeat(MAX_RESPONSE_BYTES + 1),
             Err(LiteLlmError::ResponseLimit),
@@ -421,13 +664,17 @@ mod tests {
                 }),
             );
             let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-            assert_eq!(
-                provider
-                    .generate("instruction", &json!({}))
-                    .await
-                    .map(|_| ()),
-                expected
-            );
+            let result = provider
+                .generate("instruction", &json!({}))
+                .await
+                .map(|_| ());
+            assert_eq!(result, expected);
+            if let Err(error) = result {
+                let reported = format!("{error}: {error:?}");
+                assert!(!reported.contains(SECRET));
+                assert!(!reported.contains(KEY));
+                assert!(!reported.contains("reasoning_items"));
+            }
             assert_eq!(count.load(Ordering::SeqCst), 1);
             server.abort();
         }

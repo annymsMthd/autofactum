@@ -144,7 +144,7 @@ async fn exercise(pool: PgPool, case: Case) {
                 if matches!(case, Case::HttpStatus) {
                     (StatusCode::BAD_GATEWAY, Json(json!({"error":"mock-litellm-token: private peer details"})))
                 } else if matches!(case, Case::InvalidEnvelope) {
-                    (StatusCode::OK, Json(json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"private peer details"}}]})))
+                    (StatusCode::OK, Json(json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"private peer details","private peer field":"mock-litellm-token"}}]})))
                 } else {
                     (StatusCode::OK, Json(json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":answer}}]})))
                 }
@@ -267,7 +267,8 @@ async fn exercise(pool: PgPool, case: Case) {
                         "LiteLLM producer candidate patch rejected",
                     Case::InvalidSchema => "LiteLLM producer workflow output schema rejected",
                     Case::InvalidArtifact => "LiteLLM producer artifact format rejected",
-                    Case::InvalidEnvelope => "LiteLLM producer completion envelope rejected",
+                    Case::InvalidEnvelope =>
+                        "LiteLLM producer completion envelope rejected: message_unknown_field",
                     Case::HttpStatus => "LiteLLM producer HTTP response rejected",
                     Case::MissingKey => "LiteLLM producer credential unavailable",
                     Case::Disabled => "LiteLLM producer configuration rejected",
@@ -276,7 +277,9 @@ async fn exercise(pool: PgPool, case: Case) {
             );
             let events = format!("{:?}", db.load_events(id).await.unwrap());
             assert!(
-                !events.contains("private peer details") && !events.contains("mock-litellm-token")
+                !events.contains("private peer details")
+                    && !events.contains("private peer field")
+                    && !events.contains("mock-litellm-token")
             );
         }
     }

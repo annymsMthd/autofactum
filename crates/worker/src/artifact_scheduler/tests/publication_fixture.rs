@@ -1404,17 +1404,19 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool, real_litellm: bool
                 assert!(db.list_pending_approvals().await.unwrap().is_empty());
                 assert_eq!(fs::read_dir(slot.path()).unwrap().count(), 0);
                 assert!(remote.lock().unwrap().writes.is_empty());
+                // Read only the worker diagnostic, not a completion or the full event.
                 let reason = sqlx::query_scalar::<_, Option<String>>(
                     "SELECT payload->>'error' FROM run_events WHERE run_id = $1
                      AND kind = 'node.failed' AND payload->>'node_id' = 'implement' ORDER BY sequence DESC LIMIT 1",
                 )
                 .bind(id.into_uuid())
-                .fetch_one(&pool)
+                .fetch_optional(&pool)
                 .await
                 .unwrap()
-                .unwrap();
+                .flatten();
+                let reason = reason.as_deref().unwrap_or("worker diagnostic unavailable");
                 panic!(
-                    "LiteLLM producer failed closed before Docker dispatch, approval or GitHub PR writes: {reason}; relay events: {:?}",
+                    "LiteLLM producer failed closed before Docker dispatch, approval or GitHub PR writes; worker diagnostic: {reason}; relay events: {:?}",
                     relay_events()
                 );
             }
