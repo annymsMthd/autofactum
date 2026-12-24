@@ -11,6 +11,7 @@ export REHEARSAL_WORKER_RUNTIME="${AUTOFACTUM_REHEARSAL_WORKER_RUNTIME:-autofact
 docker_host=(docker --host unix:///var/run/docker.sock)
 # Fail before starting if a required image is not already present locally.
 "${docker_host[@]}" image inspect "$REHEARSAL_WORKER_RUNTIME" debian:bookworm-slim \
+  mcr.microsoft.com/playwright@sha256:6446946a1d9fd62d9ae501312a2d76a43ee688542b21622056a372959b65d63d \
   nginx:stable@sha256:0ad9e58f00f6a0d92f8c0a2a32285366a0ee948d9f91aee4a2c965a5516c59d5 \
   postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325 >/dev/null
 export REHEARSAL_ROOT
@@ -24,7 +25,7 @@ REHEARSAL_PASSWORD=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
 export REHEARSAL_DOCKERFILE="$PWD/scripts/docker-review-rehearsal/Dockerfile"
 unset REHEARSAL_DATABASE
 compose=(docker --host unix:///var/run/docker.sock compose --env-file /dev/null
-  -f scripts/docker-review-rehearsal/compose.yaml)
+  -f scripts/docker-review-rehearsal/compose.yaml --profile review-ui)
 cleanup() {
   status=$?
   trap - EXIT
@@ -55,7 +56,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 umask 077
-mkdir -p "$REHEARSAL_ROOT"/{images,private,api-root/published,evidence/{intake,published},app-key,pr,tls}
+mkdir -p "$REHEARSAL_ROOT"/{images,private,api-root/published,evidence/{intake,published},app-key,pr,tls,browser}
 install -m 0600 scripts/docker-review-rehearsal/nginx.conf "$REHEARSAL_ROOT/tls/nginx.conf"
 # Private CA and keys are created only in the disposable root, not the
 # system trust store or the image build context.
@@ -65,10 +66,39 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Disposable-review-CA
   -keyout "$REHEARSAL_ROOT/ca.key" -out "$REHEARSAL_ROOT/ca.crt" 2>/dev/null
 openssl req -new -newkey rsa:2048 -nodes -subj /CN=127.0.0.1 \
   -keyout "$REHEARSAL_ROOT/tls/server.key" -out "$REHEARSAL_ROOT/server.csr" 2>/dev/null
-printf '%s\n' 'subjectAltName=IP:127.0.0.1' 'extendedKeyUsage=serverAuth' > "$REHEARSAL_ROOT/server.ext"
+printf '%s\n' 'subjectAltName=IP:127.0.0.1,DNS:ingress' 'extendedKeyUsage=serverAuth' > "$REHEARSAL_ROOT/server.ext"
 openssl x509 -req -days 1 -in "$REHEARSAL_ROOT/server.csr" \
   -CA "$REHEARSAL_ROOT/ca.crt" -CAkey "$REHEARSAL_ROOT/ca.key" -CAcreateserial \
   -extfile "$REHEARSAL_ROOT/server.ext" -out "$REHEARSAL_ROOT/tls/server.crt" 2>/dev/null
+install -m 0600 scripts/docker-review-rehearsal/{check-browser.sh,verify-browser.mjs} "$REHEARSAL_ROOT/browser/"
+python3 scripts/docker-review-rehearsal/browser-trust.py "$REHEARSAL_ROOT/ca.crt" "$REHEARSAL_ROOT/browser/nssdb"
+# Build trusted checkout sources in a disposable directory with only cached dependencies.
+ui="$REHEARSAL_ROOT/ui-source"
+mkdir -p "$ui" "$REHEARSAL_ROOT/npm/_cacache"
+cp -R frontend/{src,index.html,package.json,package-lock.json,tsconfig*.json,vite.config.ts} "$ui/"
+python3 - "$ui/package-lock.json" "$AUTOFACTUM_PREFLIGHT_CACHE" "$REHEARSAL_ROOT/npm/_cacache" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import runpy
+import sys
+
+lock, seed, target = map(Path, sys.argv[1:])
+data = lock.read_bytes()
+preflight = runpy.run_path("scripts/preflight-build.py")
+preflight["scoped_cache"](data, seed, target, {"trial_lockfile_sha256": hashlib.sha256(data).hexdigest()})
+PYTHON
+(
+  cd "$ui"
+  export PATH="$AUTOFACTUM_PREFLIGHT_NODE/bin:/usr/bin:/bin"
+  export HOME="$REHEARSAL_ROOT/private" NPM_CONFIG_CACHE="$REHEARSAL_ROOT/npm"
+  export NPM_CONFIG_USERCONFIG="$HOME/user.npmrc" NPM_CONFIG_GLOBALCONFIG="$HOME/global.npmrc"
+  : >"$NPM_CONFIG_USERCONFIG"
+  : >"$NPM_CONFIG_GLOBALCONFIG"
+  npm ci --offline --ignore-scripts --no-audit --no-fund
+  npm run build
+)
+chmod -R a+rX "$ui/dist"
+mv "$ui/dist" "$REHEARSAL_ROOT/images/ui"
 cargo build --locked --offline -p autofactum-worker -p autofactum-api --features autofactum-api/docker-review-rehearsal
 for binary in autofactum-{worker,api}; do
   install -m 0755 "target/debug/$binary" "$REHEARSAL_ROOT/images/$binary"

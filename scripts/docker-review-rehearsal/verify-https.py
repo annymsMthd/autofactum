@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import selectors
 import ssl
 import subprocess
 import sys
@@ -119,19 +120,77 @@ pull_path = root / "pr/pull.json"
 exact = pull_path.read_bytes()
 pull = json.loads(exact)
 assert pull["head"]["sha"] == head
-pull["head"]["sha"] = changed_head
-pull_path.write_text(json.dumps(pull))
-for path in (catalog, image, legacy):
-    check_private(path, reviewer, 404)
-pull_path.write_bytes(exact)
-check_private(catalog, reviewer, 200)
-check_private(image, reviewer, 200)
-assert sql(f"""DELETE FROM candidate_evidence_read_grants
-    WHERE token_sha256 = decode('{hashed(reviewer)}','hex')
-    AND run_id = '{run}' AND repository = 'fixture/repo' RETURNING 1;""") == "1"
-for path in (catalog, image, legacy):
-    check_private(path, reviewer, 404)
-    check_private(path, None, 404)
+def browser_checkpoint(browser, expected):
+    # Read only fixed status markers (never propagate subprocess output).
+    with selectors.DefaultSelector() as ready:
+        ready.register(browser.stdout, selectors.EVENT_READ)
+        ready.register(browser.stderr, selectors.EVENT_READ)
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            for key, _ in ready.select(max(0, deadline - time.monotonic())):
+                line = key.fileobj.readline(256)
+                if not line:
+                    ready.unregister(key.fileobj)
+                elif key.fileobj is browser.stdout and line == expected.encode() + b"\n":
+                    return
+                elif key.fileobj is browser.stderr and line.startswith(b"Chromium verification failed: "):
+                    stage = line.removeprefix(b"Chromium verification failed: ").strip()
+                    if stage in (
+                        b"untrusted certificate", b"renderer sandbox", b"trusted HTTPS navigation",
+                        b"review page JS and real API", b"verified Run response and locked state",
+                        b"foreign grant", b"exact authorized screenshot", b"stale head on live recheck",
+                        b"restored exact screenshot", b"revoked grant on live recheck",
+                    ):
+                        raise AssertionError(stage.decode())
+            if not ready.get_map():
+                break
+    raise AssertionError(f"Chromium checkpoint missing: {expected}")
+
+
+def browser_input(browser, data):
+    browser.stdin.write(json.dumps(data).encode() + b"\n")
+    browser.stdin.flush()
+
+
+browser = subprocess.Popen(
+    [*compose, "run", "--rm", "--pull", "never", "-T", "--no-deps", "browser"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+)
+try:
+    browser_checkpoint(browser, "browser-untrusted-denied")
+    browser_input(browser, dict(run=run, head=head, digest=digest, reviewer=reviewer, denied=wrong_repo))
+    browser_checkpoint(browser, "browser-exact-opened")
+
+    pull["head"]["sha"] = changed_head
+    pull_path.write_text(json.dumps(pull))
+    browser_input(browser, "stale")
+    for path in (catalog, image, legacy):
+        check_private(path, reviewer, 404)
+    browser_checkpoint(browser, "browser-stale-cleared")
+
+    pull_path.write_bytes(exact)
+    check_private(catalog, reviewer, 200)
+    check_private(image, reviewer, 200)
+    browser_input(browser, "restored")
+    browser_checkpoint(browser, "browser-restored-opened")
+
+    assert sql(f"""DELETE FROM candidate_evidence_read_grants
+        WHERE token_sha256 = decode('{hashed(reviewer)}','hex')
+        AND run_id = '{run}' AND repository = 'fixture/repo' RETURNING 1;""") == "1"
+    browser_input(browser, "revoked")
+    for path in (catalog, image, legacy):
+        check_private(path, reviewer, 404)
+        check_private(path, None, 404)
+    browser_checkpoint(browser, "browser-revoked-cleared")
+    browser.stdin.close()
+    assert browser.wait(timeout=10) == 0, "Chromium service did not exit cleanly"
+finally:
+    # The outer Compose teardown verifies removal even on failure or timeout.
+    if browser.poll() is None:
+        browser.kill()
+        browser.wait(timeout=10)
+    for pipe in (browser.stdin, browser.stdout, browser.stderr):
+        pipe.close()
 
 # Ordinary surfaces and service logs must not expose private catalog
 # metadata, grant credentials, evidence digests or the image response.
@@ -143,3 +202,5 @@ for surface in (body, events, exact, logs.stdout, logs.stderr):
     assert b"review.png" not in surface and digest.encode() not in surface
     assert b"\x89PNG" not in surface and b"iVBORw0KGgo" not in surface
     assert b"BEGIN RSA PRIVATE KEY" not in surface and b"BEGIN PRIVATE KEY" not in surface
+
+print("Sandboxed Chromium rendered the exact private screenshot and cleared stale and revoked access.")

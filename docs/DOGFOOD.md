@@ -1334,7 +1334,10 @@ operator lock requirements above still apply. The host coordinator needs
 real English Tesseract on its own trusted runtime. The rehearsal builds fresh
 API and worker binaries from the current checkout (requires the offline
 Cargo cache and `strip`), and packages them using the separate Compose file
-and Dockerfile. The rehearsal also needs OpenSSL and Python 3 on the host.
+and Dockerfile. It builds Factory Floor from the checkout with lockfile-scoped
+cached dependencies (no registry or package lifecycle scripts), then packages
+the UI alongside the API. The rehearsal also needs OpenSSL, Python 3 and the
+NSS shared libraries (`libnss3.so` and `libsmime3.so`) on the host.
 It creates a unique Compose project, loopback-only HTTPS and TCP PostgreSQL
 endpoints, random DB credentials and mode-0700 disposable roots. It does not use the
 default Compose stack or a host/production database. The API sees only
@@ -1368,14 +1371,30 @@ ACL must immediately deny the same URLs. The verifier also checks the Run,
 persisted events, synthetic PR and service logs for private image/credential
 leaks. No default deployment settings or production gate are changed.
 
+A separate pinned Chromium container reaches only the ingress over a
+dedicated internal network (no default route, Docker socket, API or
+database mount). Chromium first rejects the untrusted certificate, then uses
+an NSS database containing only the disposable CA as an added trust anchor.
+No browser certificate or sandbox bypass is used; the test checks Chromium's
+PID namespace and seccomp-BPF sandbox status. It opens the real Operations
+Run detail over HTTPS, enters synthetic scoped review bearers through the
+UI, verifies that a foreign repository grant is denied, and clicks to render
+the exact screenshot. The decoded image must display and its blob bytes must
+match the worker's evidence digest. The UI's normal recheck must hide the
+catalog and image and invalidate the old blob URL when the simulated head
+changes and when the matching ACL is removed. The test checks request scope,
+private/no-store responses, and absence of tokens or image bytes in browser
+navigation, ordinary requests, DOM and web storage. Only the private preview
+holds its catalog and temporary blob while unlocked.
+
 The fixture uses a synthetic App key, not a GitHub installation; the mock
-only checks the JWT shape and token request scope. It does not start the
-continuous worker, use live GitHub or A2A, or exercise interactive reviewer
-login/download in Factory Floor. The Browser exercise still tests the pinned
-offline candidate API fixture, not a deployed Factory Floor session. The live
-#80 canary, interactive reviewer exercise and production trust configuration
-remain separate activation prerequisites. The script checks that the named
-project has no remaining containers, networks, volumes or project images
+only checks the JWT shape and token request scope. It doesn't exercise the
+continuous worker, live GitHub or A2A, real reviewer identity or credential
+delivery, or production ingress and trust. The offline candidate Browser
+exercise is separate from this deployed reviewer exercise. The live #80
+canary and production checks remain activation prerequisites; the rehearsal
+does not activate any workflows. The script checks that the named project
+has no remaining containers, networks, volumes or project images
 before deleting the private root. If cleanup is uncertain, inspect the named
 project and pending marker before disposing of anything.
 

@@ -51,10 +51,30 @@ services:
     environment: {}
     entrypoint: [nginx, -g, "daemon off;", -c, /rehearsal/nginx.conf]
     depends_on: [api]
-    networks: [private, loopback_ports]
+    networks: [private, loopback_ports, browser_edge]
     ports: ["127.0.0.1::8443"]
     volumes:
       - "${REHEARSAL_ROOT:?}/tls:/rehearsal:ro"
+
+  browser:
+    profiles: [review-ui]
+    image: mcr.microsoft.com/playwright@sha256:6446946a1d9fd62d9ae501312a2d76a43ee688542b21622056a372959b65d63d
+    user: "${REHEARSAL_UID:?}:${REHEARSAL_GID:?}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=../browser-seccomp.json
+    pids_limit: 192
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 2.0
+    shm_size: 128m
+    tmpfs: ["/work:rw,nosuid,nodev,size=256m,mode=1777"]
+    networks: [browser_edge]
+    volumes:
+      - "${REHEARSAL_ROOT:?}/browser:/fixture:ro"
+    entrypoint: [/bin/sh, /fixture/check-browser.sh]
 
   worker:
     <<: *runtime
@@ -84,3 +104,5 @@ networks:
   private:
     internal: true
   loopback_ports:
+  browser_edge:
+    internal: true
