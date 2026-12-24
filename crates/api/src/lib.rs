@@ -142,10 +142,19 @@ pub fn router(state: ApiState) -> Router {
     let spa = ServeFile::new(index);
     let routes = Router::new();
     #[cfg(unix)]
-    let routes = routes.route(
-        "/v1/runs/{run_id}/review-evidence/{name}",
-        get(review_evidence::download),
-    );
+    let routes = routes
+        .route(
+            "/v1/runs/{run_id}/review-evidence",
+            get(review_evidence::catalog),
+        )
+        .route(
+            "/v1/runs/{run_id}/review-evidence/{name}",
+            get(review_evidence::download),
+        )
+        .route(
+            "/v1/runs/{run_id}/review-evidence/{number}/{head}/{name}",
+            get(review_evidence::download_exact),
+        );
     routes
         .route("/health", get(health))
         .route("/ready", get(readiness))

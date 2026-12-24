@@ -290,6 +290,37 @@ impl ReviewEvidenceStore {
         publication: &autofactum_storage::CandidateEvidencePublication,
         name: &str,
     ) -> Result<ReviewEvidence, EvidenceError> {
+        let (dir, record) = self.published_record(access, run, node, publication)?;
+        let image = record
+            .images
+            .into_iter()
+            .find(|image| image.name == name)
+            .ok_or(EvidenceError::NotFound)?;
+        read_images(&dir, vec![image])?
+            .pop()
+            .ok_or(EvidenceError::NotFound)
+    }
+
+    /// Discover only names from the same verified, authorized private receipt.
+    /// Image integrity is checked separately on every download.
+    pub fn list_published(
+        &self,
+        access: &impl EvidenceAccess,
+        run: RunId,
+        node: &str,
+        publication: &autofactum_storage::CandidateEvidencePublication,
+    ) -> Result<Vec<String>, EvidenceError> {
+        let (_, record) = self.published_record(access, run, node, publication)?;
+        Ok(record.images.into_iter().map(|image| image.name).collect())
+    }
+
+    fn published_record(
+        &self,
+        access: &impl EvidenceAccess,
+        run: RunId,
+        node: &str,
+        publication: &autofactum_storage::CandidateEvidencePublication,
+    ) -> Result<(PathBuf, Record), EvidenceError> {
         if !access.can_read_run(run, &publication.repository) {
             return Err(EvidenceError::Denied);
         }
@@ -314,14 +345,7 @@ impl ReviewEvidenceStore {
             return Err(EvidenceError::Mismatch);
         }
         check_limits(&record.images)?;
-        let image = record
-            .images
-            .into_iter()
-            .find(|image| image.name == name)
-            .ok_or(EvidenceError::NotFound)?;
-        read_images(&dir, vec![image])?
-            .pop()
-            .ok_or(EvidenceError::NotFound)
+        Ok((dir, record))
     }
 
     /// Only unpublished crash debris is eligible, after a positive operator-

@@ -514,9 +514,9 @@ handoff and apply the operator's private retention policy afterward.
 
 The local scheduler fixture uses a simulated OCR executable, runner and
 GitHub endpoint to exercise rejection and read-only restart recovery. The
-authenticated retrieval endpoint below is opt-in; the review UI remains open.
+authenticated retrieval API and review UI below use the same opt-in access.
 
-### Opt-in authenticated screenshot downloads (task 4.1 prerequisite)
+### Opt-in authenticated screenshot review (task 4.1 prerequisite)
 
 After applying migration 0021, set
 `AUTOFACUM_CANDIDATE_EVIDENCE_DOWNLOAD_ROOT` **on the API only** to the
@@ -526,7 +526,7 @@ relax the directory/file modes (0700/0600), mount it as static assets, share it
 with runners, or expose the worker's intake to a proxy. The feature is off by
 default. Use a trusted local connection or HTTPS via a private authenticated
 proxy. Do not log or capture Authorization headers, response bodies or
-image bytes, and bypass all proxy/CDN caches for this path. The ordinary
+image bytes, and bypass all proxy/CDN caches for the review-evidence routes (including the catalog). The ordinary
 Factory Floor API does not provide user authentication; this route does not
 change that deployment boundary.
 
@@ -567,8 +567,31 @@ cargo test --locked -p autofactum-api private_download_requires_current_exact_li
 cargo test --locked -p autofactum-worker --lib artifact_scheduler_private_evidence_approval_and_restart
 ```
 
-The review UI still needs authenticated session integration, authorized
-image discovery and no-store rendering without exposing bearer credentials.
+In Factory Floor **Operations**, select the exact Run and open **Private
+review screenshots** in **Inspection lineage**. Paste that Run's reviewer
+token and choose **Unlock screenshots**. Compare the authenticated repository,
+PR number and full head SHA with the PR under review before opening a named
+image. This session is scoped to screenshot review only. The UI sends the
+token only in an Authorization header on same-origin, non-redirecting GET
+requests; it does not persist the token. Use a trusted browser and origin.
+Screenshots use temporary, non-persistent blob URLs. **Lock screenshots**,
+changing Runs or sections, leaving the page, or hiding the tab clears the
+session and releases the displayed image. Closing cannot recall a copy a
+reviewer already made.
+
+The browser discovers names using `GET /v1/runs/{run_id}/review-evidence`
+and fetches a selected image using
+`GET /v1/runs/{run_id}/review-evidence/{number}/{head}/{name}`.
+The catalog returns only the verified repository, number, head SHA and
+screenshot names from the private receipt. It uses the same current ACL,
+approval, App/repository, live head and receipt checks as the download;
+image bytes are independently hash-verified on download. Neither catalog
+nor images are part of the ordinary Run response, events, or PR metadata.
+The open UI rechecks the catalog every 15 seconds after a successful check
+(each request has a 10-second browser timeout); denial, a changed catalog
+or a failed request clears the private view. Revocation is enforced on the
+next server request, not a push notification to the browser.
+
 Deployment must verify the private mount, credential/revocation handling,
 proxy behavior, runner/OCR toolchains and aggregate resource limits. A
 reviewed live Autofactum UI issue must still produce a real Run, tested tree,
@@ -656,4 +679,4 @@ cargo test --locked -p autofactum-worker --lib evidence
 The fixture verifies recovery without duplicate submission, foreign Run and
 repository denial, stale PR head and changed test rejection, absence of the
 screenshot from both Git object stores, expired-attempt cleanup, and retention
-of published evidence. The API is verified locally only; live authenticated retrieval and UI dogfood remain open.
+of published evidence. The API and review UI are verified locally only; live authenticated retrieval and UI dogfood remain open.

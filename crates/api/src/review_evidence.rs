@@ -3,7 +3,7 @@ use std::{future::Future, path::Path as FsPath, pin::Pin};
 use autofactum_github_adapter::ExactGithubPublisher;
 use autofactum_storage::CandidateEvidencePublication;
 use autofactum_worker::artifact_staging::{
-    EvidenceAccess, ReviewEvidence, ReviewEvidenceStore, artifact_pr_head_branch,
+    EvidenceAccess, ReviewEvidenceStore, artifact_pr_head_branch,
 };
 
 use super::*;
@@ -126,15 +126,42 @@ fn credential(headers: &HeaderMap) -> Option<[u8; 32]> {
     Some(Sha256::digest(token.as_bytes()).into())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Catalog {
+    repository: String,
+    number: u64,
+    head_sha: String,
+    names: Vec<String>,
+}
+
+enum RequestKind {
+    Catalog,
+    Image {
+        name: String,
+        exact: Option<(u64, String)>,
+    },
+}
+
 async fn fetch(
     state: &ApiState,
-    downloads: &Downloads,
-    run: RunId,
-    name: String,
-    token: [u8; 32],
-) -> Option<ReviewEvidence> {
+    headers: &HeaderMap,
+    run: &str,
+    request: RequestKind,
+) -> Option<Response> {
+    let downloads = state.evidence.as_ref()?;
+    let token = credential(headers)?;
+    let run = parse_run_id(run).ok()?;
     let access = authorized_run(&state.pool, run, &token).await?;
     let number = u64::try_from(access.number).ok()?;
+    if let RequestKind::Image {
+        exact: Some((expected_number, ref expected_head)),
+        ..
+    } = request
+        && (expected_number != number || expected_head != &access.head)
+    {
+        return None;
+    }
     if !(downloads.check_head)(
         access.repository.clone(),
         number,
@@ -153,17 +180,49 @@ async fn fetch(
         record_sha256: access.record.as_slice().try_into().ok()?,
     };
     let store = downloads.store.clone();
-    let (access, image) = tokio::task::spawn_blocking(move || {
-        let image = store
-            .retrieve_published(&access, run, &access.node, &publication, &name)
-            .ok()?;
-        Some((access, image))
+    let (access, response) = tokio::task::spawn_blocking(move || {
+        let response = match request {
+            RequestKind::Catalog => {
+                let names = store
+                    .list_published(&access, run, &access.node, &publication)
+                    .ok()?;
+                Json(Catalog {
+                    repository: access.repository.clone(),
+                    number,
+                    head_sha: access.head.clone(),
+                    names,
+                })
+                .into_response()
+            }
+            RequestKind::Image { name, .. } => {
+                let image = store
+                    .retrieve_published(&access, run, &access.node, &publication, &name)
+                    .ok()?;
+                (
+                    [(axum::http::header::CONTENT_TYPE, image.media_type)],
+                    image.bytes,
+                )
+                    .into_response()
+            }
+        };
+        Some((access, response))
     })
     .await
     .ok()??;
     // Revocation, Run transitions, and installation/receipt changes during
-    // network and disk reads must not silently release bytes.
-    (authorized_run(&state.pool, run, &token).await? == access).then_some(image)
+    // network and disk reads must not silently release metadata or bytes.
+    (authorized_run(&state.pool, run, &token).await? == access).then_some(response)
+}
+
+pub(super) async fn catalog(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+) -> Response {
+    private_response(match path {
+        Ok(Path(run)) => fetch(&state, &headers, &run, RequestKind::Catalog).await,
+        Err(_) => None,
+    })
 }
 
 pub(super) async fn download(
@@ -171,22 +230,44 @@ pub(super) async fn download(
     headers: HeaderMap,
     path: Result<Path<(String, String)>, axum::extract::rejection::PathRejection>,
 ) -> Response {
-    let result = async {
-        let downloads = state.evidence.as_ref()?;
-        let token = credential(&headers)?;
-        let Path((run, name)) = path.ok()?;
-        let run = parse_run_id(&run).ok()?;
-        fetch(&state, downloads, run, name, token).await
-    }
-    .await;
-    let mut response = match result {
-        Some(image) => (
-            [(axum::http::header::CONTENT_TYPE, image.media_type)],
-            image.bytes,
-        )
-            .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    };
+    private_response(match path {
+        Ok(Path((run, name))) => {
+            fetch(
+                &state,
+                &headers,
+                &run,
+                RequestKind::Image { name, exact: None },
+            )
+            .await
+        }
+        Err(_) => None,
+    })
+}
+
+pub(super) async fn download_exact(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    path: Result<Path<(String, u64, String, String)>, axum::extract::rejection::PathRejection>,
+) -> Response {
+    private_response(match path {
+        Ok(Path((run, number, head, name))) => {
+            fetch(
+                &state,
+                &headers,
+                &run,
+                RequestKind::Image {
+                    name,
+                    exact: Some((number, head)),
+                },
+            )
+            .await
+        }
+        Err(_) => None,
+    })
+}
+
+fn private_response(result: Option<Response>) -> Response {
+    let mut response = result.unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     let headers = response.headers_mut();
     headers.insert(
         axum::http::header::CACHE_CONTROL,
@@ -396,10 +477,9 @@ mod tests {
         });
         let app = router(state.clone());
         let request = |id: RunId, name: &str, credentials: Vec<&str>| {
-            let mut builder = Request::builder().method(Method::GET).uri(format!(
-                "/v1/runs/{}/review-evidence/{name}",
-                id.into_uuid()
-            ));
+            let mut builder = Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/runs/{}/review-evidence{name}", id.into_uuid()));
             for credential in credentials {
                 builder = builder.header("authorization", credential);
             }
@@ -418,7 +498,8 @@ mod tests {
         };
 
         // A file on disk and approved gate alone are not publication authority.
-        denied(request(run, "review.png", vec![&valid]).await.unwrap()).await;
+        denied(request(run, "", vec![&valid]).await.unwrap()).await;
+        denied(request(run, "/review.png", vec![&valid]).await.unwrap()).await;
         assert_eq!(remote.lock().unwrap().2, 0);
         let publication = |pull_request_number| CandidateEvidencePublication {
             repository: REPO.into(),
@@ -442,11 +523,32 @@ mod tests {
             .await
             .unwrap();
         for credentials in [vec![], vec!["Bearer fake"], vec![&valid, &valid]] {
-            denied(request(run, "review.png", credentials).await.unwrap()).await;
+            denied(request(run, "/review.png", credentials).await.unwrap()).await;
         }
-        denied(request(foreign, "review.png", vec![&valid]).await.unwrap()).await;
+        denied(request(foreign, "/review.png", vec![&valid]).await.unwrap()).await;
+        denied(request(foreign, "", vec![&valid]).await.unwrap()).await;
+        denied(request(run, "", vec![]).await.unwrap()).await;
+        denied(request(run, "", vec![&valid, &valid]).await.unwrap()).await;
+        for path in [
+            format!("/8/{HEAD}/review.png"),
+            format!("/7/{}/review.png", "f".repeat(40)),
+            format!("/invalid/{HEAD}/review.png"),
+        ] {
+            denied(request(run, &path, vec![&valid]).await.unwrap()).await;
+        }
         assert_eq!(remote.lock().unwrap().2, 0);
-        let response = request(run, "review.png", vec![&valid]).await.unwrap();
+        let catalog = request(run, "", vec![&valid]).await.unwrap();
+        assert_eq!(catalog.status(), StatusCode::OK);
+        assert_eq!(catalog.headers()["cache-control"], "private, no-store");
+        assert_eq!(catalog.headers()["vary"], "Authorization");
+        assert!(!catalog.headers().contains_key("etag"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&to_bytes(catalog.into_body(), 2048).await.unwrap())
+                .unwrap(),
+            json!({"repository": REPO, "number": 7, "headSha": HEAD, "names": ["review.png"]})
+        );
+        let exact_path = format!("/7/{HEAD}/review.png");
+        let response = request(run, &exact_path, vec![&valid]).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["cache-control"], "private, no-store");
         assert_eq!(response.headers()["content-type"], "image/png");
@@ -482,42 +584,70 @@ mod tests {
                 remote.0 = status;
                 remote.1 = readback;
             }
-            denied(request(run, "review.png", vec![&valid]).await.unwrap()).await;
+            denied(request(run, "/review.png", vec![&valid]).await.unwrap()).await;
+            denied(request(run, "", vec![&valid]).await.unwrap()).await;
         }
         {
             let mut remote = remote.lock().unwrap();
             remote.0 = StatusCode::OK;
             remote.1 = live;
         }
-        denied(request(run, "missing.png", vec![&valid]).await.unwrap()).await;
+        denied(request(run, "/missing.png", vec![&valid]).await.unwrap()).await;
         denied(
-            request(run, "%2e%2e%2freceipt.json", vec![&valid])
+            request(run, "/%2e%2e%2freceipt.json", vec![&valid])
                 .await
                 .unwrap(),
         )
         .await;
         fs::write(&image_path, [7; 12]).unwrap();
-        denied(request(run, "review.png", vec![&valid]).await.unwrap()).await;
+        denied(request(run, "/review.png", vec![&valid]).await.unwrap()).await;
         fs::write(&image_path, image).unwrap();
         fs::write(&receipt_path, b"{}").unwrap();
-        denied(request(run, "review.png", vec![&valid]).await.unwrap()).await;
+        denied(request(run, "", vec![&valid]).await.unwrap()).await;
+        denied(request(run, "/review.png", vec![&valid]).await.unwrap()).await;
         fs::write(&receipt_path, record).unwrap();
 
         let reads = remote.lock().unwrap().2;
         exec("UPDATE github_app_connections SET repositories = '[]'")
             .await
             .unwrap();
-        denied(request(run, "review.png", vec![&valid]).await.unwrap()).await;
+        denied(request(run, "/review.png", vec![&valid]).await.unwrap()).await;
         exec(
             "UPDATE github_app_connections SET repositories = '[\"example/autofactum\"]';
               UPDATE candidate_evidence_read_grants SET repository = 'foreign/repo'",
         )
         .await
         .unwrap();
-        denied(request(run, "review.png", vec![&valid]).await.unwrap()).await;
+        denied(request(run, "/review.png", vec![&valid]).await.unwrap()).await;
         exec("UPDATE candidate_evidence_read_grants SET repository = 'example/autofactum', expires_at = now()").await.unwrap();
-        denied(request(run, "review.png", vec![&valid]).await.unwrap()).await;
+        denied(request(run, "/review.png", vec![&valid]).await.unwrap()).await;
         assert_eq!(remote.lock().unwrap().2, reads);
+        exec("UPDATE candidate_evidence_read_grants SET expires_at = now() + interval '1 hour'")
+            .await
+            .unwrap();
+        let revoking_pool = pool.clone();
+        let downloads = state.evidence.as_mut().unwrap();
+        downloads.check_head = Arc::new(move |_, _, _, _| {
+            let pool = revoking_pool.clone();
+            Box::pin(async move {
+                sqlx::query("DELETE FROM candidate_evidence_read_grants")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                true
+            })
+        });
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/runs/{}/review-evidence", run.into_uuid()))
+                    .header("authorization", &valid)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        denied(response).await;
         server.abort();
     }
 }
