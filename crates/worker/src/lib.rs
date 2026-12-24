@@ -53,6 +53,8 @@ pub struct Harness<A, C> {
     runner: ScriptRunnerClient,
     #[cfg(unix)]
     candidate_provision: Option<artifact_scheduler::CandidateProvision>,
+    #[cfg(unix)]
+    exact_output: artifact_staging::GithubArtifactPrProvider<C>,
 }
 
 impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
@@ -90,6 +92,8 @@ impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
             runner: ScriptRunnerClient::new(script_runner_url)?,
             #[cfg(unix)]
             candidate_provision: None,
+            #[cfg(unix)]
+            exact_output: artifact_staging::GithubArtifactPrProvider::new(credentials.clone())?,
         })
     }
 }
@@ -317,12 +321,28 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
 
         let executions = self.repository.load_node_executions(run.id).await?;
         #[cfg(unix)]
-        if artifact_route.is_some_and(|(_, test)| {
-            !executions.iter().any(|entry| {
+        if let Some((producer, test)) = artifact_route
+            && !executions.iter().any(|entry| {
                 entry.node_id == test.id && entry.status == NodeExecutionStatus::Pending
             })
-        }) {
-            return Ok(false);
+        {
+            if executions.iter().any(|entry| {
+                entry.node_id == test.id && entry.status == NodeExecutionStatus::Succeeded
+            }) && !executions
+                .iter()
+                .all(|entry| entry.status == NodeExecutionStatus::Succeeded)
+            {
+                return self
+                    .advance_artifact_pr(&run, bundle, producer, test, &executions)
+                    .await;
+            }
+            if !artifact_scheduler::candidate_pr_node(bundle, test).is_some_and(|pr| {
+                executions.iter().any(|entry| {
+                    entry.node_id == pr.id && entry.status == NodeExecutionStatus::Succeeded
+                })
+            }) {
+                return Ok(false);
+            }
         }
         if executions
             .iter()
@@ -1275,12 +1295,14 @@ spec:
                 repository.clone(),
                 "http://factory.invalid".into(),
             ),
-            output: GovernedGithubOutput::new(github, credentials, repository.clone()),
+            output: GovernedGithubOutput::new(github, credentials.clone(), repository.clone()),
             repository,
             openclaw,
             runner: ScriptRunnerClient::new(runner_url.into()).unwrap(),
             #[cfg(unix)]
             candidate_provision: None,
+            #[cfg(unix)]
+            exact_output: artifact_staging::GithubArtifactPrProvider::new(credentials).unwrap(),
         }
     }
 

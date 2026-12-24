@@ -1,12 +1,14 @@
-//! Opt-in scheduler intake. No PR executor is registered.
+//! Opt-in scheduler intake and digest-gated exact publication.
+mod publication;
+pub(super) use publication::candidate_pr_node;
 
 mod provision;
 pub(crate) use provision::CandidateProvision;
 
 use super::*;
 use artifact_staging::{
-    ArtifactStagingStore, CandidateTestReceipt, HandoffError, TrustedArtifactSource, check_source,
-    inspect_source,
+    ArtifactStagingStore, CandidateTestReceipt, HandoffError, TrustedArtifactSource,
+    VerifiedCandidate, check_source, inspect_source,
 };
 use autofactum_workflow_schema::{
     ArtifactError, ArtifactGuard, ArtifactPolicy, ImplementationArtifact, InspectedArtifactBase,
@@ -119,7 +121,7 @@ impl<A, C> Harness<A, C> {
         grant: &ArtifactTestGrant,
         staging: Arc<ArtifactStagingStore>,
         scratch: &Path,
-    ) -> Result<CandidateTestReceipt, HarnessError> {
+    ) -> Result<(VerifiedCandidate, CandidateTestReceipt), HarnessError> {
         let run = self.repository.load_run(run_id).await?;
         let pinned = self
             .repository
@@ -289,7 +291,7 @@ impl<A, C> Harness<A, C> {
             {
                 return Err(HarnessError::ArtifactIntakeDenied);
             }
-            return Ok(receipt.test);
+            return Ok((candidate, receipt.test));
         }
 
         self.repository
@@ -297,7 +299,7 @@ impl<A, C> Harness<A, C> {
             .await?;
         let result = self
             .test_verified_candidate_local(
-                candidate,
+                candidate.clone(),
                 scratch,
                 LocalCandidateTest {
                     run_id,
@@ -339,12 +341,13 @@ impl<A, C> Harness<A, C> {
                 &serde_json::to_value(&receipt)?,
             )
             .await?;
-        Ok(receipt.test)
+        Ok((candidate, receipt.test))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod publication_fixture;
     use super::*;
     use autofactum_script_runner::{CandidateRequest, CandidateResponse, SourceFile};
     use axum::{Json, Router, extract::State, routing::post};
@@ -560,7 +563,7 @@ spec:
                 })
                 .await
                 .unwrap();
-            let input = json!({"repository": REPOSITORY, "issue": {
+            let input = json!({"repository": REPOSITORY, "issueNumber": 80, "issue": {
                 "testReceipt": {"status": "passed"},
                 "inspectedBase": "f".repeat(40),
                 "textPaths": ["*"],
@@ -610,6 +613,7 @@ spec:
                     self.root.path(),
                 )
                 .await
+                .map(|(_, receipt)| receipt)
         }
 
         async fn legacy_held(&self) {

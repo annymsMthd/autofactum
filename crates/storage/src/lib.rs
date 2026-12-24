@@ -1355,6 +1355,33 @@ impl PgRunRepository {
         self.load_run(run_id).await
     }
 
+    /// Read the durable human decision for a running, manually gated action.
+    /// A pending, late, rejected, or differently scoped decision is not authority.
+    pub async fn approved_running_node_digest(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        policy: &str,
+    ) -> Result<[u8; 32], StoreError> {
+        let digest: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT a.action_sha256 FROM approval_requests a
+             JOIN node_executions n USING (run_id, node_id)
+             JOIN workflow_runs r ON r.id = a.run_id
+             WHERE a.run_id = $1 AND a.node_id = $2 AND a.policy = $3
+               AND a.status = 'approved' AND a.decided_at <= a.expires_at
+               AND length(trim(a.decided_by)) > 0
+               AND n.status = 'running' AND r.status = 'running'",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(policy)
+        .fetch_optional(&self.pool)
+        .await?;
+        digest
+            .and_then(|digest| digest.try_into().ok())
+            .ok_or(StoreError::ApprovalMismatch)
+    }
+
     pub async fn approve_node(
         &self,
         run_id: RunId,

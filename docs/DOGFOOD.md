@@ -238,9 +238,9 @@ provider. Do not send exact-candidate plans through the legacy publisher.
 ### Exact GitHub publication adapter (task 4.1 prerequisite)
 
 `GithubArtifactPrProvider` is an opt-in Worker library adapter using the
-existing repository-scoped GitHub credential provider. It is not registered
-with the scheduler. Call it through the verified candidate's approved
-handoff, never directly from a workflow or in place of the approval gate.
+existing repository-scoped GitHub credential provider. The opt-in scheduler
+uses it only through the verified candidate's approved handoff. Never call
+it directly from a workflow or in place of the approval gate.
 
 The adapter resolves the pinned parent in the target repository, preserves
 file bytes and modes, and requires the GitHub-created tree and single-parent
@@ -350,9 +350,9 @@ advances past the marked test. A successful test does not complete the Run. Unma
 
 The worker does not dispatch nodes on marked Runs unless a dedicated
 candidate runner and an operator-owned `AUTOFACUM_CANDIDATE_ROOT` are both
-configured and the Run has a matching grant. Approval, PR, Discord and merge
-nodes do not use their ordinary dispatch paths on marked Runs. Nothing is
-enabled in Compose or by the workflow annotation alone.
+configured and the Run has a matching grant. Approval, PR, Discord and merge nodes do not use their ordinary dispatch
+paths on marked Runs. Nothing is enabled in Compose or by the workflow
+annotation alone.
 
 Before enabling the worker option, create an absolute private root with
 `grants`, `staging` and `scratch` subdirectories, all mode `0700`, under
@@ -421,12 +421,41 @@ using local Git and a loopback simulated runner (no GitHub or model calls):
 cargo test --locked -p autofactum-worker --lib artifact_scheduler
 ```
 
+### Opt-in scheduler publication (task 4.1 prerequisite)
+
+To use this text-only route, the pinned workflow must have exactly one
+`github.pull-request` node with `needs: [<marked test node>]` and
+`approval: {policy: manual}`. Its output schema must accept `url`, `number`,
+and `headSha`. The worker targets `main` at the granted commit, reserves a
+Run/node-specific branch, and uses fixed metadata with the persisted issue
+number. It derives changes and modes solely from the tested candidate, not
+from a resolved `change` payload. An explicit resolved repository must agree
+with the grant. No downstream gate or merge is dispatched by this route;
+marked workflows that require other approval policies or legacy PR
+publication remain held.
+
+Review the tested candidate and the exact action digest in the existing
+manual gate before approving. The worker recovers the durable successful
+test and compares the rebuilt action to the stored, timely human decision
+before using repository-scoped GitHub credentials. Removing the grant,
+changing its binding, or removing the repository from the App allowlist
+holds publication and reconciliation. The worker checks authorization again
+before handing off the first write attempt; revocation does not cancel an
+in-flight GitHub operation.
+
+An uncertain response leaves the PR node running. Restart only reconciles
+the durable intent, with the same approved action and current authorization.
+It cannot dispatch the legacy publisher, create another PR, or complete the
+node from an absent or partial readback. Investigate the reserved branch and
+PR without editing the intent. The loopback scheduler fixture above exercises
+the existing manual gate, revoked authorization and lost acknowledgement
+through the exact GitHub adapter.
+
 No candidate provisioning is enabled in a deployed worker by this change.
 Live rollout still needs operator review and validation of the deployment
-resource envelope and toolchains, exact
-GitHub handoff through the existing approval and credential
-boundaries, private evidence intake and authenticated retrieval, and the UI.
-No live Run, PR or UI dogfood verification is claimed.
+resource envelope and toolchains, private evidence intake and authenticated
+retrieval, the UI, and a reviewed live Run with the tested tree, screenshots
+and PR. No live verification is claimed.
 
 ### Local screenshot preflight (task 3.1)
 

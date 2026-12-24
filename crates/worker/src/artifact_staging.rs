@@ -80,7 +80,7 @@ impl CandidateReceipt {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VerifiedCandidate {
     receipt: CandidateReceipt,
     git_dir: PathBuf,

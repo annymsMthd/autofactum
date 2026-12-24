@@ -16,6 +16,15 @@ impl<C: GithubCredentialProvider> GithubArtifactPrProvider<C> {
             .map(Self)
             .map_err(map_error)
     }
+    #[cfg(test)]
+    pub(crate) fn for_loopback_fixture(
+        credentials: Arc<C>,
+        url: &str,
+    ) -> Result<Self, HandoffError> {
+        ExactGithubPublisher::for_loopback_fixture(credentials, url)
+            .map(Self)
+            .map_err(map_error)
+    }
 }
 
 fn map_error(error: ExactPrError) -> HandoffError {

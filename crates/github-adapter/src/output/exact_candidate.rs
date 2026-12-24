@@ -39,6 +39,30 @@ pub struct ExactGithubPublisher<C> {
 
 impl<C: GithubCredentialProvider> ExactGithubPublisher<C> {
     pub fn new(credentials: Arc<C>) -> Result<Self, ExactPrError> {
+        Self::at(credentials, "https://api.github.com".into())
+    }
+
+    /// Isolated adapter fixture; deliberately unavailable for non-loopback hosts.
+    #[doc(hidden)]
+    pub fn for_loopback_fixture(credentials: Arc<C>, base_url: &str) -> Result<Self, ExactPrError> {
+        let url = reqwest::Url::parse(base_url).map_err(|_| ExactPrError::InvalidAction)?;
+        if url.scheme() != "http"
+            || !url
+                .host_str()
+                .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
+                .is_some_and(|ip| ip.is_loopback())
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(ExactPrError::InvalidAction);
+        }
+        Self::at(credentials, url.as_str().trim_end_matches('/').into())
+    }
+
+    fn at(credentials: Arc<C>, base_url: String) -> Result<Self, ExactPrError> {
         let client = reqwest::Client::builder()
             .user_agent("autofactum/0.1")
             .redirect(reqwest::redirect::Policy::none())
@@ -48,10 +72,7 @@ impl<C: GithubCredentialProvider> ExactGithubPublisher<C> {
             .build()
             .map_err(|_| ExactPrError::Unresolved)?;
         Ok(Self {
-            api: HttpGithubWriteApi {
-                client,
-                base_url: "https://api.github.com".into(),
-            },
+            api: HttpGithubWriteApi { client, base_url },
             credentials,
         })
     }
