@@ -1,6 +1,7 @@
 mod discord_worker;
 mod github_merge_worker;
 mod human_approval_worker;
+mod startup;
 
 use std::{path::PathBuf, time::Duration};
 
@@ -14,6 +15,7 @@ use autofactum_worker::{Harness, TickOutcome};
 use discord_worker::{DiscordTickOutcome, DiscordWorker};
 use github_merge_worker::{GithubMergeTickOutcome, GithubMergeWorker};
 use human_approval_worker::{HumanApprovalTickOutcome, HumanApprovalWorker};
+use startup::WorkerMode;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -34,14 +36,29 @@ async fn main() -> anyhow::Result<()> {
         }
         anyhow::bail!("unsupported worker arguments");
     }
+    let mode = WorkerMode::parse(std::env::var_os("AUTOFACUM_ISOLATED_PR_ONLY").as_deref())?;
+    let state_directory = match mode {
+        WorkerMode::Standard => PathBuf::from(
+            std::env::var("AUTOFACUM_STATE_DIR").unwrap_or_else(|_| "/var/lib/autofactum".into()),
+        ),
+        WorkerMode::IsolatedPrOnly => PathBuf::from(
+            std::env::var_os("AUTOFACUM_STATE_DIR")
+                .context("isolated PR-only worker requires explicit AUTOFACUM_STATE_DIR")?,
+        ),
+    };
+    mode.validate_state(&state_directory)?;
     let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL must be configured")?;
-    let pool = autofactum_storage::connect_and_migrate(&database_url)
-        .await
-        .context("worker database startup failed")?;
+    let pool = match mode {
+        WorkerMode::Standard => autofactum_storage::connect_and_migrate(&database_url)
+            .await
+            .context("worker database startup failed")?,
+        // Never migrate an unverified database in the isolated path.
+        WorkerMode::IsolatedPrOnly => sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(|_| anyhow::anyhow!("isolated PR-only worker database connection failed"))?,
+    };
+    mode.check_database(&pool).await?;
     let repository = autofactum_storage::PgRunRepository::new(pool.clone());
-    let state_directory = PathBuf::from(
-        std::env::var("AUTOFACUM_STATE_DIR").unwrap_or_else(|_| "/var/lib/autofactum".into()),
-    );
     let factory_floor_base_url =
         std::env::var("FACTORY_FLOOR_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:3000".into());
     let script_runner_url =
@@ -126,15 +143,17 @@ async fn main() -> anyhow::Result<()> {
             state_directory.join("secrets/github-app.pem"),
         ),
     );
-    let github_merge = GithubMergeWorker::new(
-        repository.clone(),
-        pool.clone(),
-        HttpGithubMergeApi::new()?,
-        StoredGithubMergeCredentialProvider::new(
+    let github_merge = mode.merge_lane(|| {
+        Ok(GithubMergeWorker::new(
             repository.clone(),
-            state_directory.join("secrets/github-merge-app.pem"),
-        ),
-    );
+            pool.clone(),
+            HttpGithubMergeApi::new()?,
+            StoredGithubMergeCredentialProvider::new(
+                repository.clone(),
+                state_directory.join("secrets/github-merge-app.pem"),
+            ),
+        ))
+    })?;
     let discord = DiscordWorker::new(
         repository,
         pool.clone(),
@@ -143,7 +162,10 @@ async fn main() -> anyhow::Result<()> {
     );
     let reactions = DiscordReactionService::new(pool, discord_api, secret_directory);
 
-    println!("autofactum worker ready");
+    match mode {
+        WorkerMode::Standard => println!("autofactum worker ready"),
+        WorkerMode::IsolatedPrOnly => println!("autofactum isolated PR-only worker ready"),
+    }
     loop {
         match reactions.poll_once().await {
             Ok(ReactionPollOutcome::Advanced) => continue,
@@ -165,13 +187,15 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        match github_merge.tick().await {
-            Ok(GithubMergeTickOutcome::Advanced) => continue,
-            Ok(GithubMergeTickOutcome::Idle) => {}
-            Err(error) => {
-                eprintln!("GitHub merge worker failed: {}", error.safe_message());
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                continue;
+        if let Some(github_merge) = &github_merge {
+            match github_merge.tick().await {
+                Ok(GithubMergeTickOutcome::Advanced) => continue,
+                Ok(GithubMergeTickOutcome::Idle) => {}
+                Err(error) => {
+                    eprintln!("GitHub merge worker failed: {}", error.safe_message());
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
             }
         }
 
@@ -189,7 +213,11 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        match harness.tick().await {
+        let outcome = match mode {
+            WorkerMode::Standard => harness.tick().await,
+            WorkerMode::IsolatedPrOnly => harness.tick_isolated_pr_only().await,
+        };
+        match outcome {
             Ok(TickOutcome::Imported(run_id)) => println!("imported run {}", run_id.into_uuid()),
             Ok(TickOutcome::Advanced) => {}
             Ok(TickOutcome::NotConfigured | TickOutcome::Idle) => {

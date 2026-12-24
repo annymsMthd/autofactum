@@ -75,6 +75,13 @@ pub fn candidate_workflow(bundle: &WorkflowBundle) -> bool {
             .contains_key(CANDIDATE_TEST_ANNOTATION)
 }
 
+fn validate_merge_boundary(isolated_pr_only: bool, workflow: &Workflow) -> Result<(), HarnessError> {
+    if isolated_pr_only && workflow.spec.nodes.iter().any(|node| node.machine == "github.merge") {
+        return Err(HarnessError::MergeOutsidePrOnlyBoundary);
+    }
+    Ok(())
+}
+
 pub struct Harness<A, C> {
     repository: PgRunRepository,
     reader: GithubRepositoryReader<C>,
@@ -208,6 +215,18 @@ impl<A, C> Harness<A, C> {
 
 impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider> Harness<A, C> {
     pub async fn tick(&self) -> Result<TickOutcome, HarnessError> {
+        self.tick_with_merge_boundary(false).await
+    }
+
+    /// Run ordinary intake and dispatch without admitting merge workflows.
+    pub async fn tick_isolated_pr_only(&self) -> Result<TickOutcome, HarnessError> {
+        self.tick_with_merge_boundary(true).await
+    }
+
+    async fn tick_with_merge_boundary(
+        &self,
+        isolated_pr_only: bool,
+    ) -> Result<TickOutcome, HarnessError> {
         let Some(settings) = self.repository.load_automation_settings().await? else {
             return Ok(TickOutcome::NotConfigured);
         };
@@ -216,6 +235,7 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 &settings.workflow_repository,
                 &settings.workflow_ref,
                 &settings.workflow_path,
+                isolated_pr_only,
             )
             .await?;
         let blueprint = self.ensure_blueprint(&bundle).await?;
@@ -277,6 +297,7 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 return Err(HarnessError::InvalidNode);
             }
             let pinned_bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
+            validate_merge_boundary(isolated_pr_only, &pinned_bundle.workflow)?;
             if self.advance_run(run, &pinned_bundle).await? {
                 return Ok(TickOutcome::Advanced);
             }
@@ -289,6 +310,7 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         repository: &str,
         reference: &str,
         workflow_path: &str,
+        isolated_pr_only: bool,
     ) -> Result<WorkflowBundle, HarnessError> {
         let commit = self.reader.resolve_commit(repository, reference).await?;
         let yaml = self
@@ -296,6 +318,7 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             .read_text(repository, workflow_path, &commit)
             .await?;
         let workflow: Workflow = serde_yaml::from_str(&yaml)?;
+        validate_merge_boundary(isolated_pr_only, &workflow)?;
         let mut files = BTreeMap::new();
         for file in WorkflowBundle::referenced_files(&workflow) {
             let remote_path = bundle_file_path(&file)?;
@@ -996,6 +1019,8 @@ pub enum HarnessError {
     RunInputConflict,
     #[error("Discord approval scope is not ready or allowlisted")]
     ApprovalScopeNotReady,
+    #[error("isolated PR-only worker refuses workflows containing github.merge")]
+    MergeOutsidePrOnlyBoundary,
     #[error("workflow node configuration is invalid")]
     InvalidNode,
     #[error("model output was not strict JSON")]
@@ -1052,6 +1077,7 @@ impl HarnessError {
             Self::Json(_) | Self::Yaml(_) => "workflow serialization failed".into(),
             Self::Http(_) => "worker HTTP transport failed".into(),
             Self::InvalidBundlePath => "workflow bundle path is invalid".into(),
+            Self::MergeOutsidePrOnlyBoundary => self.to_string(),
             Self::InvalidNode | Self::RunInputConflict => {
                 "workflow node configuration is invalid".into()
             }
@@ -1420,6 +1446,22 @@ spec:
       needs: [propose]
       output: {schema: {inline: {type: object, required: [runId, eventCount], properties: {runId: {type: string}, eventCount: {type: integer}}}}}
 "#, BTreeMap::new(), WorkflowSource { repository: "example/workflows".into(), commit: "c".repeat(40), path: "workflows/test.yaml".into() }).unwrap()
+    }
+
+    #[test]
+    fn isolated_pr_only_accepts_pr_workflow_and_rejects_merge_even_after_pr() {
+        let mut workflow = bundle().workflow;
+        validate_merge_boundary(true, &workflow).unwrap();
+        let mut merge = workflow.spec.nodes.last().unwrap().clone();
+        merge.id = "merge".into();
+        merge.machine = "github.merge".into();
+        merge.needs = vec!["propose".into()];
+        workflow.spec.nodes.push(merge);
+        validate_merge_boundary(false, &workflow).unwrap();
+        assert!(matches!(
+            validate_merge_boundary(true, &workflow),
+            Err(HarnessError::MergeOutsidePrOnlyBoundary)
+        ));
     }
 
     fn harness(
