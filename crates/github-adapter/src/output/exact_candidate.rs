@@ -26,6 +26,8 @@ pub enum ExactPrError {
     InvalidAction,
     #[error("exact GitHub action conflicts with remote state")]
     Drift,
+    #[error("local authorization for the exact GitHub write was denied")]
+    AuthorizationDenied,
     #[error("exact GitHub action could not be verified")]
     Unresolved,
 }
@@ -178,8 +180,18 @@ impl<C: GithubCredentialProvider> ExactGithubPublisher<C> {
         self.session(action).await?.observe().await
     }
 
-    pub async fn submit_once(&self, action: ExactCandidatePr<'_>) -> Result<(), ExactPrError> {
-        self.session(action).await?.submit_once().await
+    /// Revalidate current local authority immediately before each visible
+    /// write (creating the branch and creating the PR). A denial stops the
+    /// attempt; neither the adapter nor a recovering caller may resend it.
+    pub async fn submit_once<F>(
+        &self,
+        action: ExactCandidatePr<'_>,
+        authorize: impl Fn() -> F,
+    ) -> Result<(), ExactPrError>
+    where
+        F: Future<Output = Result<(), ExactPrError>> + Send,
+    {
+        self.session(action).await?.submit_once(authorize).await
     }
 }
 
@@ -366,7 +378,10 @@ impl Session<'_> {
         .await
     }
 
-    async fn submit_once(&self) -> Result<(), ExactPrError> {
+    async fn submit_once<F>(&self, authorize: impl Fn() -> F) -> Result<(), ExactPrError>
+    where
+        F: Future<Output = Result<(), ExactPrError>> + Send,
+    {
         let action = self.action;
         let plan = action.plan;
         self.require_absent().await?;
@@ -426,6 +441,7 @@ impl Session<'_> {
         if self.base().await? != action.parent {
             return Err(ExactPrError::Drift);
         }
+        authorize().await?;
         let reference: CandidateRef = self
             .post(
                 "/git/refs",
@@ -442,6 +458,7 @@ impl Session<'_> {
             return Err(ExactPrError::Drift);
         }
 
+        authorize().await?;
         let pull: CandidatePull = self
             .post(
                 "/pulls",

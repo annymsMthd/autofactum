@@ -152,22 +152,49 @@ async fn github(State(remote): State<Arc<Mutex<Remote>>>, request: Request) -> R
 
 #[sqlx::test(migrations = "../storage/migrations")]
 async fn artifact_scheduler_exact_publication_approval_revocation_and_restart(pool: PgPool) {
-    exact_publication(pool, false, None).await;
+    exact_publication(pool, false, None, None).await;
 }
 
 #[sqlx::test(migrations = "../storage/migrations")]
 async fn artifact_scheduler_private_evidence_approval_and_restart(pool: PgPool) {
-    exact_publication(pool, true, None).await;
+    exact_publication(pool, true, None, None).await;
 }
 
 #[sqlx::test(migrations = "../storage/migrations")]
 #[ignore = "requires the compiled worker and pinned local Docker/Node/cache fixtures"]
 async fn artifact_scheduler_docker_capture_to_private_review_and_exact_pr(pool: PgPool) {
     let trial = Trial::capture(pool.clone()).await;
-    exact_publication(pool, true, Some(&trial)).await;
+    exact_publication(pool, true, Some(&trial), None).await;
 }
 
-async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&Trial>) {
+#[derive(Clone, Copy)]
+enum Revocation {
+    GrantAfterCommit,
+    ApprovalAfterBranch,
+    EvidenceAfterBranch,
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn artifact_scheduler_revoked_grant_stops_before_branch(pool: PgPool) {
+    exact_publication(pool, false, None, Some(Revocation::GrantAfterCommit)).await;
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn artifact_scheduler_changed_approval_stops_before_pr(pool: PgPool) {
+    exact_publication(pool, false, None, Some(Revocation::ApprovalAfterBranch)).await;
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn artifact_scheduler_revoked_evidence_stops_before_pr(pool: PgPool) {
+    exact_publication(pool, true, None, Some(Revocation::EvidenceAfterBranch)).await;
+}
+
+async fn exact_publication(
+    pool: PgPool,
+    with_evidence: bool,
+    capture: Option<&Trial>,
+    revocation: Option<Revocation>,
+) {
     let (changed_path, changed_content) = if capture.is_some() {
         (
             "frontend/src/docker-preflight-fixture.ts",
@@ -331,7 +358,43 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let router = Router::new().fallback(github).with_state(remote.clone());
+    let handler = {
+        let pool = pool.clone();
+        let grant = path.clone();
+        let evidence = input_path.clone();
+        move |state: State<Arc<Mutex<Remote>>>, request: Request| {
+            let (pool, grant, evidence) = (pool.clone(), grant.clone(), evidence.clone());
+            async move {
+                let boundary = request.method() == Method::POST
+                    && request.uri().path().ends_with(match revocation {
+                        Some(Revocation::GrantAfterCommit) => "/git/commits",
+                        _ => "/git/refs",
+                    });
+                let response = github(state, request).await;
+                // Change authority after the fixture accepted the write but
+                // before the adapter sees the acknowledgement.
+                if boundary {
+                    match revocation {
+                        Some(Revocation::GrantAfterCommit) => fs::remove_file(grant).unwrap(),
+                        Some(Revocation::ApprovalAfterBranch) => {
+                            sqlx::query(
+                                "UPDATE approval_requests SET action_sha256 = $1 WHERE run_id = $2",
+                            )
+                            .bind(vec![42_u8; 32])
+                            .bind(id.into_uuid())
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                        }
+                        Some(Revocation::EvidenceAfterBranch) => fs::remove_file(evidence).unwrap(),
+                        None => {}
+                    }
+                }
+                response
+            }
+        }
+    };
+    let router = Router::new().fallback(handler).with_state(remote.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let new_harness = || {
         let harness = Harness {
@@ -648,6 +711,43 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
         advance(new_harness()).await,
         Err(HarnessError::Candidate(HandoffError::Unresolved))
     ));
+    if let Some(revocation) = revocation {
+        let expected: &[_] = match revocation {
+            Revocation::GrantAfterCommit => &["/git/blobs", "/git/trees", "/git/commits"],
+            _ => &["/git/blobs", "/git/trees", "/git/commits", "/git/refs"],
+        };
+        let reads = {
+            let remote = remote.lock().unwrap();
+            assert_eq!(remote.writes, expected);
+            assert_eq!(remote.published_ref, expected.len() == 4);
+            assert!(remote.pull.is_none());
+            remote.reads
+        };
+        match revocation {
+            Revocation::GrantAfterCommit => restore(),
+            Revocation::ApprovalAfterBranch => {
+                update(pending.action_sha256).await.unwrap();
+            }
+            Revocation::EvidenceAfterBranch => install(&linked_body),
+        }
+        // Even restoring authority cannot turn an existing intent into a
+        // new write. Restart observes absent or branch-only state read-only.
+        assert!(matches!(
+            advance(new_harness()).await,
+            Err(HarnessError::Candidate(error))
+                if error == if expected.len() == 3 { HandoffError::Unresolved } else { HandoffError::RemoteDrift }
+        ));
+        let nodes = db.load_node_executions(id).await.unwrap();
+        let pr = nodes.iter().find(|node| node.node_id == "pr").unwrap();
+        assert_eq!(pr.status, NodeExecutionStatus::Running);
+        assert!(pr.output.is_none());
+        let remote = remote.lock().unwrap();
+        assert!(remote.reads > reads);
+        assert_eq!(remote.writes, expected);
+        assert!(remote.pull.is_none());
+        server.abort();
+        return;
+    }
     // Partial readback is not permission to send again, even on a new worker.
     let accepted = remote.lock().unwrap().pull.take().unwrap();
     if let Some(trial) = capture {

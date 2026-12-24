@@ -4,7 +4,7 @@ use autofactum_github_adapter::{
     ExactCandidatePr, ExactGithubPublisher, ExactPrError, ExactPrState, GithubCredentialProvider,
 };
 
-use super::{ArtifactPrObservation, ArtifactPrProvider, ArtifactPullRequest, HandoffError};
+use super::{ArtifactPrObservation, ArtifactPullRequest, HandoffError};
 
 /// Explicitly instantiated by a trusted caller; not registered with the
 /// deployed workflow. Use through the verified candidate's governed handoff.
@@ -30,6 +30,7 @@ impl<C: GithubCredentialProvider> GithubArtifactPrProvider<C> {
 fn map_error(error: ExactPrError) -> HandoffError {
     match error {
         ExactPrError::InvalidAction => HandoffError::InvalidPlan,
+        ExactPrError::AuthorizationDenied => HandoffError::ApprovalMismatch,
         ExactPrError::Drift => HandoffError::RemoteDrift,
         ExactPrError::Unresolved => HandoffError::Unresolved,
     }
@@ -45,8 +46,8 @@ fn exact(action: &ArtifactPullRequest) -> ExactCandidatePr<'_> {
     }
 }
 
-impl<C: GithubCredentialProvider> ArtifactPrProvider for GithubArtifactPrProvider<C> {
-    async fn observe(
+impl<C: GithubCredentialProvider> GithubArtifactPrProvider<C> {
+    pub(crate) async fn observe(
         &self,
         action: &ArtifactPullRequest,
     ) -> Result<ArtifactPrObservation, HandoffError> {
@@ -68,7 +69,20 @@ impl<C: GithubCredentialProvider> ArtifactPrProvider for GithubArtifactPrProvide
         )
     }
 
-    async fn submit_once(&self, action: &ArtifactPullRequest) -> Result<(), HandoffError> {
-        self.0.submit_once(exact(action)).await.map_err(map_error)
+    pub(crate) async fn submit_once<F>(
+        &self,
+        action: &ArtifactPullRequest,
+        authorize: impl Fn() -> F,
+    ) -> Result<(), HandoffError>
+    where
+        F: Future<Output = Result<(), HandoffError>> + Send,
+    {
+        self.0
+            .submit_once(exact(action), || {
+                let check = authorize();
+                async move { check.await.map_err(|_| ExactPrError::AuthorizationDenied) }
+            })
+            .await
+            .map_err(map_error)
     }
 }

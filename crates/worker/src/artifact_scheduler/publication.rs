@@ -1,7 +1,7 @@
 use super::*;
 use crate::artifact_staging::{
     ArtifactPrMetadata, ArtifactPrObservation, ArtifactPrProvider, ArtifactPullRequest,
-    EvidenceError,
+    EvidenceError, GithubArtifactPrProvider,
 };
 use autofactum_storage::{CandidateEvidencePublication, NodeExecutionRecord, RunRecord};
 
@@ -142,6 +142,7 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
             producer: &producer.id,
             pr: &pr.id,
             binding,
+            prepared: &prepared,
             linked: linked.as_ref(),
         };
         let (result, receipt) = if let Some(evidence) = &grant.evidence {
@@ -190,8 +191,8 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
     }
 }
 
-struct AuthorizedProvider<'a, P> {
-    provider: &'a P,
+struct AuthorizedProvider<'a, C> {
+    provider: &'a GithubArtifactPrProvider<C>,
     runner: &'a ScriptRunnerClient,
     provision: &'a CandidateProvision,
     database: &'a PgRunRepository,
@@ -200,11 +201,20 @@ struct AuthorizedProvider<'a, P> {
     producer: &'a str,
     pr: &'a str,
     binding: [u8; 32],
+    prepared: &'a PreparedImplementationArtifact,
     linked: Option<&'a provision::LinkedEvidence>,
 }
 
-impl<P: ArtifactPrProvider> AuthorizedProvider<'_, P> {
+impl<C: GithubCredentialProvider> AuthorizedProvider<'_, C> {
     async fn verify(&self, action: &ArtifactPullRequest) -> Result<(), HandoffError> {
+        Box::pin(self.verify_authority(action, false)).await
+    }
+
+    async fn verify_authority(
+        &self,
+        action: &ArtifactPullRequest,
+        before_write: bool,
+    ) -> Result<(), HandoffError> {
         let (grant, binding) = self
             .provision
             .grant(self.database, self.run, self.bundle, false)
@@ -258,6 +268,28 @@ impl<P: ArtifactPrProvider> AuthorizedProvider<'_, P> {
                 .verify_link(self.database, linked)
                 .await
                 .map_err(|_| HandoffError::ApprovalMismatch)?;
+        } else if let Some(evidence) = grant.evidence.as_ref().filter(|_| before_write) {
+            // Inline evidence is not a linked receipt. Reload the intake and
+            // validate its current bytes under the current grant; the initial
+            // preflight's prepared value is only the identity to compare to.
+            let pinned = inspect_artifact_test(self.database, self.run.id, &grant)
+                .await
+                .map_err(|_| HandoffError::ApprovalMismatch)?;
+            let (images, linked) = evidence
+                .load(
+                    self.database,
+                    self.run.id,
+                    self.producer,
+                    pinned.implementation_output_sha256,
+                )
+                .await
+                .map_err(|_| HandoffError::ApprovalMismatch)?;
+            let fresh = prepare_candidate(&grant, pinned.manifest, images)
+                .await
+                .map_err(|_| HandoffError::ApprovalMismatch)?;
+            if linked.is_some() || fresh.manifest_sha256() != self.prepared.manifest_sha256() {
+                return Err(HandoffError::ApprovalMismatch);
+            }
         }
         tokio::task::spawn_blocking(move || {
             check_source(&grant.local_repository, &grant.inspected_base)
@@ -268,7 +300,7 @@ impl<P: ArtifactPrProvider> AuthorizedProvider<'_, P> {
     }
 }
 
-impl<P: ArtifactPrProvider> ArtifactPrProvider for AuthorizedProvider<'_, P> {
+impl<C: GithubCredentialProvider> ArtifactPrProvider for AuthorizedProvider<'_, C> {
     async fn observe(
         &self,
         action: &ArtifactPullRequest,
@@ -283,6 +315,8 @@ impl<P: ArtifactPrProvider> ArtifactPrProvider for AuthorizedProvider<'_, P> {
 
     async fn submit_once(&self, action: &ArtifactPullRequest) -> Result<(), HandoffError> {
         self.verify(action).await?;
-        self.provider.submit_once(action).await
+        self.provider
+            .submit_once(action, || Box::pin(self.verify_authority(action, true)))
+            .await
     }
 }

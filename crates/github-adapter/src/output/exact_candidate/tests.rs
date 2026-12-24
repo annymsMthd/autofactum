@@ -272,7 +272,7 @@ async fn exact_success_and_lost_ack_reconcile_same_closed_pr_read_only() {
                 base_sha: PARENT.into()
             })
         );
-        let result = api.submit_once(action).await;
+        let result = api.submit_once(action, || async { Ok(()) }).await;
         assert_eq!(
             result,
             if mode == "success" {
@@ -320,7 +320,10 @@ async fn exact_drift_stops_before_next_publication_step() {
         })
         .await;
         assert_eq!(
-            server.api.submit_once(fixture.action()).await,
+            server
+                .api
+                .submit_once(fixture.action(), || async { Ok(()) })
+                .await,
             Err(ExactPrError::Drift),
             "{mode}"
         );
