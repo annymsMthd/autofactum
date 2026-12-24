@@ -504,6 +504,15 @@ struct Usage {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PromptTokenDetails {
+    // LiteLLM emits these placeholders for text-only usage. Missing or JSON null only.
+    #[serde(rename = "text_tokens")]
+    _text_tokens: Option<()>,
+    #[serde(rename = "image_tokens")]
+    _image_tokens: Option<()>,
+    #[serde(rename = "video_tokens")]
+    _video_tokens: Option<()>,
+    #[serde(rename = "initial_prompt_tokens")]
+    _initial_prompt_tokens: Option<()>,
     #[serde(rename = "cached_tokens")]
     _cached: Option<u64>,
     #[serde(rename = "audio_tokens")]
@@ -513,6 +522,13 @@ struct PromptTokenDetails {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompletionTokenDetails {
+    // LiteLLM emits these placeholders for text-only usage. Missing or JSON null only.
+    #[serde(rename = "text_tokens")]
+    _text_tokens: Option<()>,
+    #[serde(rename = "image_tokens")]
+    _image_tokens: Option<()>,
+    #[serde(rename = "video_tokens")]
+    _video_tokens: Option<()>,
     #[serde(rename = "reasoning_tokens")]
     _reasoning: Option<u64>,
     #[serde(rename = "audio_tokens")]
@@ -606,6 +622,33 @@ mod tests {
     fn completion(content: &str) -> Value {
         json!({"object":"chat.completion","choices":[{"index":0,"finish_reason":"stop",
             "message":{"role":"assistant","content":content,"tool_calls":null}}]})
+    }
+
+    #[test]
+    fn litellm_text_usage_null_placeholders() {
+        let mut body = completion("fixture");
+        body["usage"] = json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,
+            "prompt_tokens_details":{"cached_tokens":3,"audio_tokens":null,"text_tokens":null,
+                "image_tokens":null,"video_tokens":null,"initial_prompt_tokens":null},
+            "completion_tokens_details":{"reasoning_tokens":1,"audio_tokens":null,
+                "accepted_prediction_tokens":null,"rejected_prediction_tokens":null,
+                "text_tokens":null,"image_tokens":null,"video_tokens":null}});
+        let check = |v: &Value| validate_completion(&serde_json::to_vec(v).unwrap(), KEY);
+        assert_eq!(check(&body), Ok("fixture".to_owned()));
+        for section in ["prompt_tokens_details", "completion_tokens_details"] {
+            for field in [
+                "text_tokens",
+                "image_tokens",
+                "video_tokens",
+                "initial_prompt_tokens",
+            ] {
+                for value in [json!(0), json!(1), json!({"tool_calls":[]}), json!([])] {
+                    let mut bad = body.clone();
+                    bad["usage"][section][field] = value;
+                    assert!(check(&bad).is_err());
+                }
+            }
+        }
     }
 
     #[test]

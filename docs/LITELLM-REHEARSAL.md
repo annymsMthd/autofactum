@@ -187,3 +187,15 @@ Unknown fields, nonempty transformations and non-null message extensions
 remain forbidden. The fixtures use synthetic values and do not establish
 what the earlier rejected responses contained. See the passing rehearsal
 above for real gateway evidence at `2e6ea9a`.
+
+### Combined #87 (88bd675) and #94 (6f0ece8) — offline diagnosis
+
+The isolated PR-only rehearsal submitted once and returned HTTP 200, then
+failed with envelope_unknown_field before candidate dispatch. The response
+was not retained. Offline, the cached gateway's Responses usage converter
+and FastAPI encoder reproduced that rejection with synthetic cached and
+reasoning token counts. Both detail objects included null text_tokens,
+image_tokens and video_tokens; prompt details also included null
+initial_prompt_tokens. Only absent or null placeholders are accepted at
+those locations, not even numeric zero. This reproduces a compatibility
+issue but does not identify the discarded field or establish a live pass.
