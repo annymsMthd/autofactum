@@ -1,0 +1,779 @@
+//! Opt-in scheduler intake. No production grant source or PR executor is registered.
+
+use super::*;
+use artifact_staging::{
+    ArtifactStagingStore, CandidateTestReceipt, HandoffError, TrustedArtifactSource, check_source,
+    inspect_source,
+};
+use autofactum_workflow_schema::{
+    ArtifactError, ArtifactGuard, ArtifactPolicy, ImplementationArtifact, InspectedArtifactBase,
+    LegacyTextChange, WorkspaceAccess, prepare_implementation_artifact,
+};
+use std::path::PathBuf;
+
+pub(super) const ANNOTATION: &str = "autofactum.dev/candidate-test";
+const MAX_MANIFEST_BYTES: usize = 24 * 1024 * 1024;
+
+/// Values must come from current worker/operator policy and a trusted inspection,
+/// never issue data, resolved inputs, workflow output, or a receipt from a caller.
+pub struct ArtifactTestGrant {
+    pub run_id: RunId,
+    pub blueprint_sha256: [u8; 32],
+    pub repository: String,
+    pub inspected_base: String,
+    pub local_repository: PathBuf,
+    pub guard: Arc<dyn ArtifactGuard + Send + Sync>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurableTest {
+    version: u32,
+    intake_sha256: [u8; 32],
+    output_sha256: [u8; 32],
+    test: CandidateTestReceipt,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyOutput {
+    #[serde(rename = "summary")]
+    _summary: Option<String>,
+    files: Vec<LegacyTextChange>,
+}
+
+enum Manifest {
+    Structured(ImplementationArtifact),
+    Legacy(Vec<LegacyTextChange>),
+}
+
+fn decode_manifest(value: &Value) -> Result<Manifest, ArtifactError> {
+    let body = serde_json::to_vec(value).map_err(|_| ArtifactError::MalformedManifest)?;
+    if body.len() > MAX_MANIFEST_BYTES {
+        return Err(ArtifactError::SizeExceeded);
+    }
+    if value.get("apiVersion").is_some() {
+        let artifact = ImplementationArtifact::from_json(&body, MAX_MANIFEST_BYTES)?;
+        // Ordinary node outputs appear in lineage. Never use that channel for images.
+        if !artifact.review_artifacts.is_empty() {
+            return Err(ArtifactError::BinaryRejected);
+        }
+        Ok(Manifest::Structured(artifact))
+    } else {
+        let legacy: LegacyOutput =
+            serde_json::from_slice(&body).map_err(|_| ArtifactError::MalformedManifest)?;
+        Ok(Manifest::Legacy(legacy.files))
+    }
+}
+
+pub(super) fn check_manifest(value: &Value) -> Result<(), HarnessError> {
+    decode_manifest(value).map(drop).map_err(Into::into)
+}
+
+pub(super) fn route(
+    bundle: &WorkflowBundle,
+) -> Result<Option<(&WorkflowNode, &WorkflowNode)>, HarnessError> {
+    let Some(id) = bundle.workflow.metadata.annotations.get(ANNOTATION) else {
+        return Ok(None);
+    };
+    let nodes = &bundle.workflow.spec.nodes;
+    let test = nodes
+        .iter()
+        .find(|node| &node.id == id)
+        .ok_or(HarnessError::InvalidNode)?;
+    let [implementation] = test.needs.as_slice() else {
+        return Err(HarnessError::InvalidNode);
+    };
+    let implementation = nodes
+        .iter()
+        .find(|node| &node.id == implementation)
+        .filter(|node| node.machine == "openclaw.a2a" && node.approval.is_none())
+        .ok_or(HarnessError::InvalidNode)?;
+    if !matches!(test.machine.as_str(), "script.shell" | "script.python")
+        || test.approval.is_some()
+        || !test.script.as_ref().is_some_and(|script| {
+            matches!(script.workspace_access, WorkspaceAccess::ReadOnly)
+                && script.working_directory.is_none()
+        })
+    {
+        return Err(HarnessError::InvalidNode);
+    }
+    Ok(Some((implementation, test)))
+}
+
+impl<A, C> Harness<A, C> {
+    /// Execute a ready opt-in test or recover its durable successful receipt.
+    /// Re-read trusted Run state, preflight with current authorization, and
+    /// verify the existing candidate on every recovery. An interrupted claim
+    /// (or success without a receipt) requires operator investigation.
+    pub async fn run_or_recover_artifact_test(
+        &self,
+        run_id: RunId,
+        grant: &ArtifactTestGrant,
+        staging: Arc<ArtifactStagingStore>,
+        scratch: &Path,
+    ) -> Result<CandidateTestReceipt, HarnessError> {
+        let run = self.repository.load_run(run_id).await?;
+        let pinned = self
+            .repository
+            .load_blueprint_version(run.blueprint_version_id)
+            .await?;
+        if run_id != grant.run_id
+            || run.status != RunStatus::Running
+            || run.input["repository"].as_str() != Some(grant.repository.as_str())
+            || digest_json(&run.input)? != run.input_sha256
+            || pinned.content_sha256 != grant.blueprint_sha256
+            || digest_json(&pinned.definition)? != pinned.content_sha256
+            || !grant.guard.allows_repository(&grant.repository)
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        let bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
+        bundle.validate()?;
+        let Some((implementation, test)) = route(&bundle)? else {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        };
+        let executions = self.repository.load_node_executions(run_id).await?;
+        let execution = |id: &str| {
+            executions
+                .iter()
+                .find(|record| record.node_id == id)
+                .ok_or(HarnessError::ArtifactIntakeDenied)
+        };
+        let producer = execution(&implementation.id)?;
+        let tested = execution(&test.id)?;
+        if !matches!(
+            tested.status,
+            NodeExecutionStatus::Pending | NodeExecutionStatus::Succeeded
+        ) || producer.status != NodeExecutionStatus::Succeeded
+            || producer.output_schema_sha256 != Some(bundle.output_schema_digest(implementation)?)
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        let output = producer
+            .output
+            .as_ref()
+            .ok_or(HarnessError::ArtifactIntakeDenied)?;
+        bundle.validate_output(implementation, output)?;
+        let manifest = decode_manifest(output)?;
+        let implementation_output_sha256 = digest_json(output)?;
+        let schema = bundle.output_schema_digest(test)?;
+        let outputs = executions
+            .iter()
+            .filter(|record| {
+                record.status == NodeExecutionStatus::Succeeded && record.node_id != test.id
+            })
+            .filter_map(|record| Some((record.node_id.clone(), record.output.clone()?)))
+            .collect();
+        let resolved = bundle.resolve_with(test, &run.input, &outputs)?;
+        let request_sha256 = digest_json(&serde_json::to_value(ScriptRequest::from_node(
+            test, &bundle, &resolved,
+        )?)?)?;
+        let recovering = tested.status == NodeExecutionStatus::Succeeded;
+        let recorded = self
+            .repository
+            .load_candidate_test_receipt(run_id, &test.id)
+            .await?;
+        if recovering != recorded.is_some() {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+
+        let local_repository = grant.local_repository.clone();
+        let base_sha = grant.inspected_base.clone();
+        let repository = grant.repository.clone();
+        let guard = grant.guard.clone();
+        let prepared = tokio::task::spawn_blocking(move || -> Result<_, HarnessError> {
+            let entries =
+                inspect_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
+            let base = InspectedArtifactBase {
+                repository: &repository,
+                inspected_sha: &base_sha,
+                live_sha: &base_sha,
+                entries: &entries,
+            };
+            let artifact = match manifest {
+                Manifest::Structured(artifact) => artifact,
+                Manifest::Legacy(files) => ImplementationArtifact::from_legacy(&base, files),
+            };
+            struct Guard(Arc<dyn ArtifactGuard + Send + Sync>);
+            impl ArtifactGuard for Guard {
+                fn allows_repository(&self, repository: &str) -> bool {
+                    self.0.allows_repository(repository)
+                }
+                fn allows_text_path(&self, repository: &str, path: &str) -> bool {
+                    self.0.allows_text_path(repository, path)
+                }
+                fn scan_bytes(&self, bytes: &[u8]) -> Result<(), ArtifactError> {
+                    self.0.scan_bytes(bytes)
+                }
+            }
+            Ok(prepare_implementation_artifact(
+                &artifact,
+                &base,
+                &ArtifactPolicy::default(),
+                &Guard(guard),
+            )?)
+        })
+        .await
+        .map_err(|_| HarnessError::ArtifactIntakeDenied)??;
+        let intake_sha256 = digest_json(&json!({
+            "version": 1,
+            "run": run_id,
+            "run_input": run.input_sha256,
+            "blueprint": pinned.content_sha256,
+            "implementation_node": implementation.id,
+            "implementation_output": implementation_output_sha256,
+            "test_node": test.id,
+            "request": request_sha256,
+            "repository": prepared.repository(),
+            "base": prepared.base_sha(),
+            "batch": prepared.manifest_sha256(),
+        }))?;
+        if recovering {
+            self.repository
+                .verify_candidate_test_intake(run_id, &test.id, &intake_sha256)
+                .await?;
+        } else {
+            self.repository
+                .reserve_candidate_test_intake(run_id, &test.id, &intake_sha256)
+                .await?;
+        }
+
+        let producer_id = implementation.id.clone();
+        let local_repository = grant.local_repository.clone();
+        let base_sha = grant.inspected_base.clone();
+        let repository = grant.repository.clone();
+        let candidate = tokio::task::spawn_blocking(move || -> Result<_, HarnessError> {
+            check_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
+            let candidate = if recovering {
+                staging.retrieve(run_id, &producer_id, &prepared)
+            } else {
+                staging.stage(
+                    run_id,
+                    &producer_id,
+                    &TrustedArtifactSource {
+                        repository: &repository,
+                        local_repository: &local_repository,
+                    },
+                    &prepared,
+                )
+            }
+            .map_err(HandoffError::from)?;
+            check_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
+            Ok(candidate)
+        })
+        .await
+        .map_err(|_| HarnessError::ArtifactIntakeDenied)??;
+
+        if let Some(recorded) = recorded {
+            let receipt: DurableTest =
+                serde_json::from_value(recorded).map_err(|_| HarnessError::ArtifactIntakeDenied)?;
+            let output = tested
+                .output
+                .as_ref()
+                .ok_or(HarnessError::ArtifactIntakeDenied)?;
+            bundle.validate_output(test, output)?;
+            if receipt.version != 1
+                || receipt.intake_sha256 != intake_sha256
+                || receipt.output_sha256 != digest_json(output)?
+                || !receipt.test.matches_test(candidate.receipt(), &test.id)
+                || tested.output_schema_sha256 != Some(schema)
+                || tested.runtime_sha256.as_ref() != Some(receipt.test.runtime_sha256())
+            {
+                return Err(HarnessError::ArtifactIntakeDenied);
+            }
+            return Ok(receipt.test);
+        }
+
+        self.repository
+            .claim_candidate_test(run_id, &test.id)
+            .await?;
+        let result = self
+            .test_verified_candidate_local(
+                candidate,
+                scratch,
+                LocalCandidateTest {
+                    run_id,
+                    bundle: &bundle,
+                    test_node: &test.id,
+                    input: &run.input,
+                    resolved: &resolved,
+                },
+            )
+            .await;
+        let (output, test_receipt) = match result {
+            Ok(success) => success,
+            Err(error) => {
+                self.repository
+                    .fail_node(run_id, &test.id, &error.safe_message())
+                    .await?;
+                return Err(error);
+            }
+        };
+        let path = grant.local_repository.clone();
+        let base = grant.inspected_base.clone();
+        tokio::task::spawn_blocking(move || check_source(&path, &base))
+            .await
+            .map_err(|_| HarnessError::ArtifactIntakeDenied)?
+            .map_err(HandoffError::from)?;
+        let receipt = DurableTest {
+            version: 1,
+            intake_sha256,
+            output_sha256: digest_json(&output)?,
+            test: test_receipt,
+        };
+        self.repository
+            .complete_candidate_test(
+                run_id,
+                &test.id,
+                &output,
+                &schema,
+                receipt.test.runtime_sha256(),
+                &serde_json::to_value(&receipt)?,
+            )
+            .await?;
+        Ok(receipt.test)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use autofactum_script_runner::{CandidateRequest, CandidateResponse, SourceFile};
+    use axum::{Json, Router, extract::State, routing::post};
+    use sqlx::PgPool;
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        process::Command,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    const REPOSITORY: &str = "fixture/repo";
+
+    struct Policy(AtomicBool);
+
+    impl ArtifactGuard for Policy {
+        fn allows_repository(&self, repository: &str) -> bool {
+            repository == REPOSITORY
+        }
+
+        fn allows_text_path(&self, _: &str, path: &str) -> bool {
+            path == "hello.txt" && self.0.load(Ordering::SeqCst)
+        }
+
+        fn scan_bytes(&self, _: &[u8]) -> Result<(), ArtifactError> {
+            Ok(())
+        }
+    }
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let result = Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap().trim().into()
+    }
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        database: PgRunRepository,
+        bundle: WorkflowBundle,
+        grant: ArtifactTestGrant,
+        policy: Arc<Policy>,
+        requests: Arc<AtomicUsize>,
+        reject_test: Arc<AtomicBool>,
+        address: String,
+    }
+
+    impl Fixture {
+        async fn new(pool: PgPool) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("source");
+            fs::create_dir(&source).unwrap();
+            let staging = root.path().join("staging");
+            fs::create_dir(&staging).unwrap();
+            fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+            git(&source, &["init"]);
+            fs::write(source.join("hello.txt"), "original\n").unwrap();
+            git(&source, &["add", "."]);
+            git(&source, &["commit", "-m", "base"]);
+            let base = git(&source, &["rev-parse", "HEAD"]);
+            let bundle = WorkflowBundle::parse(
+                r#"
+apiVersion: autofactum.dev/v1alpha1
+kind: Workflow
+metadata:
+  name: candidate-fixture
+  annotations:
+    autofactum.dev/candidate-test: test
+spec:
+  nodes:
+    - id: implement
+      machine: openclaw.a2a
+      prompt: {inline: implement}
+      output: {schema: {inline: {type: object}}}
+    - id: test
+      machine: script.shell
+      needs: [implement]
+      script: {source: {inline: "echo fixture"}}
+      output: {schema: {inline: {const: {status: passed}}}}
+    - id: pr
+      machine: github.pull-request
+      needs: [test]
+      output: {schema: {inline: {type: object}}}
+"#,
+                BTreeMap::new(),
+                WorkflowSource {
+                    repository: "fixture/workflow".into(),
+                    commit: "a".repeat(40),
+                    path: "workflow.yaml".into(),
+                },
+            )
+            .unwrap();
+            let database = PgRunRepository::new(pool);
+            let requests = Arc::new(AtomicUsize::new(0));
+            let reject_test = Arc::new(AtomicBool::new(false));
+            async fn runner(
+                State((requests, reject_test)): State<(Arc<AtomicUsize>, Arc<AtomicBool>)>,
+                Json(request): Json<CandidateRequest>,
+            ) -> Json<CandidateResponse> {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let expected = SourceFile::new("hello.txt".into(), b"tested\n", false);
+                assert_eq!(
+                    serde_json::to_value(&request.source).unwrap(),
+                    json!([expected])
+                );
+                Json(CandidateResponse {
+                    runtime_sha256: "c".repeat(64),
+                    source_sha256: request.source_digest().unwrap(),
+                    output: if reject_test.load(Ordering::SeqCst) {
+                        json!({"status": "failed", "receipt": {"runtime_sha256": "c".repeat(64)}})
+                    } else {
+                        json!({"status": "passed"})
+                    },
+                })
+            }
+            let app = Router::new()
+                .route("/execute-candidate", post(runner))
+                .with_state((requests.clone(), reject_test.clone()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let policy = Arc::new(Policy(AtomicBool::new(true)));
+            let grant = ArtifactTestGrant {
+                run_id: RunId::new(),
+                blueprint_sha256: digest_json(&serde_json::to_value(&bundle).unwrap()).unwrap(),
+                repository: REPOSITORY.into(),
+                inspected_base: base,
+                local_repository: source,
+                guard: policy.clone(),
+            };
+            Self {
+                root,
+                database,
+                bundle,
+                grant,
+                policy,
+                requests,
+                reject_test,
+                address,
+            }
+        }
+
+        fn harness(&self) -> Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
+            Harness::new(
+                self.database.clone(),
+                self.root.path(),
+                "http://factory.invalid".into(),
+                self.address.clone(),
+            )
+            .unwrap()
+        }
+
+        fn staging(&self) -> Arc<ArtifactStagingStore> {
+            Arc::new(ArtifactStagingStore::open(&self.root.path().join("staging")).unwrap())
+        }
+
+        async fn init(&self, output: Value) {
+            let blueprint = BlueprintVersionId::new();
+            let definition = serde_json::to_value(&self.bundle).unwrap();
+            self.database
+                .ensure_blueprint_version(&NewBlueprintVersion {
+                    id: blueprint,
+                    name: "fixture".into(),
+                    version: "1".into(),
+                    content_sha256: self.grant.blueprint_sha256,
+                    definition,
+                })
+                .await
+                .unwrap();
+            let input =
+                json!({"repository": REPOSITORY, "issue": {"testReceipt": {"status": "passed"}}});
+            let run = self
+                .database
+                .ensure_run(&NewRun {
+                    id: self.grant.run_id,
+                    blueprint_version_id: blueprint,
+                    input_sha256: digest_json(&input).unwrap(),
+                    input,
+                })
+                .await
+                .unwrap();
+            self.database
+                .transition_run(
+                    run.id,
+                    run.revision,
+                    RunStatus::Pending,
+                    RunStatus::Running,
+                    "run.started",
+                    &json!({}),
+                )
+                .await
+                .unwrap();
+            self.database
+                .initialize_nodes(run.id, &["implement".into(), "test".into(), "pr".into()])
+                .await
+                .unwrap();
+            self.database.claim_node(run.id, "implement").await.unwrap();
+            let schema = self
+                .bundle
+                .output_schema_digest(&self.bundle.workflow.spec.nodes[0])
+                .unwrap();
+            self.database
+                .complete_node_with_metadata(run.id, "implement", &output, Some(&schema), None)
+                .await
+                .unwrap();
+        }
+
+        fn structured(&self) -> Value {
+            json!({
+                "apiVersion": "autofactum.dev/implementation-artifact/v1alpha1",
+                "repository": REPOSITORY,
+                "baseSha": self.grant.inspected_base,
+                "changes": [{"kind": "replace", "path": "hello.txt", "content": "tested\n"}],
+            })
+        }
+
+        async fn execute(&self) -> Result<CandidateTestReceipt, HarnessError> {
+            self.harness()
+                .run_or_recover_artifact_test(
+                    self.grant.run_id,
+                    &self.grant,
+                    self.staging(),
+                    self.root.path(),
+                )
+                .await
+        }
+
+        async fn legacy_held(&self) {
+            let run = self.database.load_run(self.grant.run_id).await.unwrap();
+            assert!(!self.harness().advance_run(run, &self.bundle).await.unwrap());
+        }
+
+        async fn status(&self) -> NodeExecutionStatus {
+            self.database
+                .load_node_executions(self.grant.run_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|node| node.node_id == "test")
+                .unwrap()
+                .status
+        }
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn artifact_scheduler_restart_reuses_exact_receipt_without_legacy_fallback(pool: PgPool) {
+        let mut fixture = Fixture::new(pool.clone()).await;
+        fixture.init(fixture.structured()).await;
+        fixture.legacy_held().await;
+        let receipt = fixture.execute().await.unwrap();
+        fixture.legacy_held().await;
+        assert_eq!(fixture.execute().await.unwrap(), receipt);
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+        fixture.policy.0.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            fixture.execute().await,
+            Err(HarnessError::ArtifactManifest(ArtifactError::PolicyDenied))
+        ));
+        fixture.policy.0.store(true, Ordering::SeqCst);
+        let run = fixture.grant.run_id;
+        fixture.grant.run_id = RunId::new();
+        assert!(matches!(
+            fixture
+                .harness()
+                .run_or_recover_artifact_test(
+                    run,
+                    &fixture.grant,
+                    fixture.staging(),
+                    fixture.root.path(),
+                )
+                .await,
+            Err(HarnessError::ArtifactIntakeDenied)
+        ));
+        fixture.grant.run_id = run;
+        git(
+            &fixture.grant.local_repository,
+            &["commit", "--allow-empty", "-m", "drift"],
+        );
+        assert!(matches!(
+            fixture.execute().await,
+            Err(HarnessError::Candidate(HandoffError::Staging(
+                artifact_staging::StagingError::BaseMismatch
+            )))
+        ));
+        git(
+            &fixture.grant.local_repository,
+            &["reset", "--hard", &fixture.grant.inspected_base],
+        );
+        let staged = fs::read_dir(fixture.root.path().join("staging"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::rename(staged.join("published"), staged.join("lost")).unwrap();
+        assert!(matches!(
+            fixture.execute().await,
+            Err(HarnessError::Candidate(HandoffError::Staging(
+                artifact_staging::StagingError::InvalidCandidate
+            )))
+        ));
+        assert!(!staged.join("published").exists());
+        fs::rename(staged.join("lost"), staged.join("published")).unwrap();
+        sqlx::query("DELETE FROM candidate_test_receipts")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fixture.execute().await,
+            Err(HarnessError::ArtifactIntakeDenied)
+        ));
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn artifact_scheduler_rejects_forged_lineage_and_interrupted_test(pool: PgPool) {
+        let fixture = Fixture::new(pool.clone()).await;
+        let mut output = fixture.structured();
+        output["baseSha"] = json!("f".repeat(40));
+        fixture.init(output).await;
+        assert!(matches!(
+            fixture.execute().await,
+            Err(HarnessError::ArtifactManifest(ArtifactError::BaseDrift))
+        ));
+        assert_eq!(fixture.status().await, NodeExecutionStatus::Pending);
+        assert_eq!(
+            fs::read_dir(fixture.root.path().join("staging"))
+                .unwrap()
+                .count(),
+            0
+        );
+        sqlx::query("UPDATE node_executions SET output = $1 WHERE node_id = 'implement'")
+            .bind(fixture.structured())
+            .execute(&pool)
+            .await
+            .unwrap();
+        fixture
+            .database
+            .claim_node(fixture.grant.run_id, "test")
+            .await
+            .unwrap();
+        assert!(matches!(
+            fixture.execute().await,
+            Err(HarnessError::ArtifactIntakeDenied)
+        ));
+        fixture.legacy_held().await;
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn artifact_scheduler_cannot_retarget_reserved_legacy_base(pool: PgPool) {
+        let mut fixture = Fixture::new(pool).await;
+        fixture
+            .init(json!({"files": [
+                {"path":"hello.txt", "changeType":"modified", "content":"tested\n"}
+            ]}))
+            .await;
+        let inaccessible = fixture.staging();
+        let path = fixture.root.path().join("staging");
+        fs::remove_dir(&path).unwrap();
+        assert!(
+            fixture
+                .harness()
+                .run_or_recover_artifact_test(
+                    fixture.grant.run_id,
+                    &fixture.grant,
+                    inaccessible,
+                    fixture.root.path(),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.status().await, NodeExecutionStatus::Pending);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let old_base = fixture.grant.inspected_base.clone();
+        git(
+            &fixture.grant.local_repository,
+            &["commit", "--allow-empty", "-m", "new base"],
+        );
+        fixture.grant.inspected_base = git(&fixture.grant.local_repository, &["rev-parse", "HEAD"]);
+        assert!(matches!(
+            fixture.execute().await,
+            Err(HarnessError::Storage(
+                autofactum_storage::StoreError::CandidateTestIntakeConflict
+            ))
+        ));
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
+        git(
+            &fixture.grant.local_repository,
+            &["reset", "--hard", &old_base],
+        );
+        fixture.grant.inspected_base = old_base;
+        fixture.execute().await.unwrap();
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn artifact_scheduler_failed_validation_cannot_publish_success(pool: PgPool) {
+        let fixture = Fixture::new(pool).await;
+        fixture
+            .init(json!({"summary":"legacy", "files":[
+                {"path":"hello.txt", "changeType":"modified", "content":"tested\n"}
+            ]}))
+            .await;
+        fixture.reject_test.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            fixture.execute().await,
+            Err(HarnessError::Candidate(HandoffError::TestFailed))
+        ));
+        assert_eq!(fixture.status().await, NodeExecutionStatus::Failed);
+        assert!(
+            fixture
+                .database
+                .load_candidate_test_receipt(fixture.grant.run_id, "test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    }
+}

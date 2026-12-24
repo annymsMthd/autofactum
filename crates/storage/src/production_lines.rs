@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn embeds_production_line_migration() {
         let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
-        assert_eq!(versions, (1_i64..=19).collect::<Vec<_>>());
+        assert_eq!(versions, (1_i64..=20).collect::<Vec<_>>());
     }
 
     #[sqlx::test(migrations = "./migrations")]

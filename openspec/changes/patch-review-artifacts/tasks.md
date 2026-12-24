@@ -20,3 +20,4 @@ and a simulated PR provider. No live integration is claimed.
 ## 4. Integration
 - [ ] 4.1 Run workspace tests and a reviewed Autofactum UI issue through investigation to PR; record Run, tested tree, screenshots and PR proving no manual reconstruction.
   - Workspace tests passed with disposable PostgreSQL 17; the reviewed live Run, tested tree, screenshots and PR are still outstanding.
+  - Local scheduler prerequisites: pinned test routing, exact intake reservation, and atomic successful receipt persistence/recovery. Production authorization, runner and PR/evidence integration remain open.

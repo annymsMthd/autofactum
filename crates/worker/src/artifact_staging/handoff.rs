@@ -42,6 +42,16 @@ pub struct CandidateTestReceipt {
     runtime_sha256: [u8; 32],
 }
 
+impl CandidateTestReceipt {
+    pub(crate) fn matches_test(&self, candidate: &CandidateReceipt, node: &str) -> bool {
+        &self.candidate == candidate && self.test_node == node
+    }
+
+    pub(crate) fn runtime_sha256(&self) -> &[u8; 32] {
+        &self.runtime_sha256
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ArtifactPullRequest {
     test: CandidateTestReceipt,

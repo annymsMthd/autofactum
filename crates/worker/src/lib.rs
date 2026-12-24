@@ -1,4 +1,8 @@
 #[cfg(unix)]
+mod artifact_scheduler;
+#[cfg(unix)]
+pub use artifact_scheduler::ArtifactTestGrant;
+#[cfg(unix)]
 pub mod artifact_staging;
 #[cfg(unix)]
 mod candidate_execution;
@@ -145,6 +149,9 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 .repository
                 .load_blueprint_version(run.blueprint_version_id)
                 .await?;
+            if digest_json(&pinned.definition)? != pinned.content_sha256 {
+                return Err(HarnessError::InvalidNode);
+            }
             let pinned_bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
             if self.advance_run(run, &pinned_bundle).await? {
                 return Ok(TickOutcome::Advanced);
@@ -211,6 +218,17 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         mut run: autofactum_storage::RunRecord,
         bundle: &WorkflowBundle,
     ) -> Result<bool, HarnessError> {
+        #[cfg(unix)]
+        let artifact_route = artifact_scheduler::route(bundle)?;
+        #[cfg(not(unix))]
+        if bundle
+            .workflow
+            .metadata
+            .annotations
+            .contains_key("autofactum.dev/candidate-test")
+        {
+            return Ok(false);
+        }
         if run.status == RunStatus::Pending {
             run = self
                 .repository
@@ -233,6 +251,10 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             self.repository.initialize_nodes(run.id, &ids).await?;
         }
         if run.status == RunStatus::AwaitingApproval {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        if artifact_route.is_some() && run.status != RunStatus::Running {
             return Ok(false);
         }
         if run.status == RunStatus::WaitingForPullRequestApproval {
@@ -275,6 +297,14 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         }
 
         let executions = self.repository.load_node_executions(run.id).await?;
+        #[cfg(unix)]
+        if artifact_route.is_some_and(|(_, test)| {
+            !executions.iter().any(|entry| {
+                entry.node_id == test.id && entry.status == NodeExecutionStatus::Pending
+            })
+        }) {
+            return Ok(false);
+        }
         if executions
             .iter()
             .all(|node| node.status == NodeExecutionStatus::Succeeded)
@@ -330,6 +360,12 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         let Some(node) = candidate else {
             return Ok(false);
         };
+        #[cfg(unix)]
+        if artifact_route.is_some_and(|(_, test)| {
+            node.id == test.id || node.approval.is_some() || node.machine == "github.pull-request"
+        }) {
+            return Ok(false);
+        }
         let existing = by_id[node.id.as_str()];
         let resolved = bundle.resolve_with(node, &run.input, &outputs)?;
 
@@ -361,6 +397,15 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             Ok((output, runtime)) => {
                 if let Err(error) = bundle.validate_output(node, &output) {
                     let error = HarnessError::Workflow(error);
+                    self.repository
+                        .fail_node(run.id, &node.id, &error.safe_message())
+                        .await?;
+                    return Err(error);
+                }
+                #[cfg(unix)]
+                if artifact_route.is_some_and(|(producer, _)| producer.id == node.id)
+                    && let Err(error) = artifact_scheduler::check_manifest(&output)
+                {
                     self.repository
                         .fail_node(run.id, &node.id, &error.safe_message())
                         .await?;
@@ -723,6 +768,12 @@ pub enum HarnessError {
     #[cfg(unix)]
     #[error(transparent)]
     Candidate(#[from] artifact_staging::HandoffError),
+    #[cfg(unix)]
+    #[error("candidate test authorization or durable lineage did not match")]
+    ArtifactIntakeDenied,
+    #[cfg(unix)]
+    #[error(transparent)]
+    ArtifactManifest(#[from] autofactum_workflow_schema::ArtifactError),
     #[error("script runner rejected the node")]
     ScriptRejected,
     #[error("script runner returned an invalid runtime digest")]
@@ -743,6 +794,10 @@ impl HarnessError {
             }
             #[cfg(unix)]
             Self::Candidate(error) => error.to_string(),
+            #[cfg(unix)]
+            Self::ArtifactIntakeDenied => self.to_string(),
+            #[cfg(unix)]
+            Self::ArtifactManifest(error) => error.code().into(),
             Self::ScriptRejected => "isolated script execution failed".into(),
             Self::Workflow(_) => "workflow contract validation failed".into(),
             Self::Json(_) | Self::Yaml(_) => "workflow serialization failed".into(),

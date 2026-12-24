@@ -76,8 +76,8 @@ After approval, inspect Factory Floor for the merge execution lineage. Confirm t
 ## Implementation artifact preflight (issue #80)
 
 The workflow-schema library defines the versioned
-`autofactum.dev/implementation-artifact/v1alpha1` contract. It is a preflight
-library, not an enabled Factory workflow. Existing runtime behavior is unchanged.
+`autofactum.dev/implementation-artifact/v1alpha1` contract. It is not enabled in a deployed Factory workflow. Unmarked workflows keep
+the existing execution path.
 
 A manifest has `apiVersion`, `repository`, `baseSha`, `changes`, and optional
 `reviewArtifacts`. Each change targets one repository-relative path:
@@ -301,13 +301,55 @@ Run the local Harness/runner fixture (no provider or database required):
 cargo test --locked -p autofactum-worker --lib candidate_ -- --include-ignored
 ```
 
-This opt-in test requires the sandbox prerequisites above. The deployed
-scheduler still needs trusted artifact intake, verified-candidate lookup and
-durable test receipts; the deployed runner needs a reviewed per-job isolation
-and resource-limit configuration, authenticated transport, and provisioned
-toolchains. Scheduler wiring for the exact GitHub adapter, trusted approval
-and credential integration, evidence authorization and the review UI remain
-outstanding. No live run, PR or UI dogfood verification is claimed.
+This opt-in test requires the sandbox prerequisites above.
+
+### Opt-in scheduler test intake (task 4.1 prerequisite)
+
+A pinned workflow can mark one test node by setting the metadata annotation
+`autofactum.dev/candidate-test` to that node's ID. The node must be a read-only
+shell or Python script with no gate or working-directory override. Its only
+direct dependency must be the ungated `openclaw.a2a` implementation producer.
+The ordinary scheduler can advance upstream, but it never runs the marked
+test via the legacy runner, invokes an approval or PR node on that Run, or
+advances past the marked test. Unmarked Runs retain their existing behavior.
+
+A trusted worker caller explicitly invokes `Harness::run_or_recover_artifact_test`
+with current Run authorization, the pinned blueprint digest, the Run's
+authorized repository and exact inspected base, a trusted local Git source,
+repository/path policy and secret scanner, and private staging/scratch
+locations. Issue, workflow and test output cannot provide these grants.
+The worker loads the producer output from the pinned Run; it accepts a direct
+v1 manifest or a legacy object with `files` and optional `summary`. Legacy
+files inherit the trusted base. This route rejects evidence-bearing manifests:
+ordinary node outputs are visible in lineage and must not carry image bytes.
+The post-parse manifest cap is 24 MiB; a reviewed upstream wire cap is still
+needed before enabling producers. Base inspection also enforces the local
+runner's 4,096-entry and 16 MiB source limits.
+
+After preflight the worker reserves a durable digest covering the Run and
+pinned workflow, producer output, resolved test request, repository, base
+and prepared batch. A retry before the test claim may only use those same
+inputs. Successful node completion and its separate receipt commit in one
+database transaction. Recovery requires fresh authorization, the same intake
+digest, a matching successful node and receipt, and the still-verified
+published candidate at the currently pinned local HEAD; it never reconstructs
+missing published state or treats test JSON as a receipt. A test left running
+without committed success is unresolved and not automatically rerun. Leave
+missing or inconsistent receipts and staging objects intact for investigation.
+
+With a disposable PostgreSQL database, exercise the scheduler/receipt path
+using local Git and a loopback simulated runner (no GitHub or model calls):
+
+```sh
+cargo test --locked -p autofactum-worker --lib artifact_scheduler
+```
+
+No grant source or invocation is registered in production. Live rollout
+still needs trusted inspection and grant provisioning, a reviewed isolated
+runner with resource limits, authenticated transport and provisioned
+toolchains, exact GitHub handoff through the existing approval and credential
+boundaries, private evidence intake and authenticated retrieval, and the UI.
+No live Run, PR or UI dogfood verification is claimed.
 
 ### Local screenshot preflight (task 3.1)
 

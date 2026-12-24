@@ -275,6 +275,8 @@ pub enum StoreError {
     InvalidModelProviderConnection,
     #[error("blueprint version conflicts with different content")]
     BlueprintVersionConflict,
+    #[error("candidate test intake does not match the durable reservation")]
+    CandidateTestIntakeConflict,
     #[error("run conflicts with a different blueprint or input")]
     RunConflict,
 }
@@ -1033,6 +1035,24 @@ impl PgRunRepository {
         run_id: RunId,
         node_id: &str,
     ) -> Result<NodeExecutionRecord, StoreError> {
+        self.claim_node_inner(run_id, node_id, true).await
+    }
+
+    /// Candidate jobs are not implicitly retried after an interrupted claim.
+    pub async fn claim_candidate_test(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+    ) -> Result<NodeExecutionRecord, StoreError> {
+        self.claim_node_inner(run_id, node_id, false).await
+    }
+
+    async fn claim_node_inner(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        allow_running: bool,
+    ) -> Result<NodeExecutionRecord, StoreError> {
         let mut transaction = self.pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE node_executions
@@ -1047,7 +1067,7 @@ impl PgRunRepository {
 
         let Some(updated) = updated else {
             let existing = load_node_in_transaction(&mut transaction, run_id, node_id).await?;
-            if existing.status == NodeExecutionStatus::Running {
+            if allow_running && existing.status == NodeExecutionStatus::Running {
                 transaction.commit().await?;
                 return Ok(existing);
             }
@@ -1089,6 +1109,102 @@ impl PgRunRepository {
         output_schema_sha256: Option<&[u8; 32]>,
         runtime_sha256: Option<&[u8; 32]>,
     ) -> Result<NodeExecutionRecord, StoreError> {
+        self.complete_node_inner(
+            run_id,
+            node_id,
+            output,
+            output_schema_sha256,
+            runtime_sha256,
+            None,
+        )
+        .await
+    }
+
+    /// Called only with a scheduler-generated receipt after verified test success.
+    pub async fn complete_candidate_test(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        output: &Value,
+        schema: &[u8; 32],
+        runtime: &[u8; 32],
+        receipt: &Value,
+    ) -> Result<NodeExecutionRecord, StoreError> {
+        self.complete_node_inner(
+            run_id,
+            node_id,
+            output,
+            Some(schema),
+            Some(runtime),
+            Some(receipt),
+        )
+        .await
+    }
+
+    /// Reserve an exact intake once. A later authorization cannot retarget it.
+    pub async fn reserve_candidate_test_intake(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        intake: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO candidate_test_intakes (run_id, node_id, intake_sha256)
+             SELECT run_id, node_id, $3 FROM node_executions
+             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(intake.as_slice())
+        .execute(&self.pool)
+        .await?;
+        self.verify_candidate_test_intake(run_id, node_id, intake)
+            .await
+    }
+
+    pub async fn verify_candidate_test_intake(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        intake: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        let stored: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT intake_sha256 FROM candidate_test_intakes WHERE run_id = $1 AND node_id = $2",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if stored.as_deref() != Some(intake.as_slice()) {
+            return Err(StoreError::CandidateTestIntakeConflict);
+        }
+        Ok(())
+    }
+
+    pub async fn load_candidate_test_receipt(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT receipt FROM candidate_test_receipts WHERE run_id = $1 AND node_id = $2",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    async fn complete_node_inner(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        output: &Value,
+        output_schema_sha256: Option<&[u8; 32]>,
+        runtime_sha256: Option<&[u8; 32]>,
+        candidate_receipt: Option<&Value>,
+    ) -> Result<NodeExecutionRecord, StoreError> {
         let mut transaction = self.pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE node_executions
@@ -1107,7 +1223,7 @@ impl PgRunRepository {
 
         let Some(updated) = updated else {
             let existing = load_node_in_transaction(&mut transaction, run_id, node_id).await?;
-            if existing.status == NodeExecutionStatus::Succeeded {
+            if candidate_receipt.is_none() && existing.status == NodeExecutionStatus::Succeeded {
                 transaction.commit().await?;
                 return Ok(existing);
             }
@@ -1116,6 +1232,15 @@ impl PgRunRepository {
                 status: existing.status,
             });
         };
+
+        if let Some(receipt) = candidate_receipt {
+            sqlx::query("INSERT INTO candidate_test_receipts (run_id, node_id, receipt) VALUES ($1, $2, $3)")
+                .bind(run_id.into_uuid())
+                .bind(node_id)
+                .bind(receipt)
+                .execute(&mut *transaction)
+                .await?;
+        }
 
         let record = decode_node(updated)?;
         let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
@@ -1988,7 +2113,7 @@ mod tests {
         assert_eq!(
             versions,
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
             ]
         );
     }

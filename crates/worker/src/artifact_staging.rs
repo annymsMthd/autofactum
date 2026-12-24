@@ -122,6 +122,34 @@ impl ArtifactStagingStore {
         })
     }
 
+    pub(crate) fn retrieve(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        prepared: &PreparedImplementationArtifact,
+    ) -> Result<VerifiedCandidate, StagingError> {
+        let (identity, slot) = self.slot(run_id, node_id, prepared)?;
+        verify_published(&slot.join("published"), &identity, prepared)
+            .map_err(|_| StagingError::InvalidCandidate)
+    }
+
+    fn slot(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        prepared: &PreparedImplementationArtifact,
+    ) -> Result<(Identity, PathBuf), StagingError> {
+        let identity = Identity {
+            run_id,
+            node_id: node_id.into(),
+            repository: prepared.repository().into(),
+            base_sha: prepared.base_sha().into(),
+            batch_sha256: hex(prepared.manifest_sha256()),
+        };
+        let key = hex(&Sha256::digest(encode(&identity)?));
+        Ok((identity, self.root.join(key)))
+    }
+
     pub fn stage(
         &self,
         run_id: RunId,
@@ -143,15 +171,7 @@ impl ArtifactStagingStore {
         if source.repository != prepared.repository() {
             return Err(StagingError::RepositoryMismatch);
         }
-        let identity = Identity {
-            run_id,
-            node_id: node_id.into(),
-            repository: prepared.repository().into(),
-            base_sha: prepared.base_sha().into(),
-            batch_sha256: hex(prepared.manifest_sha256()),
-        };
-        let key = hex(&Sha256::digest(encode(&identity)?));
-        let slot = self.root.join(key);
+        let (identity, slot) = self.slot(run_id, node_id, prepared)?;
         private_dir(&slot)?;
         sync_dir(&self.root)?;
         let lock = store(
@@ -471,6 +491,7 @@ fn git_command() -> Command {
         .env("GIT_ALLOW_PROTOCOL", "file")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args(["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]);
     cmd
 }
@@ -495,7 +516,7 @@ fn path_arg(prefix: &str, path: &Path) -> OsString {
     arg
 }
 
-fn check_source(source: &Path, expected: &str) -> Result<(), StagingError> {
+pub(crate) fn check_source(source: &Path, expected: &str) -> Result<(), StagingError> {
     let mut cmd = git_command();
     cmd.args([OsStr::new("-C"), source.as_os_str()]).args([
         "rev-parse",
@@ -506,6 +527,66 @@ fn check_source(source: &Path, expected: &str) -> Result<(), StagingError> {
         return Err(StagingError::BaseMismatch);
     }
     Ok(())
+}
+
+pub(crate) fn inspect_source(
+    source: &Path,
+    base: &str,
+) -> Result<
+    std::collections::BTreeMap<String, autofactum_workflow_schema::InspectedEntry>,
+    StagingError,
+> {
+    use autofactum_script_runner::{MAX_SOURCE_BYTES, MAX_SOURCE_FILES};
+    use autofactum_workflow_schema::InspectedEntry;
+    check_source(source, base)?;
+    let source_cmd = || {
+        let mut cmd = git_command();
+        cmd.arg("-C").arg(source);
+        cmd
+    };
+    let mut cmd = source_cmd();
+    cmd.args(["ls-tree", "-rzl", "--full-tree", base]);
+    let mut entries = std::collections::BTreeMap::new();
+    let mut bytes = 0usize;
+    for row in run(cmd, None)?
+        .split(|byte| *byte == 0)
+        .filter(|row| !row.is_empty())
+    {
+        let row = std::str::from_utf8(row).map_err(|_| StagingError::TargetMismatch)?;
+        let (header, path) = row.split_once('\t').ok_or(StagingError::Git)?;
+        let mut fields = header.split_ascii_whitespace();
+        let mode = fields.next().ok_or(StagingError::Git)?;
+        let kind = fields.next().ok_or(StagingError::Git)?;
+        let object = fields.next().ok_or(StagingError::Git)?;
+        let size = fields.next().ok_or(StagingError::Git)?;
+        if entries.len() >= MAX_SOURCE_FILES {
+            return Err(StagingError::TargetMismatch);
+        }
+        let entry = if matches!(mode, "100644" | "100755") && kind == "blob" {
+            let size = size.parse::<usize>().map_err(|_| StagingError::Git)?;
+            bytes = bytes
+                .checked_add(size)
+                .filter(|size| *size <= MAX_SOURCE_BYTES)
+                .ok_or(StagingError::TargetMismatch)?;
+            let mut cmd = source_cmd();
+            cmd.args(["cat-file", "blob", object]);
+            let content = run(cmd, None)?;
+            if content.len() != size {
+                return Err(StagingError::Git);
+            }
+            match String::from_utf8(content) {
+                Ok(text) => InspectedEntry::Text(text),
+                Err(_) => InspectedEntry::Unsupported,
+            }
+        } else {
+            InspectedEntry::Unsupported
+        };
+        if entries.insert(path.into(), entry).is_some() {
+            return Err(StagingError::Git);
+        }
+    }
+    check_source(source, base)?;
+    Ok(entries)
 }
 
 fn oid(git: &Path, revision: &str) -> Result<String, StagingError> {
