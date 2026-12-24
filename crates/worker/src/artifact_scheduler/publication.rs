@@ -73,6 +73,7 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
                 bundle,
                 &grant,
                 binding,
+                RunStatus::Running,
             )
             .await?;
             (candidate, receipt, prepared, None)
@@ -248,6 +249,7 @@ impl<C: GithubCredentialProvider> AuthorizedProvider<'_, C> {
                 self.bundle,
                 &grant,
                 binding,
+                RunStatus::Running,
             )
             .await
             .map_err(|_| HandoffError::ApprovalMismatch)?;

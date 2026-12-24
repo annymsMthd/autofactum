@@ -325,12 +325,21 @@ async fn inspect_artifact_test(
     run_id: RunId,
     grant: &ArtifactTestGrant,
 ) -> Result<PinnedTest, HarnessError> {
+    inspect_artifact_test_in_state(repository, run_id, grant, RunStatus::Running).await
+}
+
+async fn inspect_artifact_test_in_state(
+    repository: &PgRunRepository,
+    run_id: RunId,
+    grant: &ArtifactTestGrant,
+    required_status: RunStatus,
+) -> Result<PinnedTest, HarnessError> {
     let run = repository.load_run(run_id).await?;
     let pinned = repository
         .load_blueprint_version(run.blueprint_version_id)
         .await?;
     if run_id != grant.run_id
-        || run.status != RunStatus::Running
+        || run.status != required_status
         || run.input["repository"].as_str() != Some(grant.repository.as_str())
         || digest_json(&run.input)? != run.input_sha256
         || pinned.content_sha256 != grant.blueprint_sha256
@@ -356,7 +365,9 @@ async fn inspect_artifact_test(
     if !matches!(
         tested.status,
         NodeExecutionStatus::Pending | NodeExecutionStatus::Succeeded
-    ) || producer.status != NodeExecutionStatus::Succeeded
+    ) || (required_status == RunStatus::AwaitingApproval
+        && tested.status != NodeExecutionStatus::Succeeded)
+        || producer.status != NodeExecutionStatus::Succeeded
         || producer.output_schema_sha256 != Some(bundle.output_schema_digest(implementation)?)
     {
         return Err(HarnessError::ArtifactIntakeDenied);

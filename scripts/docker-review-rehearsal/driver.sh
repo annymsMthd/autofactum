@@ -54,11 +54,12 @@ case "$mode" in
     ' bash "$3" "$4"
     ;;
   api)
-    export REHEARSAL_DATABASE=$1 REHEARSAL_RUN=$2 REHEARSAL_CANDIDATE_ROOT=$6
+    export REHEARSAL_DATABASE=$1 REHEARSAL_RUN=$2
     run=$2
     artifact=$3
     digest=$4
-    "${compose[@]}" up -d --pull never --no-build ingress >&2
+    # Check the same running API and ingress that handled the decision.
+    # Reapplying Compose could replace the API and its private listener.
     "${compose[@]}" exec -T api sh -s < "$(dirname "$0")/check-runtime.sh"
     "${compose[@]}" exec -T ingress sh -s < "$(dirname "$0")/check-runtime.sh"
     "${compose[@]}" exec -T ingress awk '$5 == "/decision" && $6 ~ /^ro(,|$)/ {ok=1} END {exit !ok}' /proc/self/mountinfo
