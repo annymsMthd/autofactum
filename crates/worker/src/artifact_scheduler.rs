@@ -3,6 +3,7 @@ pub(crate) mod offline;
 mod publication;
 pub(super) use publication::candidate_pr_node;
 
+mod litellm;
 mod provision;
 pub(crate) use provision::CandidateProvision;
 
@@ -31,6 +32,7 @@ pub(super) struct ArtifactTestGrant {
     pub repository: String,
     pub inspected_base: String,
     pub local_repository: PathBuf,
+    pub litellm_path: Option<String>,
     pub guard: Arc<dyn ArtifactGuard + Send + Sync>,
     evidence: Option<Arc<provision::EvidenceGrant>>,
     docker_review: Option<provision::DockerReviewGrant>,
@@ -84,6 +86,14 @@ pub(super) fn check_manifest(value: &Value) -> Result<(), HarnessError> {
 pub(super) fn route(
     bundle: &WorkflowBundle,
 ) -> Result<Option<(&WorkflowNode, &WorkflowNode)>, HarnessError> {
+    let lite = bundle
+        .workflow
+        .metadata
+        .annotations
+        .get(LITELLM_PRODUCER_ANNOTATION);
+    if lite.is_some_and(|value| value != "v1" || !docker_review_workflow(bundle)) {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
     let Some(id) = bundle
         .workflow
         .metadata
@@ -486,6 +496,7 @@ async fn stage_candidate(
 #[cfg(test)]
 mod tests {
     mod isolated_docker;
+    mod litellm_fixture;
     mod publication_fixture;
     use super::*;
     use autofactum_script_runner::{
@@ -707,6 +718,7 @@ spec:
             let grant = ArtifactTestGrant {
                 evidence: None,
                 docker_review: None,
+                litellm_path: None,
                 profile: CandidateProfileIdentity::default(),
                 run_id: RunId::new(),
                 blueprint_sha256: digest_json(&serde_json::to_value(&bundle).unwrap()).unwrap(),
@@ -929,6 +941,13 @@ spec:
         let harness = fixture
             .harness()
             .with_candidate_provision(fixture.root.path())
+            .unwrap()
+            .with_litellm_producer(
+                &endpoint.replace("/a2a/v1", "/v1/chat/completions"),
+                "unused-direct-model".into(),
+                secret.join("unused-must-not-read"),
+                true,
+            )
             .unwrap();
         let id = fixture.grant.run_id;
         let run = db.load_run(id).await.unwrap();

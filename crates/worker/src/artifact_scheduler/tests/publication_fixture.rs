@@ -353,6 +353,7 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
             )
             .unwrap(),
             openclaw: OpenClawA2aService::new(db.clone(), fixture.root.path().join("unused")),
+            litellm: None,
             runner: ScriptRunnerClient::new("http://127.0.0.1:1".into()).unwrap(),
             candidate_provision: None,
         }
@@ -1088,6 +1089,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             )
             .unwrap(),
             openclaw: OpenClawA2aService::new(db.clone(), token.clone()),
+            litellm: None,
             runner: ScriptRunnerClient::new("http://127.0.0.1:1".into()).unwrap(),
             candidate_provision: None,
         }

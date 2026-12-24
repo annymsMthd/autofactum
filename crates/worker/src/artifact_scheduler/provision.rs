@@ -32,6 +32,8 @@ struct GrantFile {
     local_repository: PathBuf,
     text_paths: BTreeSet<String>,
     secret_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_litellm: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     review_artifact_names: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -226,7 +228,14 @@ impl CandidateProvision {
         else {
             return Ok(None);
         };
-        if !file.profile.is_admitted()
+        let marked = bundle
+            .workflow
+            .metadata
+            .annotations
+            .contains_key(LITELLM_PRODUCER_ANNOTATION);
+        if file.allow_litellm != marked
+            || (marked && file.text_paths.len() != 1)
+            || !file.profile.is_admitted()
             || docker_review_workflow(bundle) != file.docker_review.is_some()
             || file.docker_review.as_ref().is_some_and(|docker| {
                 docker.grant_id.is_nil()
@@ -290,6 +299,8 @@ impl CandidateProvision {
                 .collect::<Vec<_>>();
             let scanner = SecretRules::compile(&rules).map_err(denied)?;
             let scanner = Arc::new(scanner);
+            let litellm_path =
+                marked.then(|| file.text_paths.first().expect("checked nonempty").clone());
             let guard = Arc::new(Guard {
                 repository: file.repository.clone(),
                 paths: file.text_paths,
@@ -317,10 +328,16 @@ impl CandidateProvision {
                     },
                 }))
             };
-            if inspect {
-                inspect_source(&local_repository, &file.inspected_base).map_err(denied)?;
-            } else {
-                check_source(&local_repository, &file.inspected_base).map_err(denied)?;
+            // The direct producer inspects the pinned source after its exclusive
+            // claim, so rejection is recorded as that attempt's durable failure.
+            match (inspect, marked) {
+                (true, false) => {
+                    inspect_source(&local_repository, &file.inspected_base).map_err(denied)?;
+                }
+                (false, _) => {
+                    check_source(&local_repository, &file.inspected_base).map_err(denied)?;
+                }
+                (true, true) => {}
             }
             Ok(Some((
                 ArtifactTestGrant {
@@ -333,6 +350,7 @@ impl CandidateProvision {
                     guard,
                     evidence,
                     docker_review: file.docker_review,
+                    litellm_path,
                 },
                 binding,
             )))

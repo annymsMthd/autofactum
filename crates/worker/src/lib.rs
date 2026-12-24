@@ -41,6 +41,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+const LITELLM_PRODUCER_ANNOTATION: &str = "autofactum.dev/litellm-producer";
+
 const CANDIDATE_TEST_ANNOTATION: &str = "autofactum.dev/candidate-test";
 
 const ISOLATED_DOCKER_ANNOTATION: &str = "autofactum.dev/isolated-docker-test";
@@ -79,6 +81,8 @@ pub struct Harness<A, C> {
     intake: CredentialedGithubIssueIntake<C>,
     output: GovernedGithubOutput<A, C>,
     openclaw: OpenClawA2aService,
+    #[cfg(unix)]
+    litellm: Option<autofactum_model_provider::litellm::LiteLlmProducer>,
     runner: ScriptRunnerClient,
     #[cfg(unix)]
     candidate_provision: Option<artifact_scheduler::CandidateProvision>,
@@ -150,6 +154,8 @@ impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
             intake,
             output,
             openclaw,
+            #[cfg(unix)]
+            litellm: None,
             runner: ScriptRunnerClient::new(script_runner_url)?,
             #[cfg(unix)]
             candidate_provision: None,
@@ -161,6 +167,23 @@ impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
 
 #[cfg(unix)]
 impl<A, C> Harness<A, C> {
+    /// Configure a fixed worker-only route; does not authorize any Run.
+    pub fn with_litellm_producer(
+        mut self,
+        endpoint: &str,
+        alias: String,
+        credential: std::path::PathBuf,
+        allow_private_http: bool,
+    ) -> Result<Self, HarnessError> {
+        self.litellm = Some(autofactum_model_provider::litellm::LiteLlmProducer::new(
+            endpoint,
+            alias,
+            credential,
+            allow_private_http,
+        )?);
+        Ok(self)
+    }
+
     /// Only call at worker startup with an operator-controlled private root.
     pub fn with_candidate_provision(mut self, root: &Path) -> Result<Self, HarnessError> {
         self.candidate_provision = Some(artifact_scheduler::CandidateProvision::open(root)?);
@@ -326,6 +349,15 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         }
         #[cfg(unix)]
         let artifact_route = artifact_scheduler::route(bundle)?;
+        #[cfg(not(unix))]
+        if bundle
+            .workflow
+            .metadata
+            .annotations
+            .contains_key(LITELLM_PRODUCER_ANNOTATION)
+        {
+            return Err(HarnessError::InvalidNode);
+        }
         #[cfg(not(unix))]
         if candidate_workflow(bundle) {
             return Ok(false);
@@ -513,6 +545,18 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 )
                 .await?;
                 return Ok(true);
+            }
+            if node.id == producer.id && grant.litellm_path.is_some() {
+                if existing.status != NodeExecutionStatus::Pending {
+                    // Leave an interrupted submission for operator investigation.
+                    return Ok(false);
+                }
+                self.repository
+                    .reserve_candidate_test_intake(run.id, &producer.id, &binding)
+                    .await?;
+                return self
+                    .execute_litellm_producer(&run, node, bundle, &grant, binding)
+                    .await;
             }
             if existing.status == NodeExecutionStatus::Running {
                 self.repository
@@ -926,6 +970,12 @@ pub enum HarnessError {
     GithubOutput(#[from] autofactum_github_adapter::GithubOutputError),
     #[error(transparent)]
     OpenClaw(#[from] autofactum_model_provider::openclaw_a2a::OpenClawA2aError),
+    #[cfg(unix)]
+    #[error(transparent)]
+    LiteLlm(#[from] autofactum_model_provider::litellm::LiteLlmError),
+    #[cfg(unix)]
+    #[error("LiteLLM producer output did not match the candidate contract")]
+    LiteLlmArtifact,
     #[error(transparent)]
     Workflow(#[from] autofactum_workflow_schema::WorkflowContractError),
     #[error(transparent)]
@@ -975,6 +1025,8 @@ impl HarnessError {
             ) => autofactum_workflow_schema::ArtifactError::SizeExceeded
                 .code()
                 .into(),
+            #[cfg(unix)]
+            Self::LiteLlm(_) | Self::LiteLlmArtifact => self.to_string(),
             Self::OpenClaw(_) => "OpenClaw A2A execution failed".into(),
             Self::InvalidModelOutput => {
                 "model output did not match the JSON transport contract".into()
@@ -1379,6 +1431,8 @@ spec:
             output: GovernedGithubOutput::new(github, credentials.clone(), repository.clone()),
             repository,
             openclaw,
+            #[cfg(unix)]
+            litellm: None,
             runner: ScriptRunnerClient::new(runner_url.into()).unwrap(),
             #[cfg(unix)]
             candidate_provision: None,

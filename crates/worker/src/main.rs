@@ -59,6 +59,23 @@ async fn main() -> anyhow::Result<()> {
         harness.with_docker_review_rehearsal(&state_directory, github_port)?
     };
     #[cfg(unix)]
+    let harness = match std::env::var_os("AUTOFACUM_LITELLM_ENDPOINT") {
+        Some(endpoint) => harness.with_litellm_producer(
+            endpoint.to_str().context("invalid LiteLLM endpoint")?,
+            std::env::var("AUTOFACUM_LITELLM_MODEL").context("missing LiteLLM model alias")?,
+            std::env::var_os("AUTOFACUM_LITELLM_CREDENTIAL_FILE")
+                .map(PathBuf::from)
+                .context("missing LiteLLM credential file setting")?,
+            match std::env::var("AUTOFACUM_LITELLM_PRIVATE_HTTP") {
+                Ok(value) if value == "1" => true,
+                Ok(value) if value == "0" => false,
+                Err(std::env::VarError::NotPresent) => false,
+                _ => anyhow::bail!("invalid LiteLLM private HTTP setting"),
+            },
+        )?,
+        None => harness,
+    };
+    #[cfg(unix)]
     let harness = match std::env::var_os("AUTOFACUM_CANDIDATE_RUNNER_URL") {
         Some(url) => harness.with_candidate_runner(
             url.to_str().context("invalid candidate runner URL")?,

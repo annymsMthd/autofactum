@@ -1,0 +1,521 @@
+//! One-shot, worker-only OpenAI-compatible artifact transport.
+use reqwest::{Client, StatusCode, Url, header::HeaderValue};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{fs::File, io::Read, path::PathBuf, time::Duration};
+use thiserror::Error;
+
+pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_CREDENTIAL_BYTES: usize = 4096;
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+pub struct LiteLlmProducer {
+    client: Client,
+    endpoint: Url,
+    alias: String,
+    credential: PathBuf,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum LiteLlmError {
+    #[error("LiteLLM producer configuration rejected")]
+    Configuration,
+    #[error("LiteLLM producer credential unavailable")]
+    Credential,
+    #[error("LiteLLM producer request rejected locally")]
+    Request,
+    #[error("LiteLLM producer transport failed (not retried)")]
+    Transport,
+    #[error("LiteLLM producer HTTP response rejected")]
+    HttpStatus,
+    #[error("LiteLLM producer response exceeded its limit")]
+    ResponseLimit,
+    #[error("LiteLLM producer returned an invalid completion")]
+    InvalidCompletion,
+}
+
+impl LiteLlmProducer {
+    pub fn new(
+        endpoint: &str,
+        alias: String,
+        credential: PathBuf,
+        allow_private_http: bool,
+    ) -> Result<Self, LiteLlmError> {
+        let endpoint = Url::parse(endpoint).map_err(|_| LiteLlmError::Configuration)?;
+        let private = match endpoint.host() {
+            Some(url_host) => match url_host
+                .to_string()
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+            {
+                Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+                Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+                Err(_) => false,
+            },
+            None => false,
+        };
+        if !(endpoint.scheme() == "https"
+            || (endpoint.scheme() == "http" && allow_private_http && private))
+            || !endpoint.has_host()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+            || endpoint.path() != "/v1/chat/completions"
+            || alias.is_empty()
+            || alias.len() > 128
+            || !alias
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+            || !credential.is_absolute()
+        {
+            return Err(LiteLlmError::Configuration);
+        }
+        let client = build_client(TIMEOUT)?;
+        Ok(Self {
+            client,
+            endpoint,
+            alias,
+            credential,
+        })
+    }
+
+    pub async fn generate(
+        &self,
+        instruction: &str,
+        data: &Value,
+    ) -> Result<(String, [u8; 32]), LiteLlmError> {
+        let body = serde_json::to_vec(&json!({
+            "model": self.alias,
+            "messages": [
+                {"role": "system", "content": instruction},
+                {"role": "user", "content": data.to_string()}
+            ],
+            "n": 1,
+            "stream": false,
+            "max_tokens": 4096
+        }))
+        .map_err(|_| LiteLlmError::Request)?;
+        if body.len() > MAX_REQUEST_BYTES {
+            return Err(LiteLlmError::Request);
+        }
+        let credential = self.credential.clone();
+        let key = tokio::task::spawn_blocking(move || read_key(&credential))
+            .await
+            .map_err(|_| LiteLlmError::Credential)??;
+        if instruction.contains(&key)
+            || contains_secret(data, &key)
+            || self.alias.contains(&key)
+            || self.endpoint.as_str().contains(&key)
+        {
+            return Err(LiteLlmError::Request);
+        }
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|_| LiteLlmError::Credential)?;
+        authorization.set_sensitive(true);
+        let mut provenance = Sha256::new();
+        provenance.update(b"autofactum/litellm-producer/v1\0");
+        provenance.update(self.endpoint.as_str().as_bytes());
+        provenance.update([0]);
+        provenance.update(Sha256::digest(&body));
+        let mut response = self
+            .client
+            .post(self.endpoint.clone())
+            .header(reqwest::header::AUTHORIZATION, authorization)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| LiteLlmError::Transport)?;
+        if response.status() != StatusCode::OK {
+            return Err(LiteLlmError::HttpStatus);
+        }
+        if response
+            .content_length()
+            .is_some_and(|size| size > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(LiteLlmError::ResponseLimit);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| LiteLlmError::Transport)?
+        {
+            if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                return Err(LiteLlmError::ResponseLimit);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let completion: Completion =
+            serde_json::from_slice(&bytes).map_err(|_| LiteLlmError::InvalidCompletion)?;
+        let [choice] = completion.choices.as_slice() else {
+            return Err(LiteLlmError::InvalidCompletion);
+        };
+        let message = &choice.message;
+        let content = message
+            .content
+            .as_ref()
+            .filter(|text| !text.trim().is_empty())
+            .ok_or(LiteLlmError::InvalidCompletion)?;
+        if choice.index != 0
+            || choice.finish_reason != "stop"
+            || message.role != "assistant"
+            || [
+                &message.tool_calls,
+                &message.function_call,
+                &message.audio,
+                &message.refusal,
+                &message.reasoning_content,
+                &message.annotations,
+            ]
+            .into_iter()
+            .any(Option::is_some)
+            || content.contains(&key)
+            || serde_json::from_str::<Value>(content)
+                .is_ok_and(|value| contains_secret(&value, &key))
+        {
+            return Err(LiteLlmError::InvalidCompletion);
+        }
+        Ok((content.clone(), provenance.finalize().into()))
+    }
+}
+
+fn build_client(timeout: Duration) -> Result<Client, LiteLlmError> {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .timeout(timeout)
+        .build()
+        .map_err(|_| LiteLlmError::Configuration)
+}
+
+fn contains_secret(value: &Value, key: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(key),
+        Value::Array(items) => items.iter().any(|item| contains_secret(item, key)),
+        Value::Object(entries) => entries
+            .iter()
+            .any(|(name, value)| name.contains(key) || contains_secret(value, key)),
+        _ => false,
+    }
+}
+
+fn read_key(path: &std::path::Path) -> Result<String, LiteLlmError> {
+    fn private(metadata: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.is_file() && metadata.permissions().mode() & 0o077 == 0
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            false
+        }
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| LiteLlmError::Credential)?;
+    if !private(&metadata) {
+        return Err(LiteLlmError::Credential);
+    }
+    let file = File::open(path).map_err(|_| LiteLlmError::Credential)?;
+    if !private(&file.metadata().map_err(|_| LiteLlmError::Credential)?) {
+        return Err(LiteLlmError::Credential);
+    }
+    let mut key = String::new();
+    file.take((MAX_CREDENTIAL_BYTES + 1) as u64)
+        .read_to_string(&mut key)
+        .map_err(|_| LiteLlmError::Credential)?;
+    let trimmed = key.trim_end_matches(['\r', '\n']);
+    if key.len() > MAX_CREDENTIAL_BYTES
+        || trimmed.is_empty()
+        || !trimmed.bytes().all(|byte| matches!(byte, b'!'..=b'~'))
+    {
+        return Err(LiteLlmError::Credential);
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Completion {
+    choices: Vec<Choice>,
+    #[serde(default, rename = "id")]
+    _id: Option<String>,
+    #[serde(default, rename = "object")]
+    _object: Option<String>,
+    #[serde(default, rename = "created")]
+    _created: Option<u64>,
+    #[serde(default, rename = "model")]
+    _model: Option<String>,
+    #[serde(default, rename = "usage")]
+    _usage: Option<Value>,
+    #[serde(default, rename = "system_fingerprint")]
+    _system_fingerprint: Option<String>,
+    #[serde(default, rename = "service_tier")]
+    _service_tier: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Choice {
+    index: usize,
+    finish_reason: String,
+    message: Message,
+    #[serde(default, rename = "logprobs")]
+    _logprobs: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Message {
+    role: String,
+    content: Option<String>,
+    tool_calls: Option<Value>,
+    function_call: Option<Value>,
+    audio: Option<Value>,
+    refusal: Option<Value>,
+    reasoning_content: Option<Value>,
+    annotations: Option<Value>,
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        http::HeaderMap,
+        response::{IntoResponse, Redirect},
+        routing::post,
+    };
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    const KEY: &str = "fixture-key-never-log";
+
+    fn completion(content: &str) -> Value {
+        json!({"object":"chat.completion","choices":[{"index":0,"finish_reason":"stop",
+            "message":{"role":"assistant","content":content,"tool_calls":null}}]})
+    }
+
+    async fn listener() -> (tokio::net::TcpListener, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        (listener, url)
+    }
+
+    fn fixture(url: &str) -> (tempfile::TempDir, LiteLlmProducer) {
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("key");
+        std::fs::write(&key, format!("{KEY}\n")).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let provider = LiteLlmProducer::new(url, "fixed-alias".into(), key, true).unwrap();
+        (directory, provider)
+    }
+
+    #[tokio::test]
+    async fn litellm_rejects_invalid_envelopes_and_never_logs_peer_content() {
+        let correct = completion("{\"ok\":true}");
+        let mut cases = vec![(correct.to_string(), Ok(()))];
+        for (field, value) in [
+            ("tool_calls", json!([{"id":"tool"}])),
+            ("function_call", json!({"name":"tool"})),
+            ("refusal", json!("no")),
+            ("content", json!([{"type":"text","text":"artifact"}])),
+            ("content", json!("")),
+            ("content", json!(KEY)),
+            ("content", json!(r#"{"key":"fixture-key-never-\u006cog"}"#)),
+        ] {
+            let mut answer = correct.clone();
+            answer["choices"][0]["message"][field] = value;
+            cases.push((answer.to_string(), Err(LiteLlmError::InvalidCompletion)));
+        }
+        for (field, value) in [("finish_reason", json!("length")), ("index", json!(1))] {
+            let mut answer = correct.clone();
+            answer["choices"][0][field] = value;
+            cases.push((answer.to_string(), Err(LiteLlmError::InvalidCompletion)));
+        }
+        let mut answer = correct.clone();
+        answer["choices"]
+            .as_array_mut()
+            .unwrap()
+            .push(correct["choices"][0].clone());
+        cases.push((answer.to_string(), Err(LiteLlmError::InvalidCompletion)));
+        cases.push(("{".into(), Err(LiteLlmError::InvalidCompletion)));
+        cases.push((
+            correct.to_string().replace(
+                r#""tool_calls":null"#,
+                r#""tool_calls":[{}],"tool_calls":null"#,
+            ),
+            Err(LiteLlmError::InvalidCompletion),
+        ));
+        cases.push((
+            "x".repeat(MAX_RESPONSE_BYTES + 1),
+            Err(LiteLlmError::ResponseLimit),
+        ));
+        for (answer, expected) in cases {
+            let (listener, url) = listener().await;
+            let (_directory, provider) = fixture(&url);
+            let count = Arc::new(AtomicUsize::new(0));
+            let observed = count.clone();
+            let router = Router::new().route(
+                "/v1/chat/completions",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+                    assert_eq!(
+                        body,
+                        json!({"model":"fixed-alias","messages":[
+                    {"role":"system","content":"instruction"},
+                    {"role":"user","content":"{}"}],"stream":false,"n":1,"max_tokens":4096})
+                    );
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    async move { answer }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            assert_eq!(
+                provider
+                    .generate("instruction", &json!({}))
+                    .await
+                    .map(|_| ()),
+                expected
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn litellm_denies_redirect_retry_and_timeout() {
+        let (listener, url) = listener().await;
+        let (_directory, mut provider) = fixture(&url);
+        provider.client = build_client(Duration::from_millis(500)).unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let router = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let case = observed.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        match case {
+                            0 => Redirect::temporary("/must-not-hit").into_response(),
+                            1 => (StatusCode::SERVICE_UNAVAILABLE, KEY).into_response(),
+                            2 => {
+                                tokio::time::sleep(Duration::from_secs(4)).await;
+                                Json(completion("{}")).into_response()
+                            }
+                            _ => panic!("unexpected retry"),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/must-not-hit",
+                post(|| async {
+                    panic!("redirect followed");
+                    #[allow(unreachable_code)]
+                    StatusCode::OK
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for (index, error) in [
+            LiteLlmError::HttpStatus,
+            LiteLlmError::HttpStatus,
+            LiteLlmError::Transport,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                provider.generate("instruction", &json!({})).await,
+                Err(error)
+            );
+            assert_eq!(count.load(Ordering::SeqCst), index + 1);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn litellm_caps_chunked_response_without_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (listener, url) = listener().await;
+        let (_directory, provider) = fixture(&url);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            let mut body = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            body.extend_from_slice(format!("{:x}\r\n", MAX_RESPONSE_BYTES + 1).as_bytes());
+            body.extend_from_slice(&vec![b'x'; MAX_RESPONSE_BYTES + 1]);
+            body.extend_from_slice(b"\r\n0\r\n\r\n");
+            let _ = socket.write_all(&body).await;
+        });
+        assert_eq!(
+            provider.generate("instruction", &json!({})).await,
+            Err(LiteLlmError::ResponseLimit)
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn litellm_rejects_local_errors_without_connecting() {
+        let (listener, url) = listener().await;
+        let (_directory, provider) = fixture(&url);
+        assert_eq!(
+            provider
+                .generate("instruction", &json!({"x":"x".repeat(MAX_REQUEST_BYTES)}))
+                .await,
+            Err(LiteLlmError::Request)
+        );
+        assert_eq!(
+            provider.generate("instruction", &json!({"x":KEY})).await,
+            Err(LiteLlmError::Request)
+        );
+        std::fs::set_permissions(&provider.credential, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert_eq!(
+            provider.generate("instruction", &json!({})).await,
+            Err(LiteLlmError::Credential)
+        );
+        std::fs::remove_file(&provider.credential).unwrap();
+        assert_eq!(
+            provider.generate("instruction", &json!({})).await,
+            Err(LiteLlmError::Credential)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        for endpoint in [
+            "http://192.0.2.1/v1/chat/completions",
+            "http://localhost/v1/chat/completions",
+            "https://user@example.invalid/v1/chat/completions",
+            "https://example.invalid/v1/chat/completions?key=1",
+            "https://example.invalid/wrong/path",
+        ] {
+            assert!(matches!(
+                LiteLlmProducer::new(endpoint, "alias".into(), provider.credential.clone(), true),
+                Err(LiteLlmError::Configuration)
+            ));
+        }
+        assert!(matches!(
+            LiteLlmProducer::new(&url, "alias".into(), provider.credential.clone(), false),
+            Err(LiteLlmError::Configuration)
+        ));
+    }
+}
