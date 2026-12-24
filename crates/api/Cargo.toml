@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-docker-review-rehearsal = []
+docker-review-rehearsal = ["uuid/v4"]
 canary-review-decisions = []
 
 [dependencies]

@@ -171,3 +171,8 @@ PR, use the separate [Docker deployment rehearsal](../../docs/DOGFOOD.md#disposa
 It uses the same certificate-principal convention but a distinct Compose
 project and API mode. Neither rehearsal enables decisions on `serve` or
 authorizes live review.
+
+The continuous Docker fixture additionally requires [private exact inspection
+before decision](../../docs/DOGFOOD.md#disposable-docker-deployment-rehearsal-87).
+The one-shot synthetic decision fixture has no candidate, test or PNG and
+does not implement that inspection route.

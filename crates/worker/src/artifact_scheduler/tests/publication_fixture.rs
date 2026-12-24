@@ -924,6 +924,10 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
     let database = pool.connect_options();
     let database_name = PgConnectOptions::get_database(&database).unwrap();
     let mut fixture = Fixture::setup(pool.clone(), None).await;
+    if deployed {
+        // The ordinary Docker review path does not use a script runner token.
+        fs::remove_file(fixture.root.path().join("candidate-token")).unwrap();
+    }
     let source = &fixture.grant.local_repository;
     let archive = Command::new("git")
         .args([
@@ -1038,8 +1042,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
     });
     let a2a_server = tokio::spawn(async move { axum::serve(listener, a2a).await.unwrap() });
     let token = if let Some((path, _)) = &deployment {
-        let secrets = fixture.root.path().join("secrets");
-        fs::DirBuilder::new().mode(0o700).create(&secrets).unwrap();
+        let secrets = path.join("worker-secrets");
         fs::copy(
             path.join("app-key/github-app.pem"),
             secrets.join("github-app.pem"),
@@ -1239,6 +1242,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             "ingress".into(),
             database_name.into(),
             id.into_uuid().to_string(),
+            root.display().to_string(),
         ])
         .await;
         let (addr, mtls_addr) = ports.trim().split_once('\n').unwrap();
@@ -1246,7 +1250,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             let mut builder = reqwest::Client::builder()
                 .tls_built_in_root_certs(false)
                 .no_proxy()
-                .timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(90))
                 .add_root_certificate(
                     reqwest::Certificate::from_pem(&fs::read(path.join("ca.crt")).unwrap())
                         .unwrap(),
@@ -1513,7 +1517,9 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
         assert_eq!(approval.node_id, "pr");
         let route = format!("/v1/runs/{}/approvals/pr", id.into_uuid());
         let target = format!("{mtls}{route}");
-        let payload = json!({"decision":"approve", "action_sha256":hex(approval.action_sha256)});
+        let action_digest = hex(approval.action_sha256);
+        let review_url = format!("{target}/review/{action_digest}");
+        let mut payload = json!({"decision":"approve", "action_sha256":action_digest, "inspection_id":Uuid::nil()});
         let mut spoofed = payload.clone();
         spoofed["decided_by"] = json!("spoofed-admin");
         let reviewer = client(Some("reviewer"));
@@ -1538,6 +1544,61 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
                 (_, result) => panic!("unexpected certificate result: {result:?}"),
             }
         }
+        for identity in [None, Some("rogue"), Some("ungranted")] {
+            let result = client(identity).get(&review_url).send().await;
+            if let Ok(response) = result {
+                assert!(matches!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+                ));
+            }
+        }
+        for url in [
+            format!("{base}{route}/review/{action_digest}"),
+            format!("{review_url}?ignored=1"),
+            review_url.replace("/approvals/pr/", "/approvals/test/"),
+            review_url.replace(
+                &id.into_uuid().to_string(),
+                "00000000-0000-4000-8000-000000000087",
+            ),
+        ] {
+            assert_eq!(
+                reviewer.get(url).send().await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            reviewer
+                .get(&review_url)
+                .header("x-canary-principal", "canary-reviewer")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let inspect = || async {
+            let response = reviewer.get(&review_url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+            let review: Value = response.json().await.unwrap();
+            assert_eq!(review["runId"], json!(id.into_uuid()));
+            assert_eq!(review["nodeId"], "pr");
+            assert_eq!(review["actionSha256"], action_digest);
+            assert_eq!(review["repository"], REPOSITORY);
+            assert_eq!(review["baseSha"], fixture.grant.inspected_base);
+            assert_eq!(review["treeSha"], docker_grant["candidate"]["tree_sha"]);
+            assert_eq!(review["test"]["profile"], docker_grant["profile"]);
+            assert_eq!(review["test"]["result"], "passed");
+            let diff = review["diff"].as_str().unwrap();
+            assert!(diff.contains(changed_path) && diff.contains("Docker Deployment Rehearsal"));
+            let png = STANDARD
+                .decode(review["png"]["contentBase64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(png, fs::read(slot.path().join("review.png")).unwrap());
+            assert_eq!(review["png"]["sha256"], hex(Sha256::digest(&png).into()));
+            review["inspectionId"].clone()
+        };
         for (name, value) in [
             ("x-canary-principal", "canary-reviewer"),
             ("x-canary-principal", "spoofed-admin"),
@@ -1597,9 +1658,44 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             database_name.into(),
             id.into_uuid().to_string(),
             spoofed.to_string(),
+            hex(approval.action_sha256),
         ])
         .await;
         let decide = |body: Value| reviewer.post(&target).json(&body).send();
+        for decision in ["approve", "reject"] {
+            let mut uninspected = payload.clone();
+            uninspected["decision"] = json!(decision);
+            assert_eq!(
+                decide(uninspected).await.unwrap().status(),
+                StatusCode::CONFLICT
+            );
+        }
+        payload["inspection_id"] = inspect().await;
+        let slot_grant = slot.path().join("grant.json");
+        fs::remove_file(&slot_grant).unwrap();
+        assert_eq!(
+            reviewer.get(&review_url).send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let mut revoked_rejection = payload.clone();
+        revoked_rejection["decision"] = json!("reject");
+        assert_eq!(
+            decide(revoked_rejection).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        write(&slot_grant, &proposed);
+        assert_eq!(
+            decide(payload.clone()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        payload["inspection_id"] = inspect().await;
+        fs::remove_file(&grant_path).unwrap();
+        assert_eq!(
+            decide(payload.clone()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        write(&grant_path, &grant_bytes);
+        payload["inspection_id"] = inspect().await;
         let mut stale = payload.clone();
         stale["action_sha256"] = json!(hex([0; 32]));
         assert_eq!(decide(stale).await.unwrap().status(), StatusCode::CONFLICT);
@@ -1866,6 +1962,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
                 &hex(approval.action_sha256),
                 &image_sha,
                 HEAD,
+                root.to_str().unwrap(),
             ])
             .output()
             .await

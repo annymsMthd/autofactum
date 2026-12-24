@@ -7,6 +7,7 @@ shift
 case "$mode" in
   worker)
     export REHEARSAL_DATABASE=$1
+    export REHEARSAL_CANDIDATE_ROOT=$2
     root=$2
     shift 2
     "${compose[@]}" run --rm -T --no-deps -e "AUTOFACUM_CANDIDATE_ROOT=$root" worker "$@"
@@ -29,7 +30,7 @@ case "$mode" in
     esac
     ;;
   ingress)
-    export REHEARSAL_DATABASE=$1 REHEARSAL_RUN=$2
+    export REHEARSAL_DATABASE=$1 REHEARSAL_RUN=$2 REHEARSAL_CANDIDATE_ROOT=$3
     "${compose[@]}" up -d --pull never --no-build ingress >&2
     addr=$("${compose[@]}" port ingress 8443)
     [[ $addr == 127.0.0.1:* ]]
@@ -46,10 +47,14 @@ case "$mode" in
       printf "POST /v1/runs/%s/approvals/pr HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Canary-Principal: canary-reviewer\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s" "$REHEARSAL_RUN" "${#body}" "$body" >&3
       read -r protocol status rest <&3
       test "$status" = 404
-    ' bash "$3"
+      exec 3<>/dev/tcp/127.0.0.1/3000
+      printf "GET /v1/runs/%s/approvals/pr/review/%s HTTP/1.1\r\nHost: localhost\r\nX-Canary-Principal: canary-reviewer\r\nConnection: close\r\n\r\n" "$REHEARSAL_RUN" "$2" >&3
+      read -r protocol status rest <&3
+      test "$status" = 404
+    ' bash "$3" "$4"
     ;;
   api)
-    export REHEARSAL_DATABASE=$1 REHEARSAL_RUN=$2
+    export REHEARSAL_DATABASE=$1 REHEARSAL_RUN=$2 REHEARSAL_CANDIDATE_ROOT=$6
     run=$2
     artifact=$3
     digest=$4
@@ -62,10 +67,11 @@ case "$mode" in
     "${compose[@]}" exec -T api sh -ec '
       test "$(stat -c %a /decision/review.sock)" = 600
       test ! -e /evidence/intake
-      test ! -e "$3/private"
       test ! -S /var/run/docker.sock
+      test ! -e "$REHEARSAL_CANDIDATE_ROOT/secrets/openclaw-a2a-token"
+      test ! -e "$REHEARSAL_CANDIDATE_ROOT/secrets/github-app.pem"
       test "$(stat -c %a /evidence)" = 700
-      for mount in /evidence /evidence/published; do
+      for mount in /evidence /evidence/published "$3/private" "$3/evidence"; do
         awk -v mount="$mount" '\''$5 == mount && $6 ~ /^ro(,|$)/ { found=1 } END { exit !found }'\'' /proc/self/mountinfo
       done
       test "$(sha256sum "/evidence/published/$1/$2" | cut -d" " -f1)" = "$2"

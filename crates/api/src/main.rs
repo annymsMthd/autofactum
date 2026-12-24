@@ -57,7 +57,20 @@ async fn main() -> anyhow::Result<()> {
         let state = ApiState::new(database)
             .with_docker_review_rehearsal(std::path::Path::new("/evidence"))
             .await?;
-        return autofactum_api::serve_docker_review_rehearsal(state, address, run).await;
+        let candidate_root = std::env::var("REHEARSAL_CANDIDATE_ROOT")?.into();
+        let evidence = autofactum_worker::OfflineDockerEvidenceConfig {
+            root: std::env::var("REHEARSAL_EVIDENCE_ROOT")?.into(),
+            tesseract: "/usr/bin/tesseract".into(),
+            tessdata: "/usr/share/tesseract-ocr/5/tessdata".into(),
+        };
+        return autofactum_api::serve_docker_review_rehearsal(
+            state,
+            address,
+            run,
+            candidate_root,
+            evidence,
+        )
+        .await;
     }
     #[cfg(not(all(unix, feature = "docker-review-rehearsal")))]
     {

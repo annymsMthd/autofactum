@@ -120,6 +120,53 @@ impl VerifiedCandidate {
         )
     }
 
+    pub(crate) fn review_diff(&self) -> Result<String, StagingError> {
+        verify_objects(&self.git_dir, &self.receipt)?;
+        let mut cmd = repo(&self.git_dir);
+        cmd.args([
+            "diff-tree",
+            "-r",
+            "-p",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--full-index",
+            "--binary",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            self.receipt.base_sha(),
+            self.receipt.tree_sha(),
+            "--",
+        ]);
+        const MAX_DIFF: u64 = 32 * 1024 * 1024;
+        use std::io::Read as _;
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|_| StagingError::Git)?;
+        let mut bytes = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .expect("piped Git stdout")
+            .take(MAX_DIFF + 1)
+            .read_to_end(&mut bytes);
+        if read.is_err() || bytes.len() as u64 > MAX_DIFF {
+            let _ = child.kill();
+        }
+        if !child.wait().map_err(|_| StagingError::Git)?.success()
+            || read.is_err()
+            || bytes.is_empty()
+            || bytes.len() as u64 > MAX_DIFF
+        {
+            return Err(StagingError::InvalidCandidate);
+        }
+        String::from_utf8(bytes).map_err(|_| StagingError::InvalidCandidate)
+    }
+
     /// Read-only object source. Never give a test process write access to this
     /// directory; use a separate checkout and verify the tree again at handoff.
     pub fn git_dir(&self) -> &Path {
@@ -1000,6 +1047,31 @@ pub(crate) mod tests {
         let mut cmd = repo(candidate.git_dir());
         cmd.args(["show", &format!("{CANDIDATE}:{path}")]);
         run(cmd, None).unwrap()
+    }
+
+    #[test]
+    fn review_diff_reconstructs_the_exact_candidate_tree() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        fixture(root);
+        let source = root.join("source");
+        let store = ArtifactStagingStore::open(&root.join("store")).unwrap();
+        let candidate = store
+            .stage(run_id(), NODE, &trusted(&source), &prepared(&source))
+            .unwrap();
+        let patch = candidate.review_diff().unwrap();
+        let git = source.join(".git");
+        let index = root.join("inspection-index");
+        let command = |args: &[&str], input: Option<&[u8]>| {
+            let mut cmd = repo(&git);
+            cmd.env("GIT_INDEX_FILE", &index).args(args);
+            run(cmd, input).unwrap()
+        };
+        command(&["read-tree", candidate.receipt().base_sha()], None);
+        command(&["apply", "--cached", "--binary"], Some(patch.as_bytes()));
+        let tree = parse_oid(command(&["write-tree"], None)).unwrap();
+        assert_eq!(tree, candidate.receipt().tree_sha());
+        assert!(source_git(&source, &["status", "--porcelain"]).is_empty());
     }
 
     #[test]

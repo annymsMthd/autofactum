@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 export REHEARSAL_WORKER_RUNTIME="${AUTOFACTUM_REHEARSAL_WORKER_RUNTIME:-autofactum-docker-review-runtime:local}"
 docker_host=(docker --host unix:///var/run/docker.sock)
 # Fail before starting if a required image is not already present locally.
-"${docker_host[@]}" image inspect "$REHEARSAL_WORKER_RUNTIME" debian:bookworm-slim \
+"${docker_host[@]}" image inspect "$REHEARSAL_WORKER_RUNTIME" \
   mcr.microsoft.com/playwright@sha256:6446946a1d9fd62d9ae501312a2d76a43ee688542b21622056a372959b65d63d \
   nginx:stable@sha256:0ad9e58f00f6a0d92f8c0a2a32285366a0ee948d9f91aee4a2c965a5516c59d5 \
   postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325 >/dev/null
@@ -56,7 +56,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 umask 077
-mkdir -p "$REHEARSAL_ROOT"/{images,private,api-root/published,evidence/{intake,published},app-key,pr,tls,browser,peers,decision,reviewer}
+mkdir -p "$REHEARSAL_ROOT"/{images,private,api-root/published,evidence/{intake,published},app-key,pr,tls,browser,peers,decision,reviewer,worker-secrets}
 install -m 0600 scripts/docker-review-rehearsal/nginx.conf "$REHEARSAL_ROOT/tls/nginx.conf"
 # Private CA and keys are created only in the disposable root, not the
 # system trust store or the image build context.

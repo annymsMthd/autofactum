@@ -1,5 +1,5 @@
 ARG WORKER_RUNTIME=autofactum-docker-review-runtime:local
-FROM debian:bookworm-slim AS api
+FROM ${WORKER_RUNTIME} AS api
 COPY autofactum-api /usr/local/bin/
 COPY ui /opt/autofactum/ui
 ENTRYPOINT ["/usr/local/bin/autofactum-api"]
