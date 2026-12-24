@@ -108,10 +108,7 @@ impl ReviewEvidenceStore {
         let root = io_result(root.canonicalize())?;
         if root
             .ancestors()
-            .any(|dir| match fs::symlink_metadata(dir.join(".git")) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                _ => true,
-            })
+            .any(|dir| !matches!(fs::symlink_metadata(dir.join(".git")), Err(error) if error.kind() == io::ErrorKind::NotFound))
         {
             return Err(EvidenceError::Store);
         }
