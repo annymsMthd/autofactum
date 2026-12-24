@@ -55,6 +55,8 @@ pub struct CandidateReceipt {
     version: u32,
     identity: Identity,
     tree_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence_sha256: Option<[u8; 32]>,
 }
 
 impl CandidateReceipt {
@@ -325,6 +327,7 @@ fn build(
         version: 1,
         identity: identity.clone(),
         tree_sha,
+        evidence_sha256: evidence_digest(prepared),
     };
     verify_tree(&git, &receipt, prepared)?;
     store(fs::write(result.join("receipt.json"), encode(&receipt)?))?;
@@ -342,7 +345,10 @@ fn verify_published(
     let bytes = fs::read(published.join("receipt.json")).map_err(invalid)?;
     let receipt: CandidateReceipt =
         serde_json::from_slice(&bytes).map_err(|_| StagingError::InvalidCandidate)?;
-    if receipt.version != 1 || &receipt.identity != identity {
+    if receipt.version != 1
+        || &receipt.identity != identity
+        || receipt.evidence_sha256 != evidence_digest(prepared)
+    {
         return Err(StagingError::InvalidCandidate);
     }
     let git_dir = published.join("git");
@@ -954,6 +960,8 @@ mod handoff_tests {
             )
             .unwrap()
     }
+
+    mod evidence_tests;
 
     fn runner_bundle(script: &str) -> crate::WorkflowBundle {
         let workflow = serde_json::json!({

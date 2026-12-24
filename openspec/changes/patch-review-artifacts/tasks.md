@@ -9,6 +9,6 @@
 - [x] 2.3 Document recovery in DOGFOOD.md and exercise restart against an interrupted fixture.
 ## 3. Evidence
 - [x] 3.1 Document limits and implement bounded PNG/WebP validation; test disguised, corrupt, oversized, unauthorized and secret-bearing images and scanner outage.
-- [ ] 3.2 Attach evidence to authorized Run and PR lineage; verify correct retrieval, foreign denial and absence from Git.
+- [x] 3.2 Attach evidence to authorized Run and PR lineage; verify correct retrieval, foreign denial and absence from Git (private local store and simulated PR provider; live authorization and UI wiring remain open).
 ## 4. Integration
 - [ ] 4.1 Run workspace tests and a reviewed Autofactum UI issue through investigation to PR; record Run, tested tree, screenshots and PR proving no manual reconstruction.

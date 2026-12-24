@@ -233,8 +233,8 @@ This opt-in test requires the sandbox prerequisites above. The deployed
 scheduler still needs trusted artifact intake, verified-candidate lookup and
 durable test receipts; the deployed runner needs a reviewed per-job isolation
 and resource-limit configuration, authenticated transport, and provisioned
-toolchains. The live exact-parent/tree GitHub adapter and evidence storage,
-authorization and review UI are also outstanding. No live run, PR or UI
+toolchains. The live exact-parent/tree GitHub adapter, evidence authorization wiring,
+and review UI are also outstanding. No live run, PR or UI
 dogfood verification is claimed.
 
 ### Local screenshot preflight (task 3.1)
@@ -270,7 +270,53 @@ reader. Neither the manifest nor the candidate may configure these components.
   non-English text). Use only sanitized fixtures and do not accept an OCR or
   scanner implementation that silently drops unsupported input.
 
-This preflight is not enabled in the deployed Factory. Task 3.2 must supply
-trusted Run authorization, private storage and retrieval, and bind evidence to
-the verified candidate tree and successful test receipt before attaching it
-to PR lineage. Do not put original images in Git, PR bodies, or public URLs.
+This preflight is not enabled in the deployed Factory. Do not put original
+images in Git, PR bodies, or public URLs.
+
+### Private evidence attachment and retrieval (task 3.2, local only)
+
+Create a separate persistent local directory for the worker account (mode
+`0700`, private parent, atomic rename, file/directory sync, and advisory lock
+support). Keep it outside Git checkouts, the candidate store, web roots and
+runner mounts. Open it with `ReviewEvidenceStore`. Images are files named by
+SHA-256 within a private action slot, not globally retrievable objects. Files
+are mode `0600`; the receipt records the Run, implementation/base/tree and
+test identities, PR node, approved action digest, PR number and exact head.
+
+Evidence-bearing batches must use the evidence-aware submission method. It
+requires the original prepared batch and the trusted image guard, checks the
+exact candidate and existing approval, and revalidates images before any
+provider call. It attaches nothing until the provider has verified the PR.
+If an acknowledgement is lost, or evidence publication fails after the PR
+exists, retry with the same approved action, prepared batch, and store.
+The durable PR intent is reconciled read-only; evidence publication is atomic
+and idempotent. Do not manually edit or overwrite a corrupt attachment.
+Keep the original prepared input in private worker state until handoff succeeds.
+
+Supply the stored action and exact PR number/head for retrieval. The caller
+must implement `EvidenceAccess` using current server-side Run permissions for
+the authenticated requester and the bound repository. Deny on authorization
+lookup failure. A PR link, digest, or reader-supplied Run ID is not permission.
+To display evidence for the current PR head, obtain that head from a trusted
+provider read; this library does not fetch it on retrieval. Send bytes only
+through a private authenticated response, without public caching or payload
+logging. The local library does not register a route or grant permissions.
+
+An operator may invoke `reap_abandoned` with a positive lease to remove
+unpublished evidence attempts older than that lease. The same lock protects
+publication and cleanup. Fresh attempts, committed attachments and their
+receipts are not age-deleted. There is no automatic scheduler or committed-Run
+deletion policy here; keep published attachments private with their lineage,
+including during rollback, and define production retention before enabling
+uploads.
+
+Reproduce the simulated provider and private-store checks:
+
+```sh
+cargo test --locked -p autofactum-worker --lib evidence
+```
+
+The fixture verifies recovery without duplicate submission, foreign Run and
+repository denial, stale PR head and changed test rejection, absence of the
+screenshot from both Git object stores, expired-attempt cleanup, and retention
+of published evidence. Live authenticated retrieval and UI dogfood remain open.

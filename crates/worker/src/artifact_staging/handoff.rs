@@ -2,6 +2,10 @@
 
 use super::*;
 use autofactum_github_adapter::{FileChange, GithubPullRequestResult, PullRequestPlan};
+mod evidence;
+pub(super) use evidence::evidence_digest;
+pub use evidence::{EvidenceAccess, EvidenceError, ReviewEvidence, ReviewEvidenceStore, ReviewPr};
+
 use std::{collections::BTreeMap, os::unix::ffi::OsStrExt};
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -20,6 +24,8 @@ pub enum HandoffError {
     InvalidPlan,
     #[error("approval does not match the exact artifact PR action")]
     ApprovalMismatch,
+    #[error("artifact PR requires the validated review evidence handoff")]
+    EvidenceRequired,
     #[error("remote base, branch or PR does not match the artifact action")]
     RemoteDrift,
     #[error("artifact PR submission is unresolved; reconcile without resubmitting")]
@@ -340,6 +346,19 @@ impl VerifiedCandidate {
     /// approved_digest must come from the trusted approval gate, never from
     /// model output or the executor recomputing its own authorization.
     pub async fn submit_pull_request(
+        &self,
+        action: &ArtifactPullRequest,
+        approved_digest: &[u8; 32],
+        provider: &impl ArtifactPrProvider,
+    ) -> Result<GithubPullRequestResult, HandoffError> {
+        if action.candidate().evidence_sha256.is_some() {
+            return Err(HandoffError::EvidenceRequired);
+        }
+        self.submit_pull_request_inner(action, approved_digest, provider)
+            .await
+    }
+
+    async fn submit_pull_request_inner(
         &self,
         action: &ArtifactPullRequest,
         approved_digest: &[u8; 32],
