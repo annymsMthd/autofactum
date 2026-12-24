@@ -23,7 +23,7 @@ REHEARSAL_UID=$(id -u)
 REHEARSAL_GID=$(id -g)
 REHEARSAL_PASSWORD=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
 export REHEARSAL_DOCKERFILE="$PWD/scripts/docker-review-rehearsal/Dockerfile"
-unset REHEARSAL_DATABASE
+unset REHEARSAL_DATABASE REHEARSAL_RUN
 compose=(docker --host unix:///var/run/docker.sock compose --env-file /dev/null
   -f scripts/docker-review-rehearsal/compose.yaml --profile review-ui --profile operator-cli)
 cleanup() {
@@ -56,7 +56,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 umask 077
-mkdir -p "$REHEARSAL_ROOT"/{images,private,api-root/published,evidence/{intake,published},app-key,pr,tls,browser,peers}
+mkdir -p "$REHEARSAL_ROOT"/{images,private,api-root/published,evidence/{intake,published},app-key,pr,tls,browser,peers,decision,reviewer}
 install -m 0600 scripts/docker-review-rehearsal/nginx.conf "$REHEARSAL_ROOT/tls/nginx.conf"
 # Private CA and keys are created only in the disposable root, not the
 # system trust store or the image build context.
@@ -70,6 +70,22 @@ printf '%s\n' 'subjectAltName=IP:127.0.0.1,DNS:ingress' 'extendedKeyUsage=server
 openssl x509 -req -days 1 -in "$REHEARSAL_ROOT/server.csr" \
   -CA "$REHEARSAL_ROOT/ca.crt" -CAkey "$REHEARSAL_ROOT/ca.key" -CAcreateserial \
   -extfile "$REHEARSAL_ROOT/server.ext" -out "$REHEARSAL_ROOT/tls/server.crt" 2>/dev/null
+install -m 0600 "$REHEARSAL_ROOT/ca.crt" "$REHEARSAL_ROOT/tls/ca.crt"
+reviewer="$REHEARSAL_ROOT/reviewer"
+printf '%s\n' 'extendedKeyUsage=clientAuth' > "$reviewer/client.ext"
+for identity in reviewer ungranted rogue; do
+  openssl req -new -newkey rsa:2048 -nodes -subj /CN=Disposable-reviewer \
+    -keyout "$reviewer/$identity.key" -out "$reviewer/$identity.csr" 2>/dev/null
+  ca=(-CA "$REHEARSAL_ROOT/ca.crt" -CAkey "$REHEARSAL_ROOT/ca.key")
+  serial=02
+  case "$identity" in
+    ungranted) serial=03 ;;
+    rogue) ca=(-signkey "$reviewer/$identity.key") ;;
+  esac
+  openssl x509 -req -days 1 -in "$reviewer/$identity.csr" "${ca[@]}" -set_serial "0x$serial" \
+    -extfile "$reviewer/client.ext" -out "$reviewer/$identity.crt" 2>/dev/null
+done
+rm -f -- "$REHEARSAL_ROOT/ca.key"
 install -m 0600 scripts/docker-review-rehearsal/{check-browser.sh,verify-browser.mjs} "$REHEARSAL_ROOT/browser/"
 python3 scripts/docker-review-rehearsal/browser-trust.py "$REHEARSAL_ROOT/ca.crt" "$REHEARSAL_ROOT/browser/nssdb"
 # Build trusted checkout sources in a disposable directory with only cached dependencies.

@@ -5,6 +5,15 @@ pub mod canary_review_decisions;
 #[cfg(all(unix, feature = "docker-review-rehearsal"))]
 mod docker_review_rehearsal;
 
+#[cfg(all(
+    unix,
+    any(
+        feature = "canary-review-decisions",
+        feature = "docker-review-rehearsal"
+    )
+))]
+mod certificate_review;
+
 use std::{net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc};
 
 pub mod discord;
@@ -254,6 +263,52 @@ pub fn router(state: ApiState) -> Router {
         .merge(discord)
         .merge(production_lines)
         .fallback_service(spa)
+}
+
+// Use a separate read router, not the ordinary API behind an ingress filter:
+// peers on the rehearsal network must not reach the normal approval handler.
+#[cfg(all(unix, feature = "docker-review-rehearsal"))]
+#[doc(hidden)]
+pub async fn serve_docker_review_rehearsal(
+    state: ApiState,
+    address: SocketAddr,
+    run: Uuid,
+) -> anyhow::Result<()> {
+    let index = state.ui_directory.join("index.html");
+    let discord = Router::new()
+        .route("/v1/discord/connections", get(discord::list_connections))
+        .with_state(state.discord.clone());
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/v1/runs", get(list_runs))
+        .route("/v1/runs/{run_id}", get(get_run))
+        .route("/v1/approvals", get(list_approvals))
+        .route("/v1/automation/settings", get(automation_settings))
+        .route("/v1/github/settings", get(github_settings))
+        .route("/v1/github/merge-settings", get(github_merge_settings))
+        .route("/v1/model-providers/openai", get(model_provider_settings))
+        .route("/v1/model-providers/openclaw", get(openclaw_a2a_settings))
+        .route(
+            "/v1/runs/{run_id}/review-evidence",
+            get(review_evidence::catalog),
+        )
+        .route(
+            "/v1/runs/{run_id}/review-evidence/{name}",
+            get(review_evidence::download),
+        )
+        .route(
+            "/v1/runs/{run_id}/review-evidence/{number}/{head}/{name}",
+            get(review_evidence::download_exact),
+        )
+        .route("/v1/{*unmatched}", any(api_not_found))
+        .nest_service("/assets", ServeDir::new(state.ui_directory.join("assets")))
+        .fallback_service(ServeFile::new(index))
+        .with_state(state.clone())
+        .merge(discord);
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    let (socket, decisions) = certificate_review::deployment_socket(state.repository, run)?;
+    tokio::try_join!(axum::serve(listener, app), axum::serve(socket, decisions))?;
+    Ok(())
 }
 
 pub async fn serve(state: ApiState, address: SocketAddr) -> anyhow::Result<()> {

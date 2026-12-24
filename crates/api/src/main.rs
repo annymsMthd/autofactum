@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use anyhow::Context;
-use autofactum_api::{ApiState, serve};
+use autofactum_api::ApiState;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -36,22 +36,44 @@ async fn main() -> anyhow::Result<()> {
         #[cfg(not(all(unix, feature = "canary-review-decisions")))]
         anyhow::bail!("synthetic canary mode is not compiled into this API");
     }
-    let database = autofactum_storage::connect_and_migrate(&database_url)
-        .await
-        .context("database startup migration failed")?;
-
-    let state = ApiState::new(database);
-    #[cfg(unix)]
-    let state = if let Some(root) = std::env::var_os("AUTOFACUM_CANDIDATE_EVIDENCE_DOWNLOAD_ROOT") {
-        #[cfg(not(feature = "docker-review-rehearsal"))]
-        let state = state.with_candidate_evidence_downloads(std::path::Path::new(&root))?;
-        #[cfg(feature = "docker-review-rehearsal")]
-        let state = state
-            .with_docker_review_rehearsal(std::path::Path::new(&root))
+    #[cfg(all(unix, feature = "docker-review-rehearsal"))]
+    {
+        let run: uuid::Uuid = std::env::var("REHEARSAL_RUN")?.parse()?;
+        let options = database_url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .map_err(|_| anyhow::anyhow!("invalid rehearsal database URL"))?;
+        anyhow::ensure!(
+            !run.is_nil()
+                && options.get_host() == "postgres"
+                && options.get_port() == 5432
+                && options.get_username() == "postgres"
+                && options.get_socket().is_none()
+                && options
+                    .get_database()
+                    .is_some_and(|db| db.starts_with("_sqlx_test_")),
+            "continuous rehearsal requires the disposable Compose test database and selected Run"
+        );
+        let database = autofactum_storage::connect_and_migrate(&database_url).await?;
+        let state = ApiState::new(database)
+            .with_docker_review_rehearsal(std::path::Path::new("/evidence"))
             .await?;
-        state
-    } else {
-        state
-    };
-    serve(state, address).await
+        return autofactum_api::serve_docker_review_rehearsal(state, address, run).await;
+    }
+    #[cfg(not(all(unix, feature = "docker-review-rehearsal")))]
+    {
+        let database = autofactum_storage::connect_and_migrate(&database_url)
+            .await
+            .context("database startup migration failed")?;
+
+        let state = ApiState::new(database);
+        #[cfg(unix)]
+        let state =
+            if let Some(root) = std::env::var_os("AUTOFACUM_CANDIDATE_EVIDENCE_DOWNLOAD_ROOT") {
+                let state = state.with_candidate_evidence_downloads(std::path::Path::new(&root))?;
+                state
+            } else {
+                state
+            };
+        autofactum_api::serve(state, address).await
+    }
 }

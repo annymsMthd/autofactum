@@ -165,3 +165,9 @@ mediation, a real exact-digest review, runnable candidate and coordinator agreem
 evidence/OCR acceptance fixtures (including rejection and revocation), exact
 live-head validation and operational cleanup/retention decisions. Do not
 turn on intake or forward the approval endpoint based on this rehearsal.
+
+For an actual same-Run fixture with continuous worker polling and a simulated
+PR, use the separate [Docker deployment rehearsal](../../docs/DOGFOOD.md#disposable-docker-deployment-rehearsal-87).
+It uses the same certificate-principal convention but a distinct Compose
+project and API mode. Neither rehearsal enables decisions on `serve` or
+authorizes live review.

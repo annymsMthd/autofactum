@@ -1135,17 +1135,31 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
     };
     let approval_api = if let Some((path, _)) = &deployment {
         assert_eq!(db.list_active_runs(50).await.unwrap().len(), 0);
-        let addr = driver(vec!["ingress".into(), database_name.into()]).await;
-        let api = reqwest::Client::builder()
-            .tls_built_in_root_certs(false)
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(5))
-            .add_root_certificate(
-                reqwest::Certificate::from_pem(&fs::read(path.join("ca.crt")).unwrap()).unwrap(),
-            )
-            .build()
-            .unwrap();
-        let base = format!("https://{}", addr.trim());
+        let ports = driver(vec![
+            "ingress".into(),
+            database_name.into(),
+            id.into_uuid().to_string(),
+        ])
+        .await;
+        let (addr, mtls_addr) = ports.trim().split_once('\n').unwrap();
+        let client = |identity: Option<&str>| {
+            let mut builder = reqwest::Client::builder()
+                .tls_built_in_root_certs(false)
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(5))
+                .add_root_certificate(
+                    reqwest::Certificate::from_pem(&fs::read(path.join("ca.crt")).unwrap())
+                        .unwrap(),
+                );
+            if let Some(name) = identity {
+                let mut pem = fs::read(path.join(format!("reviewer/{name}.crt"))).unwrap();
+                pem.extend(fs::read(path.join(format!("reviewer/{name}.key"))).unwrap());
+                builder = builder.identity(reqwest::Identity::from_pem(&pem).unwrap());
+            }
+            builder.build().unwrap()
+        };
+        let api = client(None);
+        let base = format!("https://{addr}");
         eventually("HTTPS API readiness", || async {
             api.get(format!("{base}/health"))
                 .send()
@@ -1164,7 +1178,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        Some((api, base))
+        Some((api, base, format!("https://{mtls_addr}"), client))
     } else {
         assert!(!advance().await.unwrap());
         None
@@ -1386,7 +1400,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
     );
     verify_single_dispatch();
     let pending = || async { db.list_pending_approvals().await.unwrap() };
-    let approval = if let Some((api, base)) = &approval_api {
+    let approval = if let Some((api, base, mtls, client)) = &approval_api {
         eventually(
             "worker creates manual approval from verified Docker Evidence",
             || async { !pending().await.is_empty() },
@@ -1395,24 +1409,137 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
         let approval = pending().await.pop().unwrap();
         assert_eq!(approval.policy, "manual");
         assert!(remote.lock().unwrap().writes.is_empty());
-        let decide = |digest| {
-            api.post(format!("{base}/v1/runs/{}/approvals/pr", id.into_uuid()))
-            .json(&json!({"decision":"approve", "action_sha256":hex(digest), "decided_by":"fixture-reviewer"}))
-            .send()
-        };
+        assert_eq!(approval.run_id, id);
+        assert_eq!(approval.node_id, "pr");
+        let route = format!("/v1/runs/{}/approvals/pr", id.into_uuid());
+        let target = format!("{mtls}{route}");
+        let payload = json!({"decision":"approve", "action_sha256":hex(approval.action_sha256)});
+        let mut spoofed = payload.clone();
+        spoofed["decided_by"] = json!("spoofed-admin");
+        let reviewer = client(Some("reviewer"));
+        for identity in [None, Some("rogue"), Some("ungranted")] {
+            let denied = client(identity)
+                .post(&target)
+                .header("x-canary-principal", "canary-reviewer")
+                .json(&payload)
+                .send()
+                .await;
+            match (identity, denied) {
+                (Some("ungranted"), Ok(response)) => {
+                    assert_eq!(response.status(), StatusCode::FORBIDDEN)
+                }
+                (None | Some("rogue"), Ok(response)) => {
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST)
+                }
+                // A TLS stack may reject an absent/untrusted certificate before HTTP.
+                (None | Some("rogue"), Err(error)) => {
+                    assert!(!error.is_timeout() && !error.is_builder(), "{error}")
+                }
+                (_, result) => panic!("unexpected certificate result: {result:?}"),
+            }
+        }
+        for (name, value) in [
+            ("x-canary-principal", "canary-reviewer"),
+            ("x-canary-principal", "spoofed-admin"),
+            ("x-forwarded-user", "spoofed-admin"),
+            ("x-http-method-override", "GET"),
+        ] {
+            assert_eq!(
+                reviewer
+                    .post(&target)
+                    .header(name, value)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
         assert_eq!(
-            decide([0; 32]).await.unwrap().status(),
-            StatusCode::CONFLICT
+            reviewer
+                .post(&target)
+                .json(&spoofed)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
         );
+        for url in [
+            format!("{target}?ignored=1"),
+            format!("{mtls}/v1/runs/00000000-0000-4000-8000-000000000087/approvals/pr"),
+            format!("{mtls}/v1/runs/{}/approvals/test", id.into_uuid()),
+            format!("{base}{route}"),
+        ] {
+            assert_eq!(
+                reviewer
+                    .post(url)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            api.post(format!("{base}{route}"))
+                .json(&spoofed)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        driver(vec![
+            "tcp-decision".into(),
+            database_name.into(),
+            id.into_uuid().to_string(),
+            spoofed.to_string(),
+        ])
+        .await;
+        let decide = |body: Value| reviewer.post(&target).json(&body).send();
+        let mut stale = payload.clone();
+        stale["action_sha256"] = json!(hex([0; 32]));
+        assert_eq!(decide(stale).await.unwrap().status(), StatusCode::CONFLICT);
         let polls = issue_polls.load(Ordering::SeqCst);
-        eventually("worker repolls after stale approval denial", || async {
+        eventually("worker repolls after denied decision attempts", || async {
             issue_polls.load(Ordering::SeqCst) > polls
         })
         .await;
-        assert_eq!(
-            pending().await.pop().unwrap().action_sha256,
-            approval.action_sha256
-        );
+        let decision_row = || async {
+            sqlx::query_as::<_, (String, String, Vec<u8>, String, Option<String>, bool)>(
+                "SELECT node_id, policy, action_sha256, status, decided_by, decided_at IS NOT NULL
+                 FROM approval_requests WHERE run_id = $1",
+            )
+            .bind(id.into_uuid())
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        let decision_events = || async {
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT kind, payload->>'node_id', payload->>'decided_by'
+                 FROM run_events WHERE run_id = $1 AND kind IN ('approval.approved','approval.rejected')",
+            )
+            .bind(id.into_uuid())
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        let expected_row = |status: &str, actor: Option<&str>| {
+            vec![(
+                "pr".into(),
+                "manual".into(),
+                approval.action_sha256.to_vec(),
+                status.into(),
+                actor.map(str::to_owned),
+                actor.is_some(),
+            )]
+        };
+        assert_eq!(decision_row().await, expected_row("pending", None));
+        assert!(decision_events().await.is_empty());
         {
             let mut remote = remote.lock().unwrap();
             assert_eq!(remote.reads, 0);
@@ -1424,8 +1551,27 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             remote.digest = hex(approval.action_sha256);
         }
         assert_eq!(
-            decide(approval.action_sha256).await.unwrap().status(),
-            StatusCode::OK
+            decide(payload.clone()).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            decide(payload).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            decision_row().await,
+            expected_row("approved", Some("canary-reviewer"))
+        );
+        assert_eq!(
+            decision_events().await,
+            vec![(
+                "approval.approved".into(),
+                "pr".into(),
+                "canary-reviewer".into()
+            )]
+        );
+        println!(
+            "Decision proof: absent, rogue and ungranted certs, spoofed identities, wrong routes, direct TCP and stale digest denied before mock writes; exact decision persisted once as canary-reviewer"
         );
         eventually("remote accepts PR but loses acknowledgement", || async {
             remote.lock().unwrap().pull.is_some()
@@ -1630,7 +1776,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             String::from_utf8_lossy(&output.stderr)
         );
         println!(
-            "Deployment proof: continuously polled GitHub issue API intake, preauthorized automatic Docker dispatch, exact manual approval over HTTPS, one PR write sequence across worker restart, same-Run OCR evidence, and fail-closed HTTPS private review"
+            "Deployment proof: continuously polled GitHub issue API intake, preauthorized automatic Docker dispatch, one certificate-bound exact manual approval over HTTPS, one PR write sequence across worker restart, same-Run OCR evidence, and fail-closed HTTPS private review"
         );
     }
     a2a_server.abort();

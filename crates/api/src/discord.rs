@@ -109,7 +109,7 @@ pub fn router(state: DiscordApiState) -> Router {
         .with_state(state)
 }
 
-async fn list_connections(
+pub(super) async fn list_connections(
     State(state): State<DiscordApiState>,
 ) -> Result<Json<Value>, DiscordApiError> {
     let rows = sqlx::query(

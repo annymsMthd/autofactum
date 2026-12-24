@@ -20,6 +20,7 @@ case "$mode" in
         "${compose[@]}" exec -T worker sh -ec '
           test ! -S /var/run/docker.sock
           test ! -e /evidence
+          test ! -e /decision
           test -z "$(awk '\''$2 == "00000000" { print $2 }'\'' /proc/net/route)"
         '
         ;;
@@ -28,23 +29,38 @@ case "$mode" in
     esac
     ;;
   ingress)
-    export REHEARSAL_DATABASE=$1
+    export REHEARSAL_DATABASE=$1 REHEARSAL_RUN=$2
     "${compose[@]}" up -d --pull never --no-build ingress >&2
     addr=$("${compose[@]}" port ingress 8443)
     [[ $addr == 127.0.0.1:* ]]
-    printf '%s\n' "$addr"
+    decision=$("${compose[@]}" port ingress 8444)
+    [[ $decision == 127.0.0.1:* ]]
+    printf '%s\n' "$addr" "$decision"
+    ;;
+  tcp-decision)
+    # Probe the actual TCP router from inside its network, not just Nginx.
+    export REHEARSAL_DATABASE=$1 REHEARSAL_RUN=$2
+    "${compose[@]}" exec -T api bash -ec '
+      body=$1
+      exec 3<>/dev/tcp/127.0.0.1/3000
+      printf "POST /v1/runs/%s/approvals/pr HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Canary-Principal: canary-reviewer\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s" "$REHEARSAL_RUN" "${#body}" "$body" >&3
+      read -r protocol status rest <&3
+      test "$status" = 404
+    ' bash "$3"
     ;;
   api)
-    export REHEARSAL_DATABASE=$1
+    export REHEARSAL_DATABASE=$1 REHEARSAL_RUN=$2
     run=$2
     artifact=$3
     digest=$4
     "${compose[@]}" up -d --pull never --no-build ingress >&2
     "${compose[@]}" exec -T api sh -s < "$(dirname "$0")/check-runtime.sh"
     "${compose[@]}" exec -T ingress sh -s < "$(dirname "$0")/check-runtime.sh"
+    "${compose[@]}" exec -T ingress awk '$5 == "/decision" && $6 ~ /^ro(,|$)/ {ok=1} END {exit !ok}' /proc/self/mountinfo
     addr=$("${compose[@]}" port ingress 8443)
     [[ $addr == 127.0.0.1:* ]]
     "${compose[@]}" exec -T api sh -ec '
+      test "$(stat -c %a /decision/review.sock)" = 600
       test ! -e /evidence/intake
       test ! -e "$3/private"
       test ! -S /var/run/docker.sock
@@ -57,7 +73,7 @@ case "$mode" in
     python3 "$(dirname "$0")/verify-https.py" "$addr" "$run" "$digest" "$5" "$REHEARSAL_DATABASE" "${compose[@]}"
     ;;
   *)
-    echo "expected worker, service, ingress or api" >&2
+    echo "expected worker, service, ingress, tcp-decision or api" >&2
     exit 2
     ;;
 esac

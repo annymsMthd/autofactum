@@ -14,9 +14,9 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::certificate_review::{Decision, principal};
 use super::{ApiError, ApprovalDecision, PgRunRepository, RunId, parse_digest};
 
-const PRINCIPAL: &str = "canary-reviewer";
 const NODE: &str = "synthetic-review";
 const CASES: [(&str, &str); 2] = [
     (
@@ -108,23 +108,14 @@ pub async fn serve(pool: PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Decision {
-    decision: ApprovalDecision,
-    action_sha256: String,
-}
-
 async fn decide(
     State(repo): State<PgRunRepository>,
     Path((run, node)): Path<(String, String)>,
     headers: HeaderMap,
     Json(request): Json<Decision>,
 ) -> Result<StatusCode, ApiError> {
-    let mut principals = headers.get_all("x-canary-principal").iter();
-    let actor = match (principals.next(), principals.next()) {
-        (Some(value), None) if value.as_bytes() == PRINCIPAL.as_bytes() => PRINCIPAL,
-        _ => return Ok(StatusCode::FORBIDDEN),
+    let Some(actor) = principal(&headers) else {
+        return Ok(StatusCode::FORBIDDEN);
     };
     let Some((_, action)) = CASES.iter().find(|(id, _)| *id == run && node == NODE) else {
         return Ok(StatusCode::NOT_FOUND);

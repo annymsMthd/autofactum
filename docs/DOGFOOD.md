@@ -47,6 +47,8 @@ storage, use [the synthetic decision rehearsal](../deploy/canary/README.md#one-s
 It uses a fresh disposable database and no worker, intake, provider, or
 publication path. The standard `serve` perimeter remains read-only. This
 does not authorize live review or satisfy the live #80 acceptance checklist.
+For a certificate-bound manual decision on an actual continuously polled
+same-Run fixture, use the [disposable Docker deployment rehearsal](#disposable-docker-deployment-rehearsal-87).
 
 ## Recover after interruption
 
@@ -1381,8 +1383,9 @@ and Dockerfile. It builds Factory Floor from the checkout with lockfile-scoped
 cached dependencies (no registry or package lifecycle scripts), then packages
 the UI alongside the API. The rehearsal also needs OpenSSL, Python 3 and the
 NSS shared libraries (`libnss3.so` and `libsmime3.so`) on the host.
-It creates a unique Compose project, loopback-only HTTPS and TCP PostgreSQL
-endpoints, random DB credentials and mode-0700 disposable roots. It does not use the
+It creates a unique Compose project, loopback-only HTTPS read and mTLS
+decision endpoints and a loopback-only TCP PostgreSQL endpoint, with random
+DB credentials and mode-0700 disposable roots. It does not use the
 default Compose stack or a host/production database. The API sees only
 the published evidence subtree through read-only binds. The worker has
 private writable mounts and no Docker socket. The API, continuous worker, worker CLI and HTTPS
@@ -1414,9 +1417,18 @@ before an adapter claim. The fixture stages an Automation-page description
 change in a throwaway Git repository and checks that English OCR sees the
 exact change in the final screenshot. The continuous worker does not fall
 back to a script runner or request PR approval before verified Docker
-evidence. A fixture reviewer sends decisions to the real API over
-HTTPS: the stale digest is rejected, and no PR writes occur before the
-exact manual approval.
+evidence. The ordinary HTTPS read listener cannot forward decisions, and the
+fixture API's TCP router has no write routes. A separate mTLS listener verifies
+the disposable CA and allows only the issued reviewer serial 02. Ingress
+strips caller headers and asserts `canary-reviewer` over a Unix socket mounted
+only into the API and ingress (read-only at ingress). Reviewer private keys
+stay in host scratch. The socket accepts only the selected Run's `pr` node,
+rejects body-supplied actors, and uses the real pending-digest transaction;
+only the continuous worker advances the Run. The fixture verifies that
+anonymous, untrusted and ungranted certificates, spoofed actors, wrong
+routes, direct TCP POST and stale digest attempts leave the exact manual
+approval pending, with no decision event or simulated PR write. Exact approval
+records one decision as the certificate principal; replay is denied.
 
 The mock accepts one exact PR but returns a broken acknowledgement and
 withholds readback. The test stops the worker before private publication,
@@ -1425,8 +1437,8 @@ reconciles without another issue acknowledgment, A2A dispatch, Docker
 attempt, or GitHub write sequence. Exactly one Run and its matching private
 evidence proceed to review. The companion same-Run test above still covers
 changed and revoked grants, profile and receipt tampering, and PNG drift.
-A disposable Nginx ingress forwards the review bearer without logging or
-caching; only HTTPS is published for the API. The verifier trusts only the
+A disposable Nginx ingress read listener forwards the review bearer without
+logging or caching; the API has no published TCP port. The verifier trusts only the
 temporary CA for its HTTPS request and confirms that the default trust store
 rejects that certificate. The API serves the ordinary Run, and a synthetic
 Run/repository ACL authorizes its exact catalog and digest-matched PNG over
