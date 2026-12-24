@@ -87,6 +87,38 @@ pub struct Harness<A, C> {
 }
 
 impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
+    #[cfg(all(unix, feature = "docker-review-rehearsal"))]
+    #[doc(hidden)]
+    pub fn with_docker_review_rehearsal(
+        mut self,
+        state_directory: &Path,
+        github_port: u16,
+    ) -> Result<Self, HarnessError> {
+        let url = format!("http://127.0.0.1:{github_port}");
+        let credentials = Arc::new(
+            StoredGithubCredentialProvider::new(
+                self.repository.clone(),
+                state_directory.join("secrets/github-app.pem"),
+            )
+            .with_api_base_url(url.clone()),
+        );
+        self.reader = GithubRepositoryReader::new(credentials.clone())?.with_base_url(url.clone());
+        self.intake = CredentialedGithubIssueIntake::new(
+            credentials.clone(),
+            self.repository.clone(),
+            "https://factory.invalid".into(),
+        )
+        .with_loopback_fixture(github_port);
+        self.output = GovernedGithubOutput::new(
+            Arc::new(HttpGithubWriteApi::with_base_url(url.clone())?),
+            credentials.clone(),
+            self.repository.clone(),
+        );
+        self.exact_output =
+            artifact_staging::GithubArtifactPrProvider::for_loopback_fixture(credentials, &url)?;
+        Ok(self)
+    }
+
     pub fn new(
         repository: PgRunRepository,
         state_directory: &Path,

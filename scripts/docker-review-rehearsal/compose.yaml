@@ -93,7 +93,12 @@ services:
       AUTOFACUM_EVIDENCE_TESSERACT: /usr/bin/tesseract
       AUTOFACUM_EVIDENCE_TESSDATA: /usr/share/tesseract-ocr/5/tessdata
       HOME: /tmp
+      NO_PROXY: 127.0.0.1
+      AUTOFACUM_CANDIDATE_ROOT: "${REHEARSAL_CANDIDATE_ROOT:-}"
+      AUTOFACUM_STATE_DIR: "${REHEARSAL_CANDIDATE_ROOT:-}"
+      REHEARSAL_A2A_PORT: "${REHEARSAL_A2A_PORT:-}"
     volumes:
+      - "${REHEARSAL_ROOT:?}/peers:/rehearsal-peers:ro"
       - "${REHEARSAL_ROOT:?}/private:${REHEARSAL_ROOT:?}/private"
       - "${REHEARSAL_ROOT:?}/evidence:${REHEARSAL_ROOT:?}/evidence"
 

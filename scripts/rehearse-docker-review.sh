@@ -25,7 +25,7 @@ REHEARSAL_PASSWORD=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
 export REHEARSAL_DOCKERFILE="$PWD/scripts/docker-review-rehearsal/Dockerfile"
 unset REHEARSAL_DATABASE
 compose=(docker --host unix:///var/run/docker.sock compose --env-file /dev/null
-  -f scripts/docker-review-rehearsal/compose.yaml --profile review-ui)
+  -f scripts/docker-review-rehearsal/compose.yaml --profile review-ui --profile operator-cli)
 cleanup() {
   status=$?
   trap - EXIT
@@ -56,7 +56,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 umask 077
-mkdir -p "$REHEARSAL_ROOT"/{images,private,api-root/published,evidence/{intake,published},app-key,pr,tls,browser}
+mkdir -p "$REHEARSAL_ROOT"/{images,private,api-root/published,evidence/{intake,published},app-key,pr,tls,browser,peers}
 install -m 0600 scripts/docker-review-rehearsal/nginx.conf "$REHEARSAL_ROOT/tls/nginx.conf"
 # Private CA and keys are created only in the disposable root, not the
 # system trust store or the image build context.
@@ -99,7 +99,7 @@ PYTHON
 )
 chmod -R a+rX "$ui/dist"
 mv "$ui/dist" "$REHEARSAL_ROOT/images/ui"
-cargo build --locked --offline -p autofactum-worker -p autofactum-api --features autofactum-api/docker-review-rehearsal
+cargo build --locked --offline -p autofactum-worker -p autofactum-api --features autofactum-api/docker-review-rehearsal,autofactum-worker/docker-review-rehearsal
 for binary in autofactum-{worker,api}; do
   install -m 0755 "target/debug/$binary" "$REHEARSAL_ROOT/images/$binary"
   strip "$REHEARSAL_ROOT/images/$binary"

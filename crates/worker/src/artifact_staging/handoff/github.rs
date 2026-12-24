@@ -16,7 +16,7 @@ impl<C: GithubCredentialProvider> GithubArtifactPrProvider<C> {
             .map(Self)
             .map_err(map_error)
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "docker-review-rehearsal"))]
     pub(crate) fn for_loopback_fixture(
         credentials: Arc<C>,
         url: &str,

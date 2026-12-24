@@ -32,6 +32,7 @@ struct Remote {
     message: Option<String>,
     published_ref: bool,
     pull: Option<Value>,
+    withhold_pull: bool,
     reads: usize,
     writes: Vec<String>,
 }
@@ -71,7 +72,13 @@ async fn github(State(remote): State<Arc<Mutex<Remote>>>, request: Request) -> R
                         .unwrap()
                         .starts_with("state=all&head=fixture%3Aautofactum%2Fartifact-")
                 );
-                json!(remote.pull.iter().collect::<Vec<_>>())
+                json!(
+                    remote
+                        .pull
+                        .iter()
+                        .filter(|_| !remote.withhold_pull)
+                        .collect::<Vec<_>>()
+                )
             }
             _ => panic!("unexpected GET {path}"),
         };
@@ -318,6 +325,7 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
         message: None,
         published_ref: false,
         pull: None,
+        withhold_pull: false,
         reads: 0,
         writes: vec![],
     }));
@@ -849,10 +857,13 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
     fixture.bundle.validate().unwrap();
     fixture.grant.blueprint_sha256 =
         digest_json(&serde_json::to_value(&fixture.bundle).unwrap()).unwrap();
-    fixture.init_pending().await;
+    if deployed {
+        fixture.grant.run_id = crate::deterministic_run_id(REPOSITORY, 80);
+    } else {
+        fixture.init_pending().await;
+    }
     let id = fixture.grant.run_id;
     let db = &fixture.database;
-    let run = db.load_run(id).await.unwrap();
     db.save_automation_settings(&AutomationSettingsRecord {
         target_repository: REPOSITORY.into(),
         workflow_repository: fixture.bundle.source.repository.clone(),
@@ -866,9 +877,12 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
         .await
         .unwrap();
     db.set_github_installation(1).await.unwrap();
-    db.set_github_repositories(&[REPOSITORY.into()])
-        .await
-        .unwrap();
+    let repositories = if deployed {
+        vec![REPOSITORY.into(), fixture.bundle.source.repository.clone()]
+    } else {
+        vec![REPOSITORY.into()]
+    };
+    db.set_github_repositories(&repositories).await.unwrap();
 
     let content = if deployed {
         let original = fs::read_to_string(source.join(changed_path)).unwrap();
@@ -893,7 +907,8 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
     let a2a_calls = calls.clone();
     let answer = producer_output.clone();
     let pin = fixture.grant.inspected_base.clone();
-    let a2a = Router::new().route("/a2a/v1", post(move |Json(body): Json<Value>| {
+    let a2a = Router::new().route("/a2a/v1", post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+        assert_eq!(headers["authorization"], "Bearer fixture-peer-token");
         let (calls, answer, pin) = (a2a_calls.clone(), answer.clone(), pin.clone());
         async move {
             let message = &body["params"]["message"];
@@ -915,8 +930,25 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             }}}))
         }
     }));
+    let a2a_port = listener.local_addr().unwrap().port().to_string();
+    let a2a_peer = deployment.as_ref().map(|(path, _)| {
+        let socket = tokio::net::UnixListener::bind(path.join("peers/a2a.sock")).unwrap();
+        let app = a2a.clone();
+        tokio::spawn(async move { axum::serve(socket, app).await.unwrap() })
+    });
     let a2a_server = tokio::spawn(async move { axum::serve(listener, a2a).await.unwrap() });
-    let token = fixture.root.path().join("a2a-token");
+    let token = if let Some((path, _)) = &deployment {
+        let secrets = fixture.root.path().join("secrets");
+        fs::DirBuilder::new().mode(0o700).create(&secrets).unwrap();
+        fs::copy(
+            path.join("app-key/github-app.pem"),
+            secrets.join("github-app.pem"),
+        )
+        .unwrap();
+        secrets.join("openclaw-a2a-token")
+    } else {
+        fixture.root.path().join("a2a-token")
+    };
     OpenClawA2aService::new(db.clone(), token.clone())
         .configure(a2a_url, "restricted".into(), "fixture-peer-token".into())
         .await
@@ -960,21 +992,12 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     };
-    let grant = json!({
-        "runId": id, "runInputSha256": hex(run.input_sha256),
-        "blueprintSha256": hex(fixture.grant.blueprint_sha256), "repository": REPOSITORY,
-        "inspectedBase": fixture.grant.inspected_base, "localRepository": source,
-        "textPaths": [changed_path], "secretPatterns": ["FIXTURE_SECRET"],
-        "reviewArtifactNames": ["review.png"],
-        "dockerReview": {"slot":slot.path(), "grantId":grant_id}
-    });
     let write = |path: &Path, bytes: &[u8]| {
         let f = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
         f.as_file().write_all(bytes).unwrap();
         f.as_file().sync_all().unwrap();
         f.persist(path).unwrap();
     };
-    let grant_bytes = serde_json::to_vec(&grant).unwrap();
     let remote = Arc::new(Mutex::new(Remote {
         run_id: id,
         changed_path: changed_path.into(),
@@ -987,12 +1010,61 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
         message: None,
         published_ref: false,
         pull: None,
+        withhold_pull: deployed,
         reads: 0,
         writes: vec![],
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let router = Router::new().fallback(github).with_state(remote.clone());
+    let issue_polls = Arc::new(AtomicUsize::new(0));
+    let comments = Arc::new(AtomicUsize::new(0));
+    let github_peer = deployment.as_ref().map(|(path, _)| {
+        let socket = tokio::net::UnixListener::bind(path.join("peers/github.sock")).unwrap();
+        let polls = issue_polls.clone();
+        let comment_count = comments.clone();
+        let workflow = STANDARD.encode(serde_yaml::to_string(&fixture.bundle.workflow).unwrap());
+        let commit = fixture.bundle.source.commit.clone();
+        let app = router.clone()
+            .route("/app/installations/1/access_tokens", post(
+                |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(headers["authorization"].to_str().unwrap().split('.').count(), 3);
+                    assert!(matches!(body, ref value if *value == json!({"repositories":["repo"]}) || *value == json!({"repositories":["workflow"]})));
+                    (StatusCode::CREATED, Json(json!({"token":"fixture-scope",
+                        "expires_at":"2099-01-01T00:00:00Z","permissions":{"contents":"write","issues":"write","metadata":"read","pull_requests":"write"}})))
+                }))
+            .route("/repos/fixture/workflow/commits/main", axum::routing::get(
+                move |headers: axum::http::HeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-scope");
+                    Json(json!({"sha":commit}))
+                }))
+            .route("/repos/fixture/workflow/contents/workflow.yaml", axum::routing::get(
+                move |headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-scope");
+                    assert_eq!(uri.query().unwrap(), format!("ref={}", "a".repeat(40)));
+                    Json(json!({"encoding":"base64","content":workflow}))
+                }))
+            .route("/repos/fixture/repo/issues", axum::routing::get(
+                move |headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-scope");
+                    assert!(uri.query().unwrap().contains("labels=autofactum%3Aready"));
+                    polls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!([{"id":80,"number":80,"title":"Fixture issue",
+                        "html_url":"https://github.com/fixture/repo/issues/80",
+                        "labels":[{"name":"autofactum:ready"}]}]))
+                }))
+            .route("/repos/fixture/repo/issues/80/comments",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-scope");
+                    Json(json!([]))
+                }).post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-scope");
+                    assert!(body["body"].as_str().unwrap().contains(&format!("<!-- autofactum-run:{} -->", id.into_uuid())));
+                    comment_count.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::CREATED
+                }));
+        tokio::spawn(async move { axum::serve(socket, app).await.unwrap() })
+    });
     let github_server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let advance = || async {
         let credentials = Arc::new(Credentials);
@@ -1027,12 +1099,100 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             .advance_run(db.load_run(id).await.unwrap(), &fixture.bundle)
             .await
     };
-    assert!(!advance().await.unwrap());
+    let driver = |args: Vec<String>| async {
+        let output = tokio::process::Command::new("/usr/bin/timeout")
+            .arg("45s")
+            .arg(&deployment.as_ref().unwrap().1)
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let service = |action: &str| {
+        driver(vec![
+            "service".into(),
+            database_name.into(),
+            root.display().to_string(),
+            a2a_port.clone(),
+            action.into(),
+        ])
+    };
+    let await_node = |node: &'static str| async move {
+        eventually(node, || async {
+            db.load_node_executions(id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|record| record.node_id == node && record.output.is_some())
+        })
+        .await
+    };
+    let approval_api = if let Some((path, _)) = &deployment {
+        assert_eq!(db.list_active_runs(50).await.unwrap().len(), 0);
+        let addr = driver(vec!["ingress".into(), database_name.into()]).await;
+        let api = reqwest::Client::builder()
+            .tls_built_in_root_certs(false)
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(&fs::read(path.join("ca.crt")).unwrap()).unwrap(),
+            )
+            .build()
+            .unwrap();
+        let base = format!("https://{}", addr.trim());
+        eventually("HTTPS API readiness", || async {
+            api.get(format!("{base}/health"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+        })
+        .await;
+        service("start").await;
+        eventually("GitHub issue intake and subsequent worker poll", || async {
+            comments.load(Ordering::SeqCst) == 1 && issue_polls.load(Ordering::SeqCst) >= 3
+        })
+        .await;
+        let response = api
+            .get(format!("{base}/v1/runs/{}", id.into_uuid()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        Some((api, base))
+    } else {
+        assert!(!advance().await.unwrap());
+        None
+    };
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let run = db.load_run(id).await.unwrap();
+    let grant = json!({
+        "runId": id, "runInputSha256": hex(run.input_sha256),
+        "blueprintSha256": hex(fixture.grant.blueprint_sha256), "repository": REPOSITORY,
+        "inspectedBase": fixture.grant.inspected_base, "localRepository": source,
+        "textPaths": [changed_path], "secretPatterns": ["FIXTURE_SECRET"],
+        "reviewArtifactNames": ["review.png"],
+        "dockerReview": {"slot":slot.path(), "grantId":grant_id}
+    });
+    let grant_bytes = serde_json::to_vec(&grant).unwrap();
     write(&grant_path, &grant_bytes);
-    assert!(advance().await.unwrap()); // ordinary scheduler claims and completes producer
+    if deployed {
+        await_node("implement").await;
+        let polls = issue_polls.load(Ordering::SeqCst);
+        eventually("worker waits for manual Docker dispatch", || async {
+            issue_polls.load(Ordering::SeqCst) > polls
+        })
+        .await;
+    } else {
+        assert!(advance().await.unwrap()); // ordinary scheduler claims and completes producer
+        assert!(!advance().await.unwrap()); // no candidate script/native fallback
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(!advance().await.unwrap()); // no candidate script/native fallback
     assert_eq!(
         db.load_candidate_test_receipt(id, "test").await.unwrap(),
         None
@@ -1114,6 +1274,8 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
     }
     let docker_grant: Value = serde_json::from_slice(&proposed.stdout).unwrap();
     write(&slot.path().join("grant.json"), &proposed.stdout);
+    assert!(db.list_pending_approvals().await.unwrap().is_empty());
+    assert!(remote.lock().unwrap().writes.is_empty());
     let pass = coordinate(false).await;
     assert!(
         pass.status.success(),
@@ -1134,83 +1296,196 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
         dispatch.modified().unwrap()
     );
     let pending = || async { db.list_pending_approvals().await.unwrap() };
-    assert!(pending().await.is_empty());
-    assert!(advance().await.unwrap()); // request manual digest approval
-    assert_eq!(remote.lock().unwrap().reads, 0);
-    let approval = pending().await.pop().unwrap();
-    assert_eq!(approval.policy, "manual");
-    assert!(
-        db.approve_node(id, "pr", &[0; 32], "fixture-reviewer")
+    let approval = if let Some((api, base)) = &approval_api {
+        eventually(
+            "worker creates manual approval from verified Docker Evidence",
+            || async { !pending().await.is_empty() },
+        )
+        .await;
+        let approval = pending().await.pop().unwrap();
+        assert_eq!(approval.policy, "manual");
+        assert!(remote.lock().unwrap().writes.is_empty());
+        let decide = |digest| {
+            api.post(format!("{base}/v1/runs/{}/approvals/pr", id.into_uuid()))
+            .json(&json!({"decision":"approve", "action_sha256":hex(digest), "decided_by":"fixture-reviewer"}))
+            .send()
+        };
+        assert_eq!(
+            decide([0; 32]).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let polls = issue_polls.load(Ordering::SeqCst);
+        eventually("worker repolls after stale approval denial", || async {
+            issue_polls.load(Ordering::SeqCst) > polls
+        })
+        .await;
+        assert_eq!(
+            pending().await.pop().unwrap().action_sha256,
+            approval.action_sha256
+        );
+        {
+            let mut remote = remote.lock().unwrap();
+            assert_eq!(remote.reads, 0);
+            assert!(remote.writes.is_empty());
+            remote.tree = docker_grant["candidate"]["tree_sha"]
+                .as_str()
+                .unwrap()
+                .into();
+            remote.digest = hex(approval.action_sha256);
+        }
+        assert_eq!(
+            decide(approval.action_sha256).await.unwrap().status(),
+            StatusCode::OK
+        );
+        eventually("remote accepts PR but loses acknowledgement", || async {
+            remote.lock().unwrap().pull.is_some()
+        })
+        .await;
+        service("stop").await;
+        let reads = {
+            let remote = remote.lock().unwrap();
+            assert_eq!(
+                remote.writes,
+                [
+                    "/git/blobs",
+                    "/git/trees",
+                    "/git/commits",
+                    "/git/refs",
+                    "/pulls"
+                ]
+            );
+            remote.reads
+        };
+        assert!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM candidate_evidence_publications WHERE run_id = $1"
+            )
+            .bind(id.into_uuid())
+            .fetch_one(&pool)
             .await
-            .is_err()
-    );
-    db.approve_node(id, "pr", &approval.action_sha256, "fixture-reviewer")
-        .await
-        .unwrap();
-    fs::remove_file(&grant_path).unwrap();
-    assert!(!advance().await.unwrap());
-    write(&grant_path, &grant_bytes);
-    let mut changed = grant.clone();
-    changed["dockerReview"]["grantId"] = json!(Uuid::now_v7());
-    write(&grant_path, &serde_json::to_vec(&changed).unwrap());
-    assert!(advance().await.is_err());
-    write(&grant_path, &grant_bytes);
-    let profile_grant_path = slot.path().join("grant.json");
-    let mut wrong_profile = docker_grant.clone();
-    wrong_profile["profile"]["policySha256"] = json!(hex([0; 32]));
-    write(
-        &profile_grant_path,
-        &serde_json::to_vec(&wrong_profile).unwrap(),
-    );
-    assert!(advance().await.is_err());
-    assert!(!coordinate(false).await.status.success());
-    write(&profile_grant_path, &proposed.stdout);
-    for file in ["receipt.json", "review.png"] {
-        let path = slot.path().join(file);
-        let original = fs::read(&path).unwrap();
-        write(&path, b"changed");
-        assert!(advance().await.is_err(), "accepted changed {file}");
+            .unwrap()
+                == 0
+        );
+        remote.lock().unwrap().withhold_pull = false;
+        service("start").await;
+        await_node("pr").await;
+        assert!(remote.lock().unwrap().reads > reads);
+        approval
+    } else {
+        assert!(pending().await.is_empty());
+        assert!(advance().await.unwrap()); // request manual digest approval
+        assert_eq!(remote.lock().unwrap().reads, 0);
+        let approval = pending().await.pop().unwrap();
+        assert_eq!(approval.policy, "manual");
+        assert!(
+            db.approve_node(id, "pr", &[0; 32], "fixture-reviewer")
+                .await
+                .is_err()
+        );
+        db.approve_node(id, "pr", &approval.action_sha256, "fixture-reviewer")
+            .await
+            .unwrap();
+        fs::remove_file(&grant_path).unwrap();
+        assert!(!advance().await.unwrap());
+        write(&grant_path, &grant_bytes);
+        let mut changed = grant.clone();
+        changed["dockerReview"]["grantId"] = json!(Uuid::now_v7());
+        write(&grant_path, &serde_json::to_vec(&changed).unwrap());
+        assert!(advance().await.is_err());
+        write(&grant_path, &grant_bytes);
+        let profile_grant_path = slot.path().join("grant.json");
+        let mut wrong_profile = docker_grant.clone();
+        wrong_profile["profile"]["policySha256"] = json!(hex([0; 32]));
+        write(
+            &profile_grant_path,
+            &serde_json::to_vec(&wrong_profile).unwrap(),
+        );
+        assert!(advance().await.is_err());
         assert!(!coordinate(false).await.status.success());
-        write(&path, &original);
-    }
-    let receipt = db
-        .load_candidate_test_receipt(id, "test")
-        .await
-        .unwrap()
-        .unwrap();
-    let replace = |value: Value| {
-        sqlx::query(
+        write(&profile_grant_path, &proposed.stdout);
+        for file in ["receipt.json", "review.png"] {
+            let path = slot.path().join(file);
+            let original = fs::read(&path).unwrap();
+            write(&path, b"changed");
+            assert!(advance().await.is_err(), "accepted changed {file}");
+            assert!(!coordinate(false).await.status.success());
+            write(&path, &original);
+        }
+        let receipt = db
+            .load_candidate_test_receipt(id, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let replace = |value: Value| {
+            sqlx::query(
         "UPDATE candidate_test_receipts SET receipt = $1 WHERE run_id = $2 AND node_id = 'test'"
     ).bind(value).bind(id.into_uuid()).execute(&pool)
+        };
+        replace(json!({"kind":"isolated-docker-test-v1"}))
+            .await
+            .unwrap();
+        assert!(advance().await.is_err());
+        replace(receipt).await.unwrap();
+        {
+            let mut remote = remote.lock().unwrap();
+            assert_eq!(remote.reads, 0);
+            assert!(remote.writes.is_empty());
+            remote.tree = docker_grant["candidate"]["tree_sha"]
+                .as_str()
+                .unwrap()
+                .into();
+            remote.digest = hex(approval.action_sha256);
+        }
+        assert!(matches!(
+            advance().await,
+            Err(HarnessError::Candidate(HandoffError::Unresolved))
+        ));
+        assert_eq!(remote.lock().unwrap().writes.len(), 5);
+        assert!(advance().await.unwrap()); // only readback after lost acknowledgement
+        assert_eq!(remote.lock().unwrap().writes.len(), 5);
+        approval
     };
-    replace(json!({"kind":"isolated-docker-test-v1"}))
-        .await
-        .unwrap();
-    assert!(advance().await.is_err());
-    replace(receipt).await.unwrap();
-    {
-        let mut remote = remote.lock().unwrap();
-        assert_eq!(remote.reads, 0);
-        assert!(remote.writes.is_empty());
-        remote.tree = docker_grant["candidate"]["tree_sha"]
-            .as_str()
-            .unwrap()
-            .into();
-        remote.digest = hex(approval.action_sha256);
-    }
-    assert!(matches!(
-        advance().await,
-        Err(HarnessError::Candidate(HandoffError::Unresolved))
-    ));
-    assert_eq!(remote.lock().unwrap().writes.len(), 5);
-    assert!(advance().await.unwrap()); // only readback after lost acknowledgement
-    assert_eq!(remote.lock().unwrap().writes.len(), 5);
     let png = fs::read(slot.path().join("review.png")).unwrap();
     let image_sha = hex(Sha256::digest(&png).into());
     let published = evidence.join("published").join(hex(approval.action_sha256));
     assert_eq!(fs::read(published.join(&image_sha)).unwrap(), png);
     assert_eq!(fs::read_dir(evidence.join("intake")).unwrap().count(), 0);
-    assert!(advance().await.unwrap());
+    if deployed {
+        eventually("Run succeeds after read-only PR reconciliation", || async {
+            db.load_run(id).await.unwrap().status == RunStatus::Succeeded
+        })
+        .await;
+        let polls = issue_polls.load(Ordering::SeqCst);
+        eventually("idle worker polls again after success", || async {
+            issue_polls.load(Ordering::SeqCst) > polls
+        })
+        .await;
+        service("stop").await;
+        assert_eq!(comments.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.lock().unwrap().writes.len(), 5);
+        assert_eq!(
+            fs::metadata(&marker).unwrap().modified().unwrap(),
+            dispatch.modified().unwrap()
+        );
+        // The store keeps a lock beside the digest directory, not a second publication.
+        let mut entries = fs::read_dir(evidence.join("published"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        entries.sort();
+        let mut expected = vec![published.clone(), evidence.join("published/lock")];
+        expected.sort();
+        assert_eq!(entries, expected);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM candidate_evidence_publications")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1
+        );
+    } else {
+        assert!(advance().await.unwrap());
+    }
     assert_eq!(db.load_run(id).await.unwrap().status, RunStatus::Succeeded);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -1264,9 +1539,25 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool) {
             String::from_utf8_lossy(&output.stderr)
         );
         println!(
-            "Deployment proof: same-Run worker CLI and real OCR, visible Automation change, verified HTTPS private review, exact PR readback, and fail-closed access"
+            "Deployment proof: continuously polled GitHub issue API intake, exact manual approval over HTTPS, one PR write sequence across worker restart, same-Run OCR evidence, and fail-closed HTTPS private review"
         );
     }
     a2a_server.abort();
     github_server.abort();
+    for peer in [a2a_peer, github_peer].into_iter().flatten() {
+        peer.abort();
+    }
+}
+
+async fn eventually<F: std::future::Future<Output = bool>>(
+    stage: &str,
+    mut condition: impl FnMut() -> F,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while !condition().await {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {stage}"));
 }

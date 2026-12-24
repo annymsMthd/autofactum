@@ -96,6 +96,12 @@ impl HttpGithubApi {
         })
     }
 
+    #[cfg(feature = "docker-review-rehearsal")]
+    pub(crate) fn with_loopback_fixture(mut self, port: u16) -> Self {
+        self.base_url = format!("http://127.0.0.1:{port}");
+        self
+    }
+
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         self.client
             .request(method, format!("{}{}", self.base_url, path))

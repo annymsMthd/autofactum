@@ -11,6 +11,29 @@ case "$mode" in
     shift 2
     "${compose[@]}" run --rm -T --no-deps -e "AUTOFACUM_CANDIDATE_ROOT=$root" worker "$@"
     ;;
+  service)
+    export REHEARSAL_DATABASE=$1 REHEARSAL_CANDIDATE_ROOT=$2 REHEARSAL_A2A_PORT=$3
+    case "$4" in
+      start)
+        "${compose[@]}" up -d --no-deps --force-recreate --pull never --no-build worker >&2
+        "${compose[@]}" exec -T worker sh -s < "$(dirname "$0")/check-runtime.sh"
+        "${compose[@]}" exec -T worker sh -ec '
+          test ! -S /var/run/docker.sock
+          test ! -e /evidence
+          test -z "$(awk '\''$2 == "00000000" { print $2 }'\'' /proc/net/route)"
+        '
+        ;;
+      stop) "${compose[@]}" stop -t 2 worker >&2 ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  ingress)
+    export REHEARSAL_DATABASE=$1
+    "${compose[@]}" up -d --pull never --no-build ingress >&2
+    addr=$("${compose[@]}" port ingress 8443)
+    [[ $addr == 127.0.0.1:* ]]
+    printf '%s\n' "$addr"
+    ;;
   api)
     export REHEARSAL_DATABASE=$1
     run=$2
@@ -34,7 +57,7 @@ case "$mode" in
     python3 "$(dirname "$0")/verify-https.py" "$addr" "$run" "$digest" "$5" "$REHEARSAL_DATABASE" "${compose[@]}"
     ;;
   *)
-    echo "expected worker or api" >&2
+    echo "expected worker, service, ingress or api" >&2
     exit 2
     ;;
 esac

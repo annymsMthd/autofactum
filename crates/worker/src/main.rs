@@ -52,6 +52,12 @@ async fn main() -> anyhow::Result<()> {
         factory_floor_base_url,
         script_runner_url,
     )?;
+    #[cfg(all(unix, feature = "docker-review-rehearsal"))]
+    let harness = {
+        relay_fixture("a2a", std::env::var("REHEARSAL_A2A_PORT")?.parse()?).await?;
+        let github_port = relay_fixture("github", 0).await?;
+        harness.with_docker_review_rehearsal(&state_directory, github_port)?
+    };
     #[cfg(unix)]
     let harness = match std::env::var_os("AUTOFACUM_CANDIDATE_RUNNER_URL") {
         Some(url) => harness.with_candidate_runner(
@@ -290,4 +296,26 @@ async fn reconcile_isolated_docker(
         OfflineDockerState::Failed => anyhow::bail!("isolated Docker test failed"),
     }
     Ok(())
+}
+
+// Only the rehearsal binary listens, only on container loopback, and
+// forwards to fixed fixture sockets. No host TCP route or generic proxy.
+#[cfg(all(unix, feature = "docker-review-rehearsal"))]
+async fn relay_fixture(name: &'static str, port: u16) -> anyhow::Result<u16> {
+    use tokio::net::{TcpListener, UnixStream};
+    let path = format!("/rehearsal-peers/{name}.sock");
+    anyhow::ensure!(std::fs::exists(&path)?, "missing rehearsal peer {name}");
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let path = path.clone();
+            tokio::spawn(async move {
+                if let Ok(mut peer) = UnixStream::connect(path).await {
+                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut peer).await;
+                }
+            });
+        }
+    });
+    Ok(port)
 }

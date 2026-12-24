@@ -17,6 +17,8 @@ pub struct CredentialedGithubIssueIntake<C> {
     credentials: Arc<C>,
     repository: PgRunRepository,
     factory_floor_base_url: String,
+    #[cfg(feature = "docker-review-rehearsal")]
+    base_url: Option<u16>,
 }
 
 impl<C: GithubCredentialProvider> CredentialedGithubIssueIntake<C> {
@@ -30,7 +32,16 @@ impl<C: GithubCredentialProvider> CredentialedGithubIssueIntake<C> {
             credentials,
             repository,
             factory_floor_base_url,
+            #[cfg(feature = "docker-review-rehearsal")]
+            base_url: None,
         }
+    }
+
+    #[cfg(feature = "docker-review-rehearsal")]
+    #[doc(hidden)]
+    pub fn with_loopback_fixture(mut self, port: u16) -> Self {
+        self.base_url = Some(port);
+        self
     }
 
     async fn intake(
@@ -38,7 +49,13 @@ impl<C: GithubCredentialProvider> CredentialedGithubIssueIntake<C> {
         repository: &str,
     ) -> Result<GithubIssueIntake<HttpGithubApi>, GithubAdapterError> {
         let token = self.credentials.resolve(repository).await?;
-        let api = Arc::new(HttpGithubApi::new(token.expose().to_owned())?);
+        let api = HttpGithubApi::new(token.expose().to_owned())?;
+        #[cfg(feature = "docker-review-rehearsal")]
+        let api = match self.base_url {
+            Some(port) => api.with_loopback_fixture(port),
+            None => api,
+        };
+        let api = Arc::new(api);
         Ok(GithubIssueIntake::new(
             api,
             self.repository.clone(),

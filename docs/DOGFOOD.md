@@ -1342,21 +1342,39 @@ It creates a unique Compose project, loopback-only HTTPS and TCP PostgreSQL
 endpoints, random DB credentials and mode-0700 disposable roots. It does not use the
 default Compose stack or a host/production database. The API sees only
 the published evidence subtree through read-only binds. The worker has
-private writable mounts and no Docker socket. The API, worker CLI and HTTPS
+private writable mounts and no Docker socket. The API, continuous worker, worker CLI and HTTPS
 ingress check effective cgroup-v2 limits (1 CPU, 512 MiB RAM, zero swap, 128 tasks), read-only root,
 64 MiB restricted tmpfs, seccomp, no capabilities and no new privileges.
+
+The containerized worker starts without CLI arguments and runs its normal
+polling loop. It fetches a pinned workflow and a ready issue through the real
+GitHub HTTP clients against a simulated API, creates the Run without a SQL
+Run seed, and acknowledges that issue once. The test reads the imported Run
+over the real API, verifies no producer dispatch without its private Run
+grant, installs the grant, and waits for the worker to persist the A2A
+producer result. A2A and GitHub are fixture-only: a non-default worker build
+relays its container loopback to fixed Unix sockets in a private read-only
+bind. The worker has no default route or Docker socket.
 
 Only the trusted host coordinator can start the pinned offline Build and
 Browser containers. The deployment fixture compares the production worker
 CLI's proposal against the host coordinator's proposal and uses the
-containerized worker CLI to recheck the resulting Browser Evidence receipt
+containerized CLI to recheck the resulting Browser Evidence receipt
 with real OCR. The fixture stages an Automation-page description change
 in a throwaway Git repository and checks that English OCR sees the exact
-change in the final screenshot. It exercises the same Run with real
-scheduler logic and simulated A2A and GitHub, including stale-digest
-approval denial, changed/revoked evidence bindings, lost PR acknowledgement
-and exact PR readback. A throwaway reviewer records the correct manual
-approval in the fixture; this does not bypass or replace the real gate.
+change in the final screenshot. It asserts the worker does not fall back to
+a script runner or request PR approval before the operator's exact Docker
+grant and receipt. A fixture reviewer sends decisions to the real API over
+HTTPS: the stale digest is rejected, and no PR writes occur before the
+exact manual approval.
+
+The mock accepts one exact PR but returns a broken acknowledgement and
+withholds readback. The test stops the worker before private publication,
+then replaces its container and enables readback. The restarted worker
+reconciles without another issue acknowledgment, A2A dispatch, Docker
+attempt, or GitHub write sequence. Exactly one Run and its matching private
+evidence proceed to review. The companion same-Run test above still covers
+changed and revoked grants, profile and receipt tampering, and PNG drift.
 A disposable Nginx ingress forwards the review bearer without logging or
 caching; only HTTPS is published for the API. The verifier trusts only the
 temporary CA for its HTTPS request and confirms that the default trust store
@@ -1388,12 +1406,16 @@ navigation, ordinary requests, DOM and web storage. Only the private preview
 holds its catalog and temporary blob while unlocked.
 
 The fixture uses a synthetic App key, not a GitHub installation; the mock
-only checks the JWT shape and token request scope. It doesn't exercise the
-continuous worker, live GitHub or A2A, real reviewer identity or credential
-delivery, or production ingress and trust. The offline candidate Browser
-exercise is separate from this deployed reviewer exercise. The live #80
-canary and production checks remain activation prerequisites; the rehearsal
-does not activate any workflows. The script checks that the named project
+checks JWT shape and token request scope, not GitHub-side authentication or
+permissions. Automation settings, installation metadata and review ACLs
+are seeded in the disposable database; the rehearsal does not exercise
+installation setup, a real A2A peer, real reviewer identity or credential
+delivery, Discord/revision/merge flows, production ingress/trust, or a crash
+during candidate execution. The restart specifically covers an accepted PR
+with a lost acknowledgment, not every remote failure or multi-worker race.
+The offline candidate Browser exercise is separate from the deployed
+reviewer Browser exercise. The live #80 canary and production checks remain
+activation prerequisites; the rehearsal does not activate any workflows. The script checks that the named project
 has no remaining containers, networks, volumes or project images
 before deleting the private root. If cleanup is uncertain, inspect the named
 project and pending marker before disposing of anything.
