@@ -17,6 +17,15 @@ use human_approval_worker::{HumanApprovalTickOutcome, HumanApprovalWorker};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args_os();
+    args.next();
+    if let Some(mode) = args.next() {
+        #[cfg(unix)]
+        if mode == "--reconcile-isolated-docker" {
+            return reconcile_isolated_docker(args.collect()).await;
+        }
+        anyhow::bail!("unsupported worker arguments");
+    }
     let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL must be configured")?;
     let pool = autofactum_storage::connect_and_migrate(&database_url)
         .await
@@ -153,4 +162,63 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
+}
+
+#[cfg(unix)]
+async fn reconcile_isolated_docker(args: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
+    use autofactum_worker::offline_docker::{OfflineDockerProfile, OfflineDockerState};
+
+    let [run, slot, grant, profile] = args.as_slice() else {
+        anyhow::bail!(
+            "usage: autofactum-worker --reconcile-isolated-docker RUN_UUID ABSOLUTE_SLOT GRANT_UUID build|browser"
+        );
+    };
+    let parse_id = |value: &std::ffi::OsStr| {
+        value
+            .to_str()
+            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+            .filter(|id| !id.is_nil())
+            .context("expected a non-nil UUID")
+    };
+    let run_id = autofactum_domain::RunId::from_uuid(parse_id(run)?);
+    let grant_id = parse_id(grant)?;
+    let profile = match profile.to_str() {
+        Some("build") => OfflineDockerProfile::Build,
+        Some("browser") => OfflineDockerProfile::Browser,
+        _ => anyhow::bail!("expected explicit build or browser profile"),
+    };
+    let slot = PathBuf::from(slot);
+    let root = PathBuf::from(
+        std::env::var_os("AUTOFACUM_CANDIDATE_ROOT")
+            .context("AUTOFACUM_CANDIDATE_ROOT must be configured for offline reconciliation")?,
+    );
+    anyhow::ensure!(
+        root.is_absolute() && slot.is_absolute(),
+        "expected absolute private paths"
+    );
+    let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL must be configured")?;
+    // Only the already-provisioned database; do not start the standard worker
+    // or acquire GitHub, Discord, script-runner or Docker clients.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .context("offline worker database connection failed")?;
+    let state = autofactum_worker::reconcile_isolated_docker_run(
+        autofactum_storage::PgRunRepository::new(pool),
+        &root,
+        run_id,
+        &slot,
+        grant_id,
+        profile,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{}", error.safe_message()))?;
+    match state {
+        OfflineDockerState::AwaitingOperator => println!("awaiting operator"),
+        OfflineDockerState::Claimed => println!("operator claim pending or interrupted"),
+        OfflineDockerState::Passed => println!("isolated test node passed (offline only)"),
+        OfflineDockerState::Failed => anyhow::bail!("isolated Docker test failed"),
+    }
+    Ok(())
 }

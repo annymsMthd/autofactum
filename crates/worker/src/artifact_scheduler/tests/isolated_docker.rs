@@ -1,7 +1,10 @@
 use super::*;
 use crate::offline_docker::*;
-use offline::IsolatedDockerTest;
-use std::{io::Write, os::unix::fs::OpenOptionsExt};
+use offline::{IsolatedDockerTest, reconcile_isolated_docker_test};
+use std::{
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+};
 
 struct Trial {
     fixture: Fixture,
@@ -10,12 +13,23 @@ struct Trial {
     profile: OfflineDockerProfile,
     candidate: VerifiedCandidate,
     grant: OfflineDockerGrant,
+    source_grant: Option<PathBuf>,
 }
 
 impl Trial {
     async fn new(pool: PgPool, profile: OfflineDockerProfile) -> Self {
+        Self::prepare(pool, profile, false).await
+    }
+
+    async fn prepare(pool: PgPool, profile: OfflineDockerProfile, binary: bool) -> Self {
         let mut fixture = Fixture::new(pool).await;
         fixture.bundle.workflow.spec.nodes.retain(|n| n.id != "pr");
+        fixture
+            .bundle
+            .workflow
+            .metadata
+            .annotations
+            .insert(ISOLATED_DOCKER_ANNOTATION.into(), "v1".into());
         fixture.grant.blueprint_sha256 =
             digest_json(&serde_json::to_value(&fixture.bundle).unwrap()).unwrap();
         let source = &fixture.grant.local_repository;
@@ -44,8 +58,14 @@ impl Trial {
         git(source, &["add", "."]);
         git(source, &["commit", "-m", "pinned frontend"]);
         fixture.grant.inspected_base = git(source, &["rev-parse", "HEAD"]);
+        fixture.init_pending().await;
+        let source_grant = if binary {
+            Some(Self::provision_binary(&fixture).await)
+        } else {
+            None
+        };
         fixture
-            .init(json!({
+            .complete_fixture_producer(json!({
                 "apiVersion": "autofactum.dev/implementation-artifact/v1alpha1",
                 "repository": REPOSITORY,
                 "baseSha": fixture.grant.inspected_base,
@@ -54,15 +74,13 @@ impl Trial {
             }))
             .await;
 
-        let harness = fixture.harness();
         let run_id = fixture.grant.run_id;
         let PinnedTest {
             producer_id,
             implementation_output_sha256,
             manifest,
             ..
-        } = harness
-            .inspect_artifact_test(run_id, &fixture.grant)
+        } = inspect_artifact_test(&fixture.database, run_id, &fixture.grant)
             .await
             .unwrap();
         let prepared = prepare_candidate(
@@ -110,6 +128,7 @@ impl Trial {
             profile,
             candidate,
             grant,
+            source_grant,
         }
     }
 
@@ -130,14 +149,12 @@ impl Trial {
         config: IsolatedDockerTest<'_>,
     ) -> Result<OfflineDockerState, HarnessError> {
         // No Lightweight runner is configured for this path.
-        Harness::new(
-            self.fixture.database.clone(),
-            self.fixture.root.path(),
-            "http://factory.invalid".into(),
-            "http://127.0.0.1:1".into(),
+        reconcile_isolated_docker_test(
+            &self.fixture.database,
+            &self.fixture.grant,
+            self.fixture.staging(),
+            config,
         )
-        .unwrap()
-        .reconcile_isolated_docker_test(&self.fixture.grant, self.fixture.staging(), config)
         .await
     }
 
@@ -313,6 +330,18 @@ async fn artifact_scheduler_isolated_docker_real(pool: PgPool) {
         );
         trial.assert_pending().await;
 
+        trial.run_real_operator();
+        assert_eq!(trial.reconcile().await.unwrap(), OfflineDockerState::Passed);
+        let receipt = trial.receipt().await.unwrap();
+        assert_eq!(trial.fixture.status().await, NodeExecutionStatus::Succeeded);
+        assert_eq!(trial.reconcile().await.unwrap(), OfflineDockerState::Passed);
+        assert_eq!(trial.receipt().await.unwrap(), receipt);
+        assert_eq!(trial.fixture.requests.load(Ordering::SeqCst), 0);
+    }
+}
+
+impl Trial {
+    fn run_real_operator(&self) {
         // Act as the external operator; the scheduler has no Docker client.
         let out = Command::new("/usr/bin/python3")
             .arg(
@@ -320,11 +349,10 @@ async fn artifact_scheduler_isolated_docker_real(pool: PgPool) {
                     .join("../../scripts/run-offline-candidate-docker.py"),
             )
             .arg("--slot")
-            .arg(&trial.slot)
+            .arg(&self.slot)
             .arg("--receipt")
             .arg(
-                trial
-                    .candidate
+                self.candidate
                     .git_dir()
                     .parent()
                     .unwrap()
@@ -338,15 +366,221 @@ async fn artifact_scheduler_isolated_docker_real(pool: PgPool) {
             .unwrap();
         assert!(
             out.status.success(),
-            "{profile:?}: {}",
+            "{:?}: {}",
+            self.profile,
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(out.stdout.is_empty());
-        assert_eq!(trial.reconcile().await.unwrap(), OfflineDockerState::Passed);
+    }
+
+    async fn provision_binary(fixture: &Fixture) -> PathBuf {
+        let database = &fixture.database;
+        let id = fixture.grant.run_id;
+        let run = database.load_run(id).await.unwrap();
+        let root = fixture.root.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["grants", "scratch"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(root.join(name))
+                .unwrap();
+        }
+        database
+            .save_automation_settings(&AutomationSettingsRecord {
+                target_repository: REPOSITORY.into(),
+                workflow_repository: fixture.bundle.source.repository.clone(),
+                workflow_path: fixture.bundle.source.path.clone(),
+                workflow_ref: "fixture".into(),
+                approval_scope: None,
+            })
+            .await
+            .unwrap();
+        database
+            .save_github_app_connection(1, "fixture", &[0; 32])
+            .await
+            .unwrap();
+        database.set_github_installation(1).await.unwrap();
+        database
+            .set_github_repositories(&[REPOSITORY.into()])
+            .await
+            .unwrap();
+        let path = root.join("grants").join(format!("{}.json", id.into_uuid()));
+        let file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        serde_json::to_writer(
+            &file,
+            &json!({
+                "runId": id, "runInputSha256": hex(run.input_sha256),
+                "blueprintSha256": hex(fixture.grant.blueprint_sha256), "repository": REPOSITORY,
+                "inspectedBase": fixture.grant.inspected_base,
+                "localRepository": fixture.grant.local_repository,
+                "textPaths": ["frontend/src/docker-preflight-fixture.ts"],
+                "secretPatterns": ["FIXTURE_SECRET"]
+            }),
+        )
+        .unwrap();
+        file.sync_all().unwrap();
+        let provision = CandidateProvision::open(root).unwrap();
+        let (_, binding) = provision
+            .grant(database, &run, &fixture.bundle, false)
+            .await
+            .unwrap()
+            .unwrap();
+        database
+            .reserve_candidate_test_intake(id, "implement", &binding)
+            .await
+            .unwrap();
+        // Even with a valid private grant, the ordinary worker must not
+        // dispatch this blueprint to a Lightweight runner.
+        assert!(
+            !fixture
+                .harness()
+                .with_candidate_provision(root)
+                .unwrap()
+                .advance_run(run, &fixture.bundle)
+                .await
+                .unwrap()
+        );
+        path
+    }
+
+    async fn binary(&self, pool: &PgPool, profile: &str) -> std::process::Output {
+        use sqlx::ConnectOptions;
+        let binary = std::env::var_os("AUTOFACTUM_TEST_WORKER_BINARY").unwrap();
+        let mut command = tokio::process::Command::new(binary);
+        command
+            .env(
+                "DATABASE_URL",
+                pool.connect_options().to_url_lossy().as_str(),
+            )
+            .env("AUTOFACUM_CANDIDATE_ROOT", self.fixture.root.path())
+            .env_remove("AUTOFACUM_CANDIDATE_RUNNER_URL")
+            .env_remove("DOCKER_HOST")
+            .arg("--reconcile-isolated-docker")
+            .arg(self.fixture.grant.run_id.into_uuid().to_string())
+            .arg(&self.slot)
+            .arg(self.grant_id.to_string())
+            .arg(profile)
+            .output()
+            .await
+            .unwrap()
+    }
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+#[ignore = "requires the built normal worker binary and disposable PostgreSQL"]
+async fn artifact_scheduler_isolated_docker_binary_restart(pool: PgPool) {
+    let trial = Trial::prepare(pool.clone(), OfflineDockerProfile::Build, true).await;
+    let source_grant = trial.source_grant.as_ref().unwrap();
+    let run = trial
+        .fixture
+        .database
+        .load_run(trial.fixture.grant.run_id)
+        .await
+        .unwrap();
+    assert!(
+        !trial
+            .fixture
+            .harness()
+            .with_candidate_provision(trial.fixture.root.path())
+            .unwrap()
+            .advance_run(run, &trial.fixture.bundle)
+            .await
+            .unwrap()
+    );
+    trial.assert_pending().await;
+    assert!(!trial.binary(&pool, "build").await.status.success());
+    assert!(!trial.slot.join("request.json").exists());
+    trial.record("grant.json", &trial.grant);
+    assert!(!trial.binary(&pool, "browser").await.status.success());
+    assert!(!trial.binary(&pool, "lightweight").await.status.success());
+    assert!(!trial.slot.join("request.json").exists());
+    trial.assert_pending().await;
+
+    let first = trial.binary(&pool, "build").await;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(first.stdout, b"awaiting operator\n");
+    trial.record("claimed.json", &trial.grant);
+    let claimed = trial.binary(&pool, "build").await;
+    assert!(claimed.status.success());
+    assert_eq!(claimed.stdout, b"operator claim pending or interrupted\n");
+    trial.assert_pending().await;
+
+    trial.record("result.json", &fixture_passed_result(&trial.grant));
+    let passed = trial.binary(&pool, "build").await;
+    assert!(
+        passed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&passed.stderr)
+    );
+    assert_eq!(passed.stdout, b"isolated test node passed (offline only)\n");
+    let receipt = trial.receipt().await.unwrap();
+    assert!(trial.binary(&pool, "build").await.status.success());
+    assert_eq!(trial.receipt().await.unwrap(), receipt);
+    assert_eq!(trial.fixture.status().await, NodeExecutionStatus::Succeeded);
+    let database = &trial.fixture.database;
+    let id = trial.fixture.grant.run_id;
+    assert_eq!(
+        database.load_run(id).await.unwrap().status,
+        RunStatus::Running
+    );
+    assert!(
+        database
+            .list_waiting_pull_request_approval_gates()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Both independent grants and original evidence are necessary on restart.
+    fs::rename(source_grant, source_grant.with_extension("revoked")).unwrap();
+    assert!(!trial.binary(&pool, "build").await.status.success());
+    fs::rename(source_grant.with_extension("revoked"), source_grant).unwrap();
+    fs::remove_file(trial.slot.join("grant.json")).unwrap();
+    assert!(!trial.binary(&pool, "build").await.status.success());
+    assert_eq!(trial.receipt().await.unwrap(), receipt);
+    assert_eq!(trial.fixture.requests.load(Ordering::SeqCst), 0);
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+#[ignore = "requires the built worker, disposable PostgreSQL, and pinned Docker/Node/cache fixtures"]
+async fn artifact_scheduler_isolated_docker_binary_real(pool: PgPool) {
+    for (profile, arg) in [
+        (OfflineDockerProfile::Build, "build"),
+        (OfflineDockerProfile::Browser, "browser"),
+    ] {
+        let trial = Trial::prepare(pool.clone(), profile, true).await;
+        trial.record("grant.json", &trial.grant);
+        let first = trial.binary(&pool, arg).await;
+        assert!(
+            first.status.success(),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert_eq!(first.stdout, b"awaiting operator\n");
+        trial.assert_pending().await;
+
+        trial.run_real_operator();
+        let passed = trial.binary(&pool, arg).await;
+        assert!(
+            passed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&passed.stderr)
+        );
+        assert_eq!(passed.stdout, b"isolated test node passed (offline only)\n");
         let receipt = trial.receipt().await.unwrap();
-        assert_eq!(trial.fixture.status().await, NodeExecutionStatus::Succeeded);
-        assert_eq!(trial.reconcile().await.unwrap(), OfflineDockerState::Passed);
+        assert!(trial.binary(&pool, arg).await.status.success());
         assert_eq!(trial.receipt().await.unwrap(), receipt);
+        assert_eq!(trial.fixture.status().await, NodeExecutionStatus::Succeeded);
         assert_eq!(trial.fixture.requests.load(Ordering::SeqCst), 0);
     }
 }

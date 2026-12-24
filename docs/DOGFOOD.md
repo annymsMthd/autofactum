@@ -1034,8 +1034,9 @@ recover an exact attempt using a freshly staged or retrieved
 `VerifiedCandidate`. It is intentionally not registered with live Harness
 intake, workflow dispatch, or PR publication. It cannot return a Factory
 `CandidateTestReceipt`; the existing Lightweight runner and approval gates
-are unchanged. Build and Browser are separate, explicit **offline adapter**
-profiles and remain denied by production admission. Browser includes its own
+are unchanged. The one-shot worker command below is the only binary entry
+point for this handoff. Build and Browser are separate, explicit **offline
+adapter** profiles and remain denied by production admission. Browser includes its own
 fresh Build and does not reuse a previous Build receipt.
 
 1. As a trusted offline caller, select the profile, a fresh non-nil UUID,
@@ -1051,8 +1052,9 @@ fresh Build and does not reuse a previous Build receipt.
    UUID. The offline scheduler and operator are trusted local processes of
    the same account. They use a persistent local filesystem with atomic
    no-clobber writes and directory fsync; candidates and producers must have
-   no access to the spool or staging directories. Do not expose either by a
-   worker or runner mount. The scheduler calls
+   no access to the spool or staging directories. Expose them only to the
+   trusted offline reconciler and operator, not to the normal worker service,
+   candidate runner or producers. The scheduler calls
    `OfflineDockerScheduler::open(slot)?.reconcile(&candidate, task)`. This
    publishes only a bounded `request.json`, with no executable, host paths
    or user-supplied limits.
@@ -1101,16 +1103,32 @@ AUTOFACTUM_PREFLIGHT_NODE="$d" AUTOFACTUM_PREFLIGHT_CACHE=/path/to/local/content
   cargo test --locked -p autofactum-worker --lib offline_scheduler_real_docker -- --ignored --nocapture
 ```
 
-#### Durable scheduler completion in a disposable test database
+#### Durable scheduler completion with the normal worker binary (offline only)
 
-The worker library's Rust test build also connects this handoff to the real
-candidate scheduler and PostgreSQL test-node transaction. This path requires
-explicit test configuration (private slot, grant UUID, and Build **or**
-Browser profile), a matching operator grant, and a pinned producer/test-only
-workflow. It is not linked into the worker binary. There is no environment
-toggle, worker Docker client, production admission, fallback, or downstream
-PR/approval path. The pinned frontend suite is run by the operator adapter;
-the workflow script is not executed.
+The normal executable has a one-shot operator mode, disabled unless the CLI
+flag is explicitly supplied. Run it only in an isolated environment against an
+already-migrated disposable PostgreSQL database, **not** the live Factory
+database. Do not give this process a Docker socket, runner token, GitHub or
+Discord credentials, or mount its private paths into the usual services:
+
+```sh
+AUTOFACUM_CANDIDATE_ROOT=/absolute/private/candidate-root \
+  autofactum-worker --reconcile-isolated-docker RUN_UUID /absolute/private/slot GRANT_UUID build
+```
+
+Use exactly one Run and slot per invocation, with explicit `build` or
+`browser`. The pinned blueprint must declare both
+`autofactum.dev/candidate-test: <test-node>` and
+`autofactum.dev/isolated-docker-test: "v1"` and contain only the producer and
+its direct read-only test. The marker does not confer authority: the normal
+worker skips the marked blueprint, and the one-shot mode requires a Running
+Run with an already-succeeded producer, its exact durable producer intake
+binding, the existing private candidate grant under `grants/<RUN_UUID>.json`
+and repository allowlist, and the exact operator `grant.json` in the slot.
+Use the disposable test fixtures below to prepare this state. This mode does
+not import Runs, run the producer or workflow script, migrate the database,
+offer an alternative runner, transition the Run to success, or open review,
+publication or approval. Image grants are rejected.
 
 The scheduler stages the exact authorized candidate and reserves the
 database intake binding before publishing the private handoff request.
@@ -1134,9 +1152,12 @@ operator test. Verify the full normalized tar digest, including directory
 modes; matching the Node and npm binaries alone is not enough:
 
 ```sh
+cargo build --locked --offline -p autofactum-worker
 cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler
+export AUTOFACTUM_TEST_WORKER_BINARY="$PWD/target/debug/autofactum-worker"
+cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_isolated_docker_binary_restart -- --ignored --nocapture
 AUTOFACTUM_PREFLIGHT_NODE="$d" AUTOFACTUM_PREFLIGHT_CACHE=/path/to/local/content-v2-parent \
-  cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_isolated_docker_real -- --ignored --nocapture
+  cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_isolated_docker_binary_real -- --ignored --nocapture
 ```
 
 This proves test-node completion for isolated synthetic Build and Browser

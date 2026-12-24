@@ -1,6 +1,5 @@
 //! Opt-in scheduler intake and digest-gated exact publication.
-#[cfg(test)]
-mod offline;
+pub(crate) mod offline;
 mod publication;
 pub(super) use publication::candidate_pr_node;
 
@@ -145,7 +144,7 @@ impl<A, C> Harness<A, C> {
             resolved,
             request_sha256,
             run,
-        } = self.inspect_artifact_test(run_id, grant).await?;
+        } = inspect_artifact_test(&self.repository, run_id, grant).await?;
         let (_, test) = route(&bundle)?.ok_or(HarnessError::ArtifactIntakeDenied)?;
         let runner_identity = self.runner.candidate_identity(&grant.profile).await?;
         let runtime_sha256 = parse_digest(&runner_identity.runtime_sha256)?;
@@ -290,86 +289,83 @@ struct PinnedTest {
     run: autofactum_storage::RunRecord,
 }
 
-impl<A, C> Harness<A, C> {
-    async fn inspect_artifact_test(
-        &self,
-        run_id: RunId,
-        grant: &ArtifactTestGrant,
-    ) -> Result<PinnedTest, HarnessError> {
-        let run = self.repository.load_run(run_id).await?;
-        let pinned = self
-            .repository
-            .load_blueprint_version(run.blueprint_version_id)
-            .await?;
-        if run_id != grant.run_id
-            || run.status != RunStatus::Running
-            || run.input["repository"].as_str() != Some(grant.repository.as_str())
-            || digest_json(&run.input)? != run.input_sha256
-            || pinned.content_sha256 != grant.blueprint_sha256
-            || digest_json(&pinned.definition)? != pinned.content_sha256
-            || !grant.guard.allows_repository(&grant.repository)
-        {
-            return Err(HarnessError::ArtifactIntakeDenied);
-        }
-        let bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
-        bundle.validate()?;
-        let Some((implementation, test)) = route(&bundle)? else {
-            return Err(HarnessError::ArtifactIntakeDenied);
-        };
-        let executions = self.repository.load_node_executions(run_id).await?;
-        let execution = |id: &str| {
-            executions
-                .iter()
-                .find(|record| record.node_id == id)
-                .ok_or(HarnessError::ArtifactIntakeDenied)
-        };
-        let producer = execution(&implementation.id)?;
-        let tested = execution(&test.id)?;
-        if !matches!(
-            tested.status,
-            NodeExecutionStatus::Pending | NodeExecutionStatus::Succeeded
-        ) || producer.status != NodeExecutionStatus::Succeeded
-            || producer.output_schema_sha256 != Some(bundle.output_schema_digest(implementation)?)
-        {
-            return Err(HarnessError::ArtifactIntakeDenied);
-        }
-        if grant.evidence.is_some() && candidate_pr_node(&bundle, test).is_none() {
-            return Err(HarnessError::ArtifactIntakeDenied);
-        }
-        let output = producer
-            .output
-            .as_ref()
-            .ok_or(HarnessError::ArtifactIntakeDenied)?;
-        bundle.validate_output(implementation, output)?;
-        let manifest = decode_manifest(output)?;
-        let implementation_output_sha256 = digest_json(output)?;
-        let schema = bundle.output_schema_digest(test)?;
-        let outputs = executions
-            .iter()
-            .filter(|record| {
-                record.status == NodeExecutionStatus::Succeeded && record.node_id != test.id
-            })
-            .filter_map(|record| Some((record.node_id.clone(), record.output.clone()?)))
-            .collect();
-        let resolved = bundle.resolve_with(test, &run.input, &outputs)?;
-        let request_sha256 = digest_json(&serde_json::to_value(ScriptRequest::from_node(
-            test, &bundle, &resolved,
-        )?)?)?;
-
-        let producer_id = implementation.id.clone();
-        let tested = tested.clone();
-        Ok(PinnedTest {
-            bundle,
-            tested,
-            manifest,
-            producer_id,
-            implementation_output_sha256,
-            schema,
-            resolved,
-            request_sha256,
-            run,
-        })
+async fn inspect_artifact_test(
+    repository: &PgRunRepository,
+    run_id: RunId,
+    grant: &ArtifactTestGrant,
+) -> Result<PinnedTest, HarnessError> {
+    let run = repository.load_run(run_id).await?;
+    let pinned = repository
+        .load_blueprint_version(run.blueprint_version_id)
+        .await?;
+    if run_id != grant.run_id
+        || run.status != RunStatus::Running
+        || run.input["repository"].as_str() != Some(grant.repository.as_str())
+        || digest_json(&run.input)? != run.input_sha256
+        || pinned.content_sha256 != grant.blueprint_sha256
+        || digest_json(&pinned.definition)? != pinned.content_sha256
+        || !grant.guard.allows_repository(&grant.repository)
+    {
+        return Err(HarnessError::ArtifactIntakeDenied);
     }
+    let bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
+    bundle.validate()?;
+    let Some((implementation, test)) = route(&bundle)? else {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    };
+    let executions = repository.load_node_executions(run_id).await?;
+    let execution = |id: &str| {
+        executions
+            .iter()
+            .find(|record| record.node_id == id)
+            .ok_or(HarnessError::ArtifactIntakeDenied)
+    };
+    let producer = execution(&implementation.id)?;
+    let tested = execution(&test.id)?;
+    if !matches!(
+        tested.status,
+        NodeExecutionStatus::Pending | NodeExecutionStatus::Succeeded
+    ) || producer.status != NodeExecutionStatus::Succeeded
+        || producer.output_schema_sha256 != Some(bundle.output_schema_digest(implementation)?)
+    {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    if grant.evidence.is_some() && candidate_pr_node(&bundle, test).is_none() {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    let output = producer
+        .output
+        .as_ref()
+        .ok_or(HarnessError::ArtifactIntakeDenied)?;
+    bundle.validate_output(implementation, output)?;
+    let manifest = decode_manifest(output)?;
+    let implementation_output_sha256 = digest_json(output)?;
+    let schema = bundle.output_schema_digest(test)?;
+    let outputs = executions
+        .iter()
+        .filter(|record| {
+            record.status == NodeExecutionStatus::Succeeded && record.node_id != test.id
+        })
+        .filter_map(|record| Some((record.node_id.clone(), record.output.clone()?)))
+        .collect();
+    let resolved = bundle.resolve_with(test, &run.input, &outputs)?;
+    let request_sha256 = digest_json(&serde_json::to_value(ScriptRequest::from_node(
+        test, &bundle, &resolved,
+    )?)?)?;
+
+    let producer_id = implementation.id.clone();
+    let tested = tested.clone();
+    Ok(PinnedTest {
+        bundle,
+        tested,
+        manifest,
+        producer_id,
+        implementation_output_sha256,
+        schema,
+        resolved,
+        request_sha256,
+        run,
+    })
 }
 
 async fn prepare_candidate(
@@ -705,6 +701,10 @@ spec:
 
         async fn init(&self, output: Value) {
             self.init_pending().await;
+            self.complete_fixture_producer(output).await;
+        }
+
+        async fn complete_fixture_producer(&self, output: Value) {
             self.database
                 .claim_node(self.grant.run_id, "implement")
                 .await

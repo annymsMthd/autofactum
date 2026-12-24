@@ -9,6 +9,8 @@ pub use candidate_execution::LocalCandidateTest;
 #[cfg(unix)]
 pub mod offline_docker;
 #[cfg(unix)]
+pub use artifact_scheduler::offline::reconcile_isolated_docker_run;
+#[cfg(unix)]
 pub mod review_evidence;
 
 use std::{
@@ -38,12 +40,23 @@ use uuid::Uuid;
 
 const CANDIDATE_TEST_ANNOTATION: &str = "autofactum.dev/candidate-test";
 
-pub fn candidate_workflow(bundle: &WorkflowBundle) -> bool {
+const ISOLATED_DOCKER_ANNOTATION: &str = "autofactum.dev/isolated-docker-test";
+
+fn isolated_docker_workflow(bundle: &WorkflowBundle) -> bool {
     bundle
         .workflow
         .metadata
         .annotations
-        .contains_key(CANDIDATE_TEST_ANNOTATION)
+        .contains_key(ISOLATED_DOCKER_ANNOTATION)
+}
+
+pub fn candidate_workflow(bundle: &WorkflowBundle) -> bool {
+    isolated_docker_workflow(bundle)
+        || bundle
+            .workflow
+            .metadata
+            .annotations
+            .contains_key(CANDIDATE_TEST_ANNOTATION)
 }
 
 pub struct Harness<A, C> {
@@ -263,6 +276,11 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         mut run: autofactum_storage::RunRecord,
         bundle: &WorkflowBundle,
     ) -> Result<bool, HarnessError> {
+        // Offline-only blueprints must never enter normal dispatch, even
+        // before the private operator has reserved the SQL intake.
+        if isolated_docker_workflow(bundle) {
+            return Ok(false);
+        }
         #[cfg(unix)]
         let artifact_route = artifact_scheduler::route(bundle)?;
         #[cfg(not(unix))]

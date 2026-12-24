@@ -269,7 +269,6 @@ impl OfflineDockerScheduler {
             .map(|(state, _)| state)
     }
 
-    #[cfg(test)]
     pub(crate) fn check_grant(
         &self,
         grant: &OfflineDockerGrant,
@@ -277,7 +276,6 @@ impl OfflineDockerScheduler {
         self.check("grant.json", grant)
     }
 
-    #[cfg(test)]
     pub(crate) fn reconcile_test(
         &self,
         candidate: &VerifiedCandidate,
