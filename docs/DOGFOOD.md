@@ -952,15 +952,6 @@ including on verification or consumer failure. Treat the operator's private
 scratch and same-UID processes as trusted; Unix read-only mode is not a
 defense against the owner changing files.
 
-A future authorized Browser probe must take only that scope's verified
-`dist` as a read-only non-recursive mount, with the bound manifest verified
-against the mount before serving it on sandbox-local loopback. It must use a
-pinned Chromium with its renderer sandbox intact, assert a rendered UI
-interaction, stop all descendants, and remove the Browser container before
-leaving the scope. Do not substitute a mutable host path, a different build
-or an HTTP-only smoke test. Build and Browser remain unavailable as Factory
-profiles, the live #80 canary is still outstanding, and intake stays off.
-
 Local result: all six offline Build steps passed in 18.9 s attach time
 (572,313,600 bytes peak memory, 47 peak tasks, 186 throttled periods, zero
 OOM events). The handoff verified 3 files / 295,537 bytes, manifest
@@ -969,6 +960,66 @@ and confirmed container and snapshot cleanup. A separate disposable
 readiness probe under the same image and controls received `EPERM` creating
 user/PID/network namespaces, consistent with the earlier Chromium "No
 usable sandbox" diagnostic. No Chromium interaction was attempted in this
-run. Use an already-provisioned, approved disposable Linux runner where
-Chromium can start its renderer sandbox while the required isolation stays
-intact; do not relax controls or use `--no-sandbox` on this host.
+run. The rendered trial below adds the actual Browser consumer; neither trial enables
+a Factory profile.
+
+#### Opt-in rendered Browser trial
+
+On an already-provisioned, approved disposable **Linux amd64** runner, use
+the same trusted Node 24 copy and npm cache as above:
+
+```sh
+python3 scripts/test-preflight-build.py
+python3 scripts/preflight-build.py "$d" --cache-seed /path/to/local/content-v2-parent --render-browser
+```
+
+This requires the exact Build image and the exact locally preloaded
+Playwright v1.58.2 Noble image ID
+`sha256:35524db2ea7f14c0c4a6a5639fb8b6996144e873b1b9ac0ccbba3577c382a40d`.
+The ID pins the image's full Chromium and Node binaries; tags are not used
+and the probe cannot pull. No Playwright npm package, browser download,
+backend service, or live credentials are needed. The runner needs the
+existing local Docker Unix socket, non-root operator access, cgroup v2
+(CPU, memory, swap, PID and peak telemetry), private IPC/PID/cgroup and
+network namespaces, and Docker support for non-recursive read-only binds.
+The **existing approved** kernel, Docker default seccomp policy and any
+LSM must allow the unprivileged user/PID/network namespace precheck and
+Chromium's nested renderer sandbox with seccomp still active, no new
+privileges, and no capabilities. A stock Docker policy or a host LSM may
+deny this. Do not change either on an unsuitable runner, run as root, or
+add privileged flags, capability exceptions, or `--no-sandbox`.
+
+Browser starts only after Build passes and its container is confirmed
+removed. It receives only the one-use read-only `dist` bind (no source,
+cache, tool or daemon-socket mounts). Before serving, it verifies the exact
+Build manifest and complete mounted file set and serves verified bytes
+from memory on sandbox-local IPv4 loopback. The test requires Chromium's
+own `chrome://sandbox` report to show PID namespaces and Seccomp-BPF
+sandboxing. From a rendered Operations page it hit-tests and clicks
+Automation with Chromium input, then requires the same-document route
+change, Automation heading and active navigation state. The fixed
+loopback API fixtures are not a live backend test. Chromium is controlled
+via an inherited pipe, not a listening debugging port.
+
+The **trial envelope**, not an approved Browser profile, is 2 CPU, 1 GiB
+RAM, zero swap, 192 tasks, 2 TiB per-process virtual address space, 1,024
+open files, 64 MiB per file, no core files, 256 MiB work tmpfs and 128 MiB
+shared memory. One operator lock covers both stages. The Browser deadline
+is 60 s plus 5 s kill grace inside, with a 72 s attach cap and 4 KiB attach
+output cap. The probe requires clean exit, no OOM, confirmed descendant
+termination and removal of both containers and the disposable snapshot.
+It reports bounded peaks, Chromium version and probe/image/manifest
+identities only on success. For interrupted or uncertain cleanup, use the
+Build pending-marker procedure above; both stages use the same locked name.
+
+**Local result for this harness:** the offline suite and handoff reached the
+Browser precheck, which rejected nested user/PID/network namespace
+creation. The command exited 1 before Chromium launch; the disposable
+container, pending marker and private scratch were confirmed absent.
+Daemon-free fixtures cover successful receipt parsing (synthetic marker
+only), missing isolation and attestation, timeout, OOM, artifact drift and
+unconfirmed cleanup. They do not establish a rendered pass. Repeat the
+combined command on the approved runner and retain its successful bounded
+summary before claiming rendered evidence. The live #80 canary and
+reviewed live proof are separate and still outstanding. Build and Browser
+remain denied, Lightweight is unchanged, and intake stays off.

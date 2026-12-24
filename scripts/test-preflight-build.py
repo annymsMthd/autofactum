@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 M = runpy.run_path(str(Path(__file__).with_name("preflight-build.py")))
 POLICY = M["policy"]()
-SCRIPT = M["PROBE"].read_text()
+SCRIPT = M["probe_script"](False)
 IDENT = "a" * 64
 INPUTS = {path: Path("/tmp/fixture" + path) for path in ("/tool", "/source", "/cache")}
 
@@ -233,6 +233,86 @@ limits
                     with self.assertRaises((M["Denied"], RuntimeError, OSError)):
                         consume()
                 self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_browser_consumes_exact_snapshot_and_requires_readiness_and_cleanup(self):
+        browser = M["BROWSER_TRIAL"]
+        files = {"assets/main.js": b"script", "index.html": b"<html>"}
+        manifest = M["artifact_manifest"](files, POLICY, {}, "probe")
+        rendered = b"memory_peak=100000000 pids_peak=42\nChrome/145.0.0.0\nbrowser-rendered-v1\n"
+        for case in ("ok", "namespace", "missing_attestation", "attach_error", "oom", "drift", "leftover",
+                     "wrong_network"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pending = root / "pending"
+                calls = []
+
+                def consume():
+                    with M["browser_input"](root, files, manifest) as (dist, sha):
+                        inputs = {"/dist": dist}
+
+                        def docker(verb, *args, **kwargs):
+                            calls.append(verb)
+                            if verb == "ps":
+                                return b"leftover" if case == "leftover" and "rm" in calls else b""
+                            if verb == "create":
+                                nonlocal create
+                                create = args
+                                self.assertIn(f"BUILD_MANIFEST_SHA256={sha}", args)
+                                self.assertIn("BUILD_MANIFEST=" + manifest.decode(), args)
+                                self.assertEqual([arg for arg in args if arg.startswith("type=bind,")],
+                                    [f"type=bind,source={dist},target=/dist,readonly,bind-recursive=disabled"])
+                                self.assertNotIn("--no-sandbox", " ".join(args))
+                                self.assertIn("--remote-debugging-pipe", " ".join(args))
+                                return IDENT.encode()
+                            if verb == "inspect":
+                                controls = M["expected"](browser, inputs)
+                                if case == "wrong_network":
+                                    controls["NetworkMode"] = "bridge"
+                                started = "start" in calls
+                                return json.dumps([{
+                                    "Id": IDENT, "Image": browser["image_id"],
+                                    "HostConfig": controls,
+                                    "Config": {"User": browser["user"], "Entrypoint": ["/usr/bin/env"],
+                                               "Cmd": create[create.index(browser["image_id"]) + 1:]},
+                                    "Mounts": [{"Destination": "/dist", "Source": str(dist), "Type": "bind",
+                                                "RW": False, "Propagation": "rprivate"}],
+                                    "State": {"Status": "exited" if started else "created",
+                                              "ExitCode": 0, "OOMKilled": case == "oom", "Pid": 0},
+                                }]).encode()
+                            if verb == "start":
+                                self.assertEqual(kwargs, {"seconds": 72, "limit": 4096})
+                                if case == "namespace":
+                                    return b"browser-namespace-unavailable\n"
+                                if case == "attach_error":
+                                    raise M["Denied"]("command timed out")
+                                if case == "missing_attestation":
+                                    return rendered.removesuffix(b"browser-rendered-v1\n")
+                                if case == "drift":
+                                    (dist / "index.html").chmod(0o644)
+                                return rendered
+                            if verb == "rm":
+                                self.assertEqual(args, ("--force", IDENT))
+                                self.assertTrue(dist.is_dir())
+                                return b""
+                            self.fail(f"unexpected docker verb {verb}")
+
+                        create = ()
+                        result = M["run_browser"](docker, "fixture", pending, dist, manifest)
+                        self.assertEqual(result[:3], (100000000, 42, "Chrome/145.0.0.0"))
+
+                if case == "ok":
+                    consume()
+                else:
+                    with self.assertRaisesRegex(M["Denied"], {
+                        "namespace": "readiness rejected", "attach_error": "timed out",
+                        "missing_attestation": "rendered Browser probe failed", "oom": "unclean probe exit",
+                        "drift": "artifact file metadata drift", "leftover": "cleanup unconfirmed",
+                        "wrong_network": "NetworkMode",
+                    }[case]):
+                        consume()
+                self.assertEqual("start" in calls, case != "wrong_network")
+                self.assertEqual(calls.count("rm"), 1)
+                self.assertEqual(list(root.iterdir()), [pending] if case == "leftover" else [])
 
     def test_frontend_trial_requires_metrics_and_confirmed_cleanup(self):
         script = M["probe_script"](True)

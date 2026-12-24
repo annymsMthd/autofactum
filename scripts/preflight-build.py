@@ -20,6 +20,9 @@ import time
 
 HERE = Path(__file__).resolve().parent
 POLICY = HERE.parent / "crates/script-runner/src/build-profile-v1.json"
+CONTROLS = HERE / "preflight-container-controls.sh"
+BROWSER = HERE / "preflight-browser-probe.sh"
+BROWSER_DRIVER = HERE / "preflight-browser.mjs"
 PROBE = HERE / "preflight-build-probe.sh"
 SUITE = HERE / "preflight-build-suite.sh"
 TRIAL_COMMIT = "363cf792425939954cd24e9c0a50b1823045a430"
@@ -91,13 +94,18 @@ def policy():
     return json.loads(raw)
 
 
-def settings(p):
+def control_env(p):
     return {
         "CPU_MAX": f"{p['cpu_quota_us']} {p['cpu_period_us']}",
         "MEMORY": p["memory_bytes"], "SWAP": p["swap_bytes"], "PIDS": p["pids"],
         "AS_KIB": p["address_space_bytes"] // 1024, "FSIZE_KIB": p["file_size_bytes"] // 1024,
         "NOFILE": p["open_files"], "RUN_AS": p["user"],
         "WORK_KIB": p["work_tmpfs_bytes"] // 1024, "SHM_KIB": p["shm_bytes"] // 1024,
+    }
+
+
+def settings(p):
+    return control_env(p) | {
         "NODE_HASH": p["node_binary_sha256"], "NPM_HASH": p["npm_cli_sha256"],
         "DIST_HASH": p["node_distribution_tar_sha256"],
         "NODE_VERSION": p["node"], "NPM_VERSION": p["npm"],
@@ -185,7 +193,7 @@ def archive_digest(path):
 
 
 def probe_script(suite):
-    return (SUITE.read_text() + "\n" if suite else "") + PROBE.read_text()
+    return (SUITE.read_text() + "\n" if suite else "") + CONTROLS.read_text() + PROBE.read_text()
 
 
 def expected(p, inputs):
@@ -212,7 +220,7 @@ def expected(p, inputs):
     }
 
 
-def create_args(p, name, inputs, script, trial=None):
+def create_args(p, name, inputs, script, trial=None, *, base_env=None):
     e = expected(p, inputs)
     args = ["create", "--name", name, "--pull", "never", "--network", e["NetworkMode"],
             "--restart", "no", "--ipc", e["IpcMode"], "--cgroupns", e["CgroupnsMode"], "--read-only",
@@ -230,7 +238,7 @@ def create_args(p, name, inputs, script, trial=None):
     for u in e["Ulimits"]:
         args += ["--ulimit", f"{u['Name']}={u['Soft']}:{u['Hard']}"]
     return args + [p["image_id"], "-i", "PATH=/usr/bin:/bin"] + [
-        f"{k}={v}" for k, v in (settings(p) | (trial or {})).items()
+        f"{k}={v}" for k, v in ((settings(p) if base_env is None else base_env) | (trial or {})).items()
     ] + ["/usr/bin/timeout", "-k", str(p["inner_kill_grace_seconds"]),
          str(p["inner_deadline_seconds"]), "/bin/bash", "-c", script]
 
@@ -376,53 +384,105 @@ def browser_input(scratch, files, manifest):
             verify_browser_input(root, manifest)
 
 
-def run_probe(docker, name, pending, inspect_inputs, script, p, trial=None):
+def run_disposable(docker, name, pending, inputs, p, args, check_pins):
     require(not pending.exists(), "previous cleanup unconfirmed; inspect disposable container first")
     # Name is deterministic under an exclusive lock. Never remove a pre-existing
     # container or an unknown create result; quarantine uncertain setup instead.
     require(not docker("ps", "-aq", "--no-trunc", "--filter", f"name=^/{name}$").strip(),
             "pre-existing disposable container")
-    args = create_args(p, name, inspect_inputs, script, trial)
     pending.touch(mode=0o600, exist_ok=False)
-    export = trial is not None and "ARTIFACT_BYTES" in trial
     ident = docker(*args).decode("ascii").strip()
     require(re.fullmatch("[a-f0-9]{64}", ident), "unconfirmed create")
     try:
         pending.write_text(ident + "\n")
         def inspect():
             info, = json.loads(docker("inspect", "--type", "container", ident))
-            verify_container(info, p, ident, inspect_inputs, args)
+            verify_container(info, p, ident, inputs, args)
             return info["State"]
 
         require(inspect().get("Status") == "created", "container already started")
-        require(policy() == p and probe_script(trial is not None) == script, "policy/probe drift")
+        check_pins()
         started = time.monotonic()
         output = docker("start", "--attach", ident, seconds=p["outer_deadline_seconds"],
                         limit=p["trial_capture_limit_bytes"])
         elapsed = time.monotonic() - started
-        files, output = decode_dist(output) if export else (None, output)
-        match = re.fullmatch(rb"memory_peak=([1-9][0-9]*) pids_peak=([1-9][0-9]*) "
-                             rb"cpu_throttled=([0-9]+)\n" + MARKER, output) if trial else None
-        if trial:
-            require(match is not None, "effective frontend suite failed")
-            mem, tasks, _ = map(int, match.groups())
-            require(mem <= p["memory_bytes"] and tasks <= p["pids"], "inconsistent resource peaks")
-        else:
-            require(output == MARKER, "effective probe failed")
         state = inspect()
         require(state.get("Status") == "exited" and state.get("ExitCode") == 0
                 and state.get("OOMKilled") is False and state.get("Pid") == 0, "unclean probe exit")
-        require(policy() == p and probe_script(trial is not None) == script, "policy/probe drift")
+        check_pins()
     finally:
         docker("rm", "--force", ident, seconds=p["outer_kill_grace_seconds"])
         require(not docker("ps", "-aq", "--no-trunc", "--filter", f"id={ident}").strip()
                 and not docker("ps", "-aq", "--no-trunc", "--filter", f"name=^/{name}$").strip(),
                 "cleanup unconfirmed")
         pending.unlink()
+    return output, elapsed
+
+
+def run_probe(docker, name, pending, inputs, script, p, trial=None):
+    def check_pins():
+        require(policy() == p and probe_script(trial is not None) == script, "policy/probe drift")
+
+    args = create_args(p, name, inputs, script, trial)
+    output, elapsed = run_disposable(docker, name, pending, inputs, p, args, check_pins)
+    export = trial is not None and "ARTIFACT_BYTES" in trial
+    files, output = decode_dist(output) if export else (None, output)
+    match = re.fullmatch(rb"memory_peak=([1-9][0-9]*) pids_peak=([1-9][0-9]*) "
+                         rb"cpu_throttled=([0-9]+)\n" + MARKER, output) if trial else None
+    if trial:
+        require(match is not None, "effective frontend suite failed")
+        mem, tasks, _ = map(int, match.groups())
+        require(mem <= p["memory_bytes"] and tasks <= p["pids"], "inconsistent resource peaks")
+    else:
+        require(output == MARKER, "effective probe failed")
     if trial:
         metrics = (*map(int, match.groups()), elapsed)
         return (metrics, files) if export else metrics
     return None
+
+
+# Trial envelope only: not a measured/versioned Factory profile or a grant.
+BROWSER_TRIAL = {
+    "image_id": "sha256:35524db2ea7f14c0c4a6a5639fb8b6996144e873b1b9ac0ccbba3577c382a40d",
+    "user": "1000:1000", "cpu_quota_us": 200000, "cpu_period_us": 100000,
+    "memory_bytes": 1024**3, "swap_bytes": 0, "pids": 192,
+    "address_space_bytes": 2 * 1024**4, "file_size_bytes": 64 * 1024**2,
+    "open_files": 1024, "core_bytes": 0,
+    "work_tmpfs_bytes": 256 * 1024**2, "shm_bytes": 128 * 1024**2,
+    "inner_deadline_seconds": 60, "inner_kill_grace_seconds": 5,
+    "outer_deadline_seconds": 72, "outer_kill_grace_seconds": 10,
+    "trial_capture_limit_bytes": 4096,
+}
+
+
+def browser_probe_script():
+    return CONTROLS.read_text() + BROWSER.read_text()
+
+
+def run_browser(docker, name, pending, dist, manifest):
+    p = BROWSER_TRIAL
+    script, driver = browser_probe_script(), BROWSER_DRIVER.read_text()
+    inputs = {"/dist": dist}
+
+    def check_pins():
+        require(browser_probe_script() == script and BROWSER_DRIVER.read_text() == driver,
+                "Browser probe drift")
+        verify_browser_input(dist.parent, manifest)
+
+    env = control_env(p) | {"BUILD_MANIFEST": manifest.decode("ascii"),
+                            "BUILD_MANIFEST_SHA256": digest(manifest), "BROWSER_DRIVER": driver}
+    args = create_args(p, name, inputs, script, base_env=env)
+    output, elapsed = run_disposable(docker, name, pending, inputs, p, args, check_pins)
+    require(output != b"browser-namespace-unavailable\n",
+            "Browser readiness rejected: nested user/PID/network namespace check failed")
+    match = re.fullmatch(rb"memory_peak=([1-9][0-9]*) pids_peak=([1-9][0-9]*)\n"
+                         rb"((?:Headless)?Chrome/[0-9]+(?:[.][0-9]+){3})\n"
+                         rb"browser-rendered-v1\n", output)
+    require(match is not None, "rendered Browser probe failed")
+    mem, tasks = map(int, match.group(1, 2))
+    require(mem <= p["memory_bytes"] and tasks <= p["pids"], "inconsistent Browser peaks")
+    identity = digest(canonical_json({"trial": p, "shell": script, "driver": driver}).encode())
+    return mem, tasks, match[3].decode("ascii"), elapsed, identity
 
 
 def acquire_lock(lock):
@@ -440,6 +500,8 @@ def main():
                         help="run the pinned frontend suite using this local content-v2 parent")
     parser.add_argument("--verify-browser-artifact", action="store_true",
                         help="verify the exact Build v1 dist handoff; do not launch a browser")
+    parser.add_argument("--render-browser", action="store_true",
+                        help="opt in to disposable Chromium against the verified Build v1 handoff")
     parser.add_argument("--compare-node22", action="store_true",
                         help="separate Node 22 feasibility trial under the same controls")
     parser.add_argument("--node22-inline-wasm-checks", action="store_true",
@@ -449,7 +511,8 @@ def main():
             "inline Wasm comparison requires --compare-node22")
     suite = args.cache_seed is not None
     require(suite or not args.compare_node22, "Node 22 comparison requires a cache seed")
-    require(not args.verify_browser_artifact or (suite and not args.compare_node22),
+    handoff = args.verify_browser_artifact or args.render_browser
+    require(not handoff or (suite and not args.compare_node22),
             "artifact handoff requires the exact Build v1 cache and toolchain")
     p, script = policy(), probe_script(suite)
     tool = args.node_distribution.resolve(strict=True)
@@ -486,16 +549,23 @@ def main():
             } | (NODE22 if args.compare_node22 else {})
             if args.node22_inline_wasm_checks:
                 trial["NODE_OPTIONS"] = "--disable-wasm-trap-handler"
-        if args.verify_browser_artifact:
+        if handoff:
             trial.update(ARTIFACT_LIMITS)
         result = run_probe(docker, root.name, root / "pending", inputs, script, p, trial)
-        manifest_sha = None
-        if args.verify_browser_artifact:
+        manifest_sha = browser_result = None
+        if handoff:
             result, files = result
             manifest = artifact_manifest(files, p, trial, script)
-            with browser_input(scratch, files, manifest) as (_, manifest_sha):
+            with browser_input(scratch, files, manifest) as (dist, manifest_sha):
                 require(policy() == p and probe_script(True) == script, "policy/probe drift")
-    if manifest_sha:
+                if args.render_browser:
+                    browser_result = run_browser(docker, root.name, root / "pending", dist, manifest)
+    if browser_result:
+        mem, tasks, product, elapsed, identity = browser_result
+        print(f"Rendered Browser interaction passed and cleaned up; manifest_sha256={manifest_sha} "
+              f"probe_sha256={identity} image={BROWSER_TRIAL['image_id']} browser={product} "
+              f"memory_peak={mem} pids_peak={tasks} seconds={elapsed:.1f}")
+    elif manifest_sha:
         print(f"Browser input verified and removed; manifest_sha256={manifest_sha} "
               f"files={len(files)} bytes={sum(map(len, files.values()))}; no browser launched")
     if result:
