@@ -1,8 +1,8 @@
 use super::*;
 use artifact_staging::{CandidateTestReceipt, HandoffError, VerifiedCandidate};
 use autofactum_script_runner::{
-    CandidateRequest, CandidateResponse, MAX_CANDIDATE_REQUEST_BYTES, MAX_SOURCE_BYTES,
-    MAX_SOURCE_FILES, SourceFile,
+    CandidateCredential, CandidateRequest, CandidateResponse, MAX_CANDIDATE_REQUEST_BYTES,
+    MAX_SOURCE_BYTES, MAX_SOURCE_FILES, SourceFile,
 };
 use autofactum_workflow_schema::WorkspaceAccess;
 use std::time::Duration;
@@ -90,25 +90,71 @@ impl<A, C> Harness<A, C> {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct CandidateTransport {
+    url: reqwest::Url,
+    credential: CandidateCredential,
+    client: Client,
+}
+
+impl<A, C> Harness<A, C> {
+    /// Configure the dedicated candidate transport independently of the legacy
+    /// runner. This neither enables a workflow producer nor grants Run access.
+    pub fn with_candidate_runner(
+        mut self,
+        base_url: &str,
+        token_file: &Path,
+    ) -> Result<Self, HarnessError> {
+        self.runner.candidate = Some(CandidateTransport::new(base_url, token_file)?);
+        Ok(self)
+    }
+}
+
+impl CandidateTransport {
+    fn new(base_url: &str, token_file: &Path) -> Result<Self, HarnessError> {
+        // No proxy, redirect, DNS or caller-supplied remote destination for
+        // private repository contents in this explicitly local adapter.
+        let base = base_url.strip_suffix('/').unwrap_or(base_url);
+        let port = base
+            .strip_prefix("http://127.0.0.1:")
+            .or_else(|| base.strip_prefix("http://[::1]:"))
+            .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+            .ok_or(HarnessError::ScriptRejected)?;
+        let host = if base.starts_with("http://[") {
+            "[::1]"
+        } else {
+            "127.0.0.1"
+        };
+        let url = reqwest::Url::parse(&format!("http://{host}:{port}/execute-candidate"))
+            .map_err(|_| HarnessError::ScriptRejected)?;
+        let credential =
+            CandidateCredential::load(token_file).map_err(|_| HarnessError::ScriptRejected)?;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| HarnessError::ScriptRejected)?;
+        Ok(Self {
+            url,
+            credential,
+            client,
+        })
+    }
+}
+
 impl ScriptRunnerClient {
     pub(super) async fn execute_candidate_script(
         &self,
         request: ScriptRequest,
         source: Vec<SourceFile>,
     ) -> Result<(Value, [u8; 32]), HarnessError> {
-        // No proxy, redirect, DNS or caller-supplied remote destination for
-        // private repository contents in this explicitly local adapter.
-        let url = reqwest::Url::parse(&format!("{}/execute-candidate", self.base_url))
-            .map_err(|_| HarnessError::ScriptRejected)?;
-        if url.scheme() != "http"
-            || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/execute-candidate"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !(1..=3600).contains(&request.timeout_seconds)
-        {
+        let transport = self
+            .candidate
+            .as_ref()
+            .ok_or(HarnessError::ScriptRejected)?;
+        if !(1..=3600).contains(&request.timeout_seconds) {
             return Err(HarnessError::ScriptRejected);
         }
         let timeout = Duration::from_secs(request.timeout_seconds + 30);
@@ -125,21 +171,28 @@ impl ScriptRunnerClient {
         if body.len() > MAX_CANDIDATE_REQUEST_BYTES {
             return Err(HarnessError::ScriptRejected);
         }
-        let mut response = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+        let mut response = transport
+            .client
+            .post(transport.url.clone())
             .timeout(timeout)
-            .build()?
-            .post(url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                transport.credential.authorization(),
+            )
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()
-            .await?;
+            .await
+            .map_err(|_| HarnessError::ScriptRejected)?;
         if !response.status().is_success() {
             return Err(HarnessError::ScriptRejected);
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| HarnessError::ScriptRejected)?
+        {
             if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
                 return Err(HarnessError::ScriptRejected);
             }

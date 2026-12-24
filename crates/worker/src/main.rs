@@ -35,6 +35,16 @@ async fn main() -> anyhow::Result<()> {
         factory_floor_base_url,
         script_runner_url,
     )?;
+    #[cfg(unix)]
+    let harness = match std::env::var_os("AUTOFACUM_CANDIDATE_RUNNER_URL") {
+        Some(url) => harness.with_candidate_runner(
+            url.to_str().context("invalid candidate runner URL")?,
+            &std::env::var_os("AUTOFACUM_CANDIDATE_RUNNER_TOKEN_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_directory.join("secrets/candidate-runner-token")),
+        )?,
+        None => harness,
+    };
     let discord_api = HttpDiscordApi::new()?;
     let secret_directory = state_directory.join("secrets");
     let human_approval = HumanApprovalWorker::new(

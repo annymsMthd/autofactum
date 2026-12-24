@@ -1,9 +1,16 @@
 use super::*;
+use axum::extract::{FromRequest, Request};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{fs, io, process::Stdio};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const BWRAP: &str = "/usr/bin/bwrap";
+const PRLIMIT: &str = "/usr/bin/prlimit";
+const ADDRESS_SPACE_BYTES: u64 = 256 * 1024 * 1024;
+const FILE_SIZE_BYTES: u64 = 32 * 1024 * 1024;
+const OPEN_FILES: u64 = 128;
+const CPU_SECONDS: u64 = 300;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 pub const MAX_CANDIDATE_REQUEST_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SOURCE_FILES: usize = 4096;
@@ -57,9 +64,10 @@ impl CandidateRequest {
 pub(super) fn runtime_digest(legacy: &str) -> anyhow::Result<String> {
     anyhow::ensure!(cfg!(target_os = "linux"), "candidate runner requires Linux");
     let mut hash = Sha256::new();
-    hash.update(b"autofactum:candidate-runtime:v1\0");
+    hash.update(b"autofactum:candidate-runtime:v2\0");
     hash.update(legacy);
     hash_file(&mut hash, Path::new(BWRAP))?;
+    hash_file(&mut hash, Path::new(PRLIMIT))?;
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -75,13 +83,35 @@ fn rejected() -> Rejection {
 
 pub(super) async fn execute(
     State(state): State<RunnerState>,
-    Json(request): Json<CandidateRequest>,
+    request: Request,
 ) -> Result<Json<CandidateResponse>, Rejection> {
-    let runtime = state.candidate_runtime.ok_or_else(rejected)?;
+    if !state
+        .candidate_credential
+        .as_ref()
+        .is_some_and(|credential| credential.authorizes(request.headers()))
+    {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "candidate runner authorization required",
+        ));
+    }
+    let runtime = state
+        .candidate_runtime
+        .as_ref()
+        .ok_or_else(rejected)?
+        .clone();
     let permit = state
         .candidate_slot
         .try_acquire_owned()
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "candidate runner is busy"))?;
+    // Authenticate and reserve the sole slot before buffering the request.
+    let Json(request) = timeout(
+        REQUEST_DEADLINE,
+        Json::<CandidateRequest>::from_request(request, &()),
+    )
+    .await
+    .map_err(|_| error(StatusCode::REQUEST_TIMEOUT, "candidate request timed out"))?
+    .map_err(|failure| error(failure.status(), "invalid candidate request"))?;
     // The cleanup and deadline remain active if the HTTP caller disconnects.
     tokio::spawn(async move {
         let _permit = permit;
@@ -146,49 +176,63 @@ async fn execute_isolated(
             }))
             .map_err(|_| rejected())?;
     }
-    let mut command = Command::new(BWRAP);
-    command.env_clear().args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--as-pid-1",
-        "--cap-drop",
-        "ALL",
-        "--ro-bind",
-        "/usr/bin",
-        "/usr/bin",
-        "--ro-bind",
-        "/usr/lib",
-        "/usr/lib",
-        "--symlink",
-        "usr/bin",
-        "/bin",
-        "--symlink",
-        "usr/lib",
-        "/lib",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/tmp",
-        "--setenv",
-        "PATH",
-        "/usr/bin:/bin",
-        "--setenv",
-        "HOME",
-        "/work",
-        "--setenv",
-        "LANG",
-        "C.UTF-8",
-        "--setenv",
-        "AUTOFACUM_SOURCE_DIR",
-        "/source",
-        "--setenv",
-        "AUTOFACUM_BUILD_DIR",
-        "/work",
-        "--chdir",
-        "/work",
-    ]);
+    // Hard limits are installed before Bubblewrap or its descendants can run.
+    // Aggregate tasks, resident memory, tmpfs and CPU rate require the service
+    // cgroup; these inherited per-process limits are not substitutes for it.
+    let mut command = Command::new(PRLIMIT);
+    command
+        .env_clear()
+        .args([
+            format!("--as={ADDRESS_SPACE_BYTES}:{ADDRESS_SPACE_BYTES}"),
+            format!("--fsize={FILE_SIZE_BYTES}:{FILE_SIZE_BYTES}"),
+            format!("--nofile={OPEN_FILES}:{OPEN_FILES}"),
+            format!("--cpu={CPU_SECONDS}:{CPU_SECONDS}"),
+            "--core=0:0".into(),
+        ])
+        .args([
+            "--",
+            BWRAP,
+            "--unshare-all",
+            "--die-with-parent",
+            "--as-pid-1",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/usr/bin",
+            "/usr/bin",
+            "--ro-bind",
+            "/usr/lib",
+            "/usr/lib",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+            "--setenv",
+            "HOME",
+            "/work",
+            "--setenv",
+            "LANG",
+            "C.UTF-8",
+            "--setenv",
+            "AUTOFACUM_SOURCE_DIR",
+            "/source",
+            "--setenv",
+            "AUTOFACUM_BUILD_DIR",
+            "/work",
+            "--chdir",
+            "/work",
+        ]);
     if Path::new("/usr/lib64").is_dir() {
         command.args([
             "--ro-bind",

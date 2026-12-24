@@ -405,6 +405,9 @@ mod tests {
     impl Fixture {
         async fn new(pool: PgPool) -> Self {
             let root = tempfile::tempdir().unwrap();
+            let token_file = root.path().join("candidate-token");
+            fs::write(&token_file, "a".repeat(64)).unwrap();
+            fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
             let source = root.path().join("source");
             fs::create_dir(&source).unwrap();
             let staging = root.path().join("staging");
@@ -452,8 +455,10 @@ spec:
             let reject_test = Arc::new(AtomicBool::new(false));
             async fn runner(
                 State((requests, reject_test)): State<(Arc<AtomicUsize>, Arc<AtomicBool>)>,
+                headers: axum::http::HeaderMap,
                 Json(request): Json<CandidateRequest>,
             ) -> Json<CandidateResponse> {
+                assert!(headers["authorization"] == format!("Bearer {}", "a".repeat(64)));
                 requests.fetch_add(1, Ordering::SeqCst);
                 let expected = SourceFile::new("hello.txt".into(), b"tested\n", false);
                 assert_eq!(
@@ -502,8 +507,10 @@ spec:
                 self.database.clone(),
                 self.root.path(),
                 "http://factory.invalid".into(),
-                self.address.clone(),
+                "http://127.0.0.1:1".into(),
             )
+            .unwrap()
+            .with_candidate_runner(&self.address, &self.root.path().join("candidate-token"))
             .unwrap()
         }
 

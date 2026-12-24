@@ -273,15 +273,29 @@ implementation node, rejects nodes with approval gates, checks output against
 the pinned node schema, and returns a test receipt separately from the script's
 JSON. It does not claim or complete a Factory node or persist the test receipt.
 
-The local runner requires Linux namespaces, `/usr/bin/bwrap`, a trusted
-`/usr/bin` and `/usr/lib` toolchain (plus `/usr/lib64` when present), and a
-trusted private scratch directory outside the staging store. For a dedicated
-local fixture listener only, start the runner with
-`AUTOFACUM_LOCAL_CANDIDATE_RUNNER=1 BIND_ADDR=127.0.0.1:4000`. This mode exposes
-`/execute-candidate` instead of `/execute`; the client uses a literal loopback
-address with no redirects or proxies. Do not expose or forward this trusted
-local listener, or use it on a shared host. Legacy startup and the Compose
-configuration are unchanged.
+The local runner requires Linux namespaces, trusted `/usr/bin/bwrap` and
+`/usr/bin/prlimit` (util-linux), a trusted `/usr/bin` and `/usr/lib` toolchain
+(plus `/usr/lib64` when present), and a trusted private scratch directory
+outside the staging store. Candidate mode is explicit:
+`AUTOFACUM_LOCAL_CANDIDATE_RUNNER=1 BIND_ADDR=127.0.0.1:4001` and
+`AUTOFACUM_CANDIDATE_RUNNER_TOKEN_FILE` pointing at a private token file.
+It exposes `/execute-candidate` instead of `/execute`; do not expose, proxy
+or forward it. The legacy listener and Compose configuration are unchanged.
+
+Provision 32 cryptographically random bytes encoded as 64 lowercase hex
+characters (optionally one final LF) in a regular file with no group/other
+permission bits, under an operator-controlled directory. Give the worker and
+dedicated runner read access to separate protected copies of the same value.
+The worker opts in via `AUTOFACUM_CANDIDATE_RUNNER_URL=http://127.0.0.1:4001`
+and reads `AUTOFACUM_CANDIDATE_RUNNER_TOKEN_FILE` or
+`${AUTOFACUM_STATE_DIR}/secrets/candidate-runner-token`; library callers
+configure the transport explicitly with `Harness::with_candidate_runner`.
+The worker accepts literal loopback only, with no redirects or proxies.
+Restart both processes when rotating the credential. Missing or invalid
+startup configuration fails closed; a missing, mismatched or duplicate
+authorization header gets a generic 401 before the runner reads the body.
+Neither the header, the file contents nor credential diagnostics are passed
+to the sandbox. Do not log headers or configure body capture.
 
 The transport accepts up to 4,096 regular files with UTF-8 paths, 16 MiB of
 decoded source and a 24 MiB request. The runner validates paths and materializes
@@ -295,13 +309,34 @@ The worker checks the returned source digest and re-verifies the snapshot and
 published candidate before issuing a receipt. Sandbox or transport failure
 does not fall back to legacy execution.
 
-Run the local Harness/runner fixture (no provider or database required):
+The runner accepts only one authenticated request from body read through
+job cleanup, allows 15 seconds for body intake, and caps stdout and stderr
+at 1 MiB each. The requested wall deadline remains bounded at 3,600 seconds.
+All jobs inherit hard per-process limits of 256 MiB address space, 32 MiB
+per file, 128 open descriptors, 300 CPU seconds and zero core-file size.
+These are not aggregate limits for a process tree or tmpfs.
+
+For a production-like host deployment, the uninstalled
+[`examples/deployment/autofactum-candidate-runner.service`](../examples/deployment/autofactum-candidate-runner.service)
+loads the runner token with systemd `LoadCredential` and shows a **dedicated**
+runner cgroup matching the legacy Compose envelope:
+256 MiB memory (no swap), 64 tasks and one CPU, with control-group cleanup.
+Provision a dedicated unprivileged service account and the exact trusted
+toolchain on a host with working unprivileged namespaces and cgroup v2.
+The worker must reach it in the same loopback network namespace. Verify
+memory, CPU and task controls are actually effective for the service and
+descendants before rollout; the executable does not create or verify a
+cgroup. Do not use the legacy Compose runner as this deployment or run
+production candidates using per-process limits alone. The unit is an example,
+not an activation or a reviewed production deployment.
+
+Run the real loopback HTTP and Harness/namespace fixtures (no provider or
+database required):
 
 ```sh
+cargo test --locked -p autofactum-script-runner --test candidate_transport -- --include-ignored
 cargo test --locked -p autofactum-worker --lib candidate_ -- --include-ignored
 ```
-
-This opt-in test requires the sandbox prerequisites above.
 
 ### Opt-in scheduler test intake (task 4.1 prerequisite)
 
@@ -345,9 +380,9 @@ cargo test --locked -p autofactum-worker --lib artifact_scheduler
 ```
 
 No grant source or invocation is registered in production. Live rollout
-still needs trusted inspection and grant provisioning, a reviewed isolated
-runner with resource limits, authenticated transport and provisioned
-toolchains, exact GitHub handoff through the existing approval and credential
+still needs trusted inspection and grant provisioning, operator review and
+validation of the deployment resource envelope and toolchains, exact
+GitHub handoff through the existing approval and credential
 boundaries, private evidence intake and authenticated retrieval, and the UI.
 No live Run, PR or UI dogfood verification is claimed.
 

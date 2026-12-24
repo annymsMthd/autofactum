@@ -15,15 +15,18 @@ const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 mod candidate;
+mod credential;
 pub use candidate::{
     CandidateRequest, CandidateResponse, MAX_CANDIDATE_REQUEST_BYTES, MAX_SOURCE_BYTES,
     MAX_SOURCE_FILES, SourceFile,
 };
+pub use credential::CandidateCredential;
 
 #[derive(Clone)]
 struct RunnerState {
     runtime_sha256: Arc<String>,
     candidate_runtime: Option<Arc<String>>,
+    candidate_credential: Option<CandidateCredential>,
     candidate_slot: Arc<tokio::sync::Semaphore>,
 }
 
@@ -44,14 +47,16 @@ struct ExecuteResponse {
     runtime_sha256: String,
 }
 
-/// Candidate execution is for a dedicated, trusted local listener only.
-pub fn router(enable_candidate: bool) -> anyhow::Result<Router> {
+/// Candidate execution requires a credential and a dedicated loopback listener.
+pub fn router(candidate_credential: Option<CandidateCredential>) -> anyhow::Result<Router> {
+    let enable_candidate = candidate_credential.is_some();
     let digest = runtime_digest()?;
     let state = RunnerState {
         candidate_runtime: enable_candidate
             .then(|| candidate::runtime_digest(&digest).map(Arc::new))
             .transpose()?,
         runtime_sha256: Arc::new(digest),
+        candidate_credential,
         candidate_slot: Arc::new(tokio::sync::Semaphore::new(1)),
     };
     let mut app = Router::new().route("/health", get(|| async { Json(json!({"status": "ok"})) }));

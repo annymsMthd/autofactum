@@ -536,12 +536,16 @@ pub enum TickOutcome {
 struct ScriptRunnerClient {
     client: Client,
     base_url: String,
+    #[cfg(unix)]
+    candidate: Option<candidate_execution::CandidateTransport>,
 }
 impl ScriptRunnerClient {
     fn new(base_url: String) -> Result<Self, HarnessError> {
         Ok(Self {
             client: Client::builder().build()?,
             base_url: base_url.trim_end_matches('/').into(),
+            #[cfg(unix)]
+            candidate: None,
         })
     }
     async fn execute_script(

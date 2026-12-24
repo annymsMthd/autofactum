@@ -1073,8 +1073,17 @@ mod handoff_tests {
         .unwrap()
     }
 
-    async fn runner_address(candidate: bool) -> String {
-        let app = autofactum_script_runner::router(candidate).unwrap();
+    fn candidate_token(root: &Path) -> PathBuf {
+        let path = root.join("candidate-token");
+        fs::write(&path, "a".repeat(64)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    async fn runner_address(token: Option<&Path>) -> String {
+        let credential =
+            token.map(|path| autofactum_script_runner::CandidateCredential::load(path).unwrap());
+        let app = autofactum_script_runner::router(credential).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1096,6 +1105,8 @@ mod handoff_tests {
             "http://factory.invalid".into(),
             address.into(),
         )
+        .unwrap()
+        .with_candidate_runner(address, &root.join("candidate-token"))
         .unwrap();
         harness
             .test_verified_candidate_local(
@@ -1115,7 +1126,8 @@ mod handoff_tests {
     #[tokio::test]
     async fn candidate_test_never_falls_back_to_legacy_runner() {
         let root = tempfile::tempdir().unwrap();
-        let address = runner_address(false).await;
+        candidate_token(root.path());
+        let address = runner_address(None).await;
         let candidate = setup(root.path());
         assert!(matches!(
             run_candidate(
@@ -1148,11 +1160,23 @@ mod handoff_tests {
     #[ignore = "requires a local bubblewrap installation and Linux namespaces"]
     async fn candidate_harness_and_namespace_runner() {
         let root = tempfile::tempdir().unwrap();
-        let address = runner_address(true).await;
+        let token = candidate_token(root.path());
+        let address = runner_address(Some(&token)).await;
         let candidate = setup(root.path());
         let script = format!(
             r#"
 set -eu
+test -z "${{AUTOFACUM_CANDIDATE_RUNNER_TOKEN_FILE+x}}"
+python3 - <<'PYTHON'
+import resource
+for kind, expected in [(resource.RLIMIT_AS, 268435456),
+                       (resource.RLIMIT_FSIZE, 33554432),
+                       (resource.RLIMIT_NOFILE, 128),
+                       (resource.RLIMIT_CPU, 300),
+                       (resource.RLIMIT_CORE, 0)]:
+    assert resource.getrlimit(kind) == (expected, expected)
+PYTHON
+test ! -e '{root}/candidate-token'
 test "$AUTOFACUM_SOURCE_DIR" = /source
 test "$PWD" = "$AUTOFACUM_BUILD_DIR"
 test -x /source/a.rs
