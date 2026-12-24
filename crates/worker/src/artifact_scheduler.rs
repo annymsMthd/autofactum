@@ -1,4 +1,6 @@
 //! Opt-in scheduler intake and digest-gated exact publication.
+#[cfg(test)]
+mod offline;
 mod publication;
 pub(super) use publication::candidate_pr_node;
 
@@ -133,65 +135,18 @@ impl<A, C> Harness<A, C> {
         ),
         HarnessError,
     > {
-        let run = self.repository.load_run(run_id).await?;
-        let pinned = self
-            .repository
-            .load_blueprint_version(run.blueprint_version_id)
-            .await?;
-        if run_id != grant.run_id
-            || run.status != RunStatus::Running
-            || run.input["repository"].as_str() != Some(grant.repository.as_str())
-            || digest_json(&run.input)? != run.input_sha256
-            || pinned.content_sha256 != grant.blueprint_sha256
-            || digest_json(&pinned.definition)? != pinned.content_sha256
-            || !grant.guard.allows_repository(&grant.repository)
-        {
-            return Err(HarnessError::ArtifactIntakeDenied);
-        }
-        let bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
-        bundle.validate()?;
-        let Some((implementation, test)) = route(&bundle)? else {
-            return Err(HarnessError::ArtifactIntakeDenied);
-        };
-        let executions = self.repository.load_node_executions(run_id).await?;
-        let execution = |id: &str| {
-            executions
-                .iter()
-                .find(|record| record.node_id == id)
-                .ok_or(HarnessError::ArtifactIntakeDenied)
-        };
-        let producer = execution(&implementation.id)?;
-        let tested = execution(&test.id)?;
-        if !matches!(
-            tested.status,
-            NodeExecutionStatus::Pending | NodeExecutionStatus::Succeeded
-        ) || producer.status != NodeExecutionStatus::Succeeded
-            || producer.output_schema_sha256 != Some(bundle.output_schema_digest(implementation)?)
-        {
-            return Err(HarnessError::ArtifactIntakeDenied);
-        }
-        if grant.evidence.is_some() && candidate_pr_node(&bundle, test).is_none() {
-            return Err(HarnessError::ArtifactIntakeDenied);
-        }
-        let output = producer
-            .output
-            .as_ref()
-            .ok_or(HarnessError::ArtifactIntakeDenied)?;
-        bundle.validate_output(implementation, output)?;
-        let manifest = decode_manifest(output)?;
-        let implementation_output_sha256 = digest_json(output)?;
-        let schema = bundle.output_schema_digest(test)?;
-        let outputs = executions
-            .iter()
-            .filter(|record| {
-                record.status == NodeExecutionStatus::Succeeded && record.node_id != test.id
-            })
-            .filter_map(|record| Some((record.node_id.clone(), record.output.clone()?)))
-            .collect();
-        let resolved = bundle.resolve_with(test, &run.input, &outputs)?;
-        let request_sha256 = digest_json(&serde_json::to_value(ScriptRequest::from_node(
-            test, &bundle, &resolved,
-        )?)?)?;
+        let PinnedTest {
+            bundle,
+            tested,
+            manifest,
+            producer_id,
+            implementation_output_sha256,
+            schema,
+            resolved,
+            request_sha256,
+            run,
+        } = self.inspect_artifact_test(run_id, grant).await?;
+        let (_, test) = route(&bundle)?.ok_or(HarnessError::ArtifactIntakeDenied)?;
         let runner_identity = self.runner.candidate_identity(&grant.profile).await?;
         let runtime_sha256 = parse_digest(&runner_identity.runtime_sha256)?;
         let recovering = tested.status == NodeExecutionStatus::Succeeded;
@@ -203,62 +158,21 @@ impl<A, C> Harness<A, C> {
             return Err(HarnessError::ArtifactIntakeDenied);
         }
 
-        let local_repository = grant.local_repository.clone();
-        let base_sha = grant.inspected_base.clone();
-        let repository = grant.repository.clone();
-        let guard = grant.guard.clone();
-        let evidence = grant.evidence.clone();
-        let producer_id = implementation.id.clone();
-        let prepared = tokio::task::spawn_blocking(move || -> Result<_, HarnessError> {
-            let entries =
-                inspect_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
-            let base = InspectedArtifactBase {
-                repository: &repository,
-                inspected_sha: &base_sha,
-                live_sha: &base_sha,
-                entries: &entries,
-            };
-            let artifact = match manifest {
-                Manifest::Structured(artifact) => artifact,
-                Manifest::Legacy(files) => ImplementationArtifact::from_legacy(&base, files),
-            };
-            if let Some(evidence) = evidence {
-                return evidence.prepare(
-                    run_id,
-                    &producer_id,
-                    implementation_output_sha256,
-                    artifact,
-                    &base,
-                );
-            }
-            struct Guard(Arc<dyn ArtifactGuard + Send + Sync>);
-            impl ArtifactGuard for Guard {
-                fn allows_repository(&self, repository: &str) -> bool {
-                    self.0.allows_repository(repository)
-                }
-                fn allows_text_path(&self, repository: &str, path: &str) -> bool {
-                    self.0.allows_text_path(repository, path)
-                }
-                fn scan_bytes(&self, bytes: &[u8]) -> Result<(), ArtifactError> {
-                    self.0.scan_bytes(bytes)
-                }
-            }
-            Ok(prepare_implementation_artifact(
-                &artifact,
-                &base,
-                &ArtifactPolicy::default(),
-                &Guard(guard),
-            )?)
-        })
-        .await
-        .map_err(|_| HarnessError::ArtifactIntakeDenied)??;
+        let prepared = prepare_candidate(
+            run_id,
+            grant,
+            &producer_id,
+            implementation_output_sha256,
+            manifest,
+        )
+        .await?;
         let intake_sha256 = digest_json(&json!({
             "version": 2,
             "runner": runner_identity,
             "run": run_id,
             "run_input": run.input_sha256,
-            "blueprint": pinned.content_sha256,
-            "implementation_node": implementation.id,
+            "blueprint": grant.blueprint_sha256,
+            "implementation_node": producer_id,
             "implementation_output": implementation_output_sha256,
             "test_node": test.id,
             "request": request_sha256,
@@ -276,33 +190,15 @@ impl<A, C> Harness<A, C> {
                 .await?;
         }
 
-        let producer_id = implementation.id.clone();
-        let local_repository = grant.local_repository.clone();
-        let base_sha = grant.inspected_base.clone();
-        let repository = grant.repository.clone();
-        let prepared = Arc::new(prepared);
-        let staged_input = prepared.clone();
-        let candidate = tokio::task::spawn_blocking(move || -> Result<_, HarnessError> {
-            check_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
-            let candidate = if recovering {
-                staging.retrieve(run_id, &producer_id, &staged_input)
-            } else {
-                staging.stage(
-                    run_id,
-                    &producer_id,
-                    &TrustedArtifactSource {
-                        repository: &repository,
-                        local_repository: &local_repository,
-                    },
-                    &staged_input,
-                )
-            }
-            .map_err(HandoffError::from)?;
-            check_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
-            Ok(candidate)
-        })
-        .await
-        .map_err(|_| HarnessError::ArtifactIntakeDenied)??;
+        let candidate = stage_candidate(
+            staging,
+            run_id,
+            grant,
+            &producer_id,
+            prepared.clone(),
+            recovering,
+        )
+        .await?;
 
         if let Some(recorded) = recorded {
             let receipt: DurableTest =
@@ -382,8 +278,196 @@ impl<A, C> Harness<A, C> {
     }
 }
 
+struct PinnedTest {
+    bundle: WorkflowBundle,
+    tested: autofactum_storage::NodeExecutionRecord,
+    manifest: Manifest,
+    producer_id: String,
+    implementation_output_sha256: [u8; 32],
+    schema: [u8; 32],
+    resolved: Value,
+    request_sha256: [u8; 32],
+    run: autofactum_storage::RunRecord,
+}
+
+impl<A, C> Harness<A, C> {
+    async fn inspect_artifact_test(
+        &self,
+        run_id: RunId,
+        grant: &ArtifactTestGrant,
+    ) -> Result<PinnedTest, HarnessError> {
+        let run = self.repository.load_run(run_id).await?;
+        let pinned = self
+            .repository
+            .load_blueprint_version(run.blueprint_version_id)
+            .await?;
+        if run_id != grant.run_id
+            || run.status != RunStatus::Running
+            || run.input["repository"].as_str() != Some(grant.repository.as_str())
+            || digest_json(&run.input)? != run.input_sha256
+            || pinned.content_sha256 != grant.blueprint_sha256
+            || digest_json(&pinned.definition)? != pinned.content_sha256
+            || !grant.guard.allows_repository(&grant.repository)
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        let bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
+        bundle.validate()?;
+        let Some((implementation, test)) = route(&bundle)? else {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        };
+        let executions = self.repository.load_node_executions(run_id).await?;
+        let execution = |id: &str| {
+            executions
+                .iter()
+                .find(|record| record.node_id == id)
+                .ok_or(HarnessError::ArtifactIntakeDenied)
+        };
+        let producer = execution(&implementation.id)?;
+        let tested = execution(&test.id)?;
+        if !matches!(
+            tested.status,
+            NodeExecutionStatus::Pending | NodeExecutionStatus::Succeeded
+        ) || producer.status != NodeExecutionStatus::Succeeded
+            || producer.output_schema_sha256 != Some(bundle.output_schema_digest(implementation)?)
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        if grant.evidence.is_some() && candidate_pr_node(&bundle, test).is_none() {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        let output = producer
+            .output
+            .as_ref()
+            .ok_or(HarnessError::ArtifactIntakeDenied)?;
+        bundle.validate_output(implementation, output)?;
+        let manifest = decode_manifest(output)?;
+        let implementation_output_sha256 = digest_json(output)?;
+        let schema = bundle.output_schema_digest(test)?;
+        let outputs = executions
+            .iter()
+            .filter(|record| {
+                record.status == NodeExecutionStatus::Succeeded && record.node_id != test.id
+            })
+            .filter_map(|record| Some((record.node_id.clone(), record.output.clone()?)))
+            .collect();
+        let resolved = bundle.resolve_with(test, &run.input, &outputs)?;
+        let request_sha256 = digest_json(&serde_json::to_value(ScriptRequest::from_node(
+            test, &bundle, &resolved,
+        )?)?)?;
+
+        let producer_id = implementation.id.clone();
+        let tested = tested.clone();
+        Ok(PinnedTest {
+            bundle,
+            tested,
+            manifest,
+            producer_id,
+            implementation_output_sha256,
+            schema,
+            resolved,
+            request_sha256,
+            run,
+        })
+    }
+}
+
+async fn prepare_candidate(
+    run_id: RunId,
+    grant: &ArtifactTestGrant,
+    producer_id: &str,
+    implementation_output_sha256: [u8; 32],
+    manifest: Manifest,
+) -> Result<Arc<PreparedImplementationArtifact>, HarnessError> {
+    let local_repository = grant.local_repository.clone();
+    let base_sha = grant.inspected_base.clone();
+    let repository = grant.repository.clone();
+    let guard = grant.guard.clone();
+    let evidence = grant.evidence.clone();
+    let producer_id = producer_id.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<_, HarnessError> {
+        let entries = inspect_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
+        let base = InspectedArtifactBase {
+            repository: &repository,
+            inspected_sha: &base_sha,
+            live_sha: &base_sha,
+            entries: &entries,
+        };
+        let artifact = match manifest {
+            Manifest::Structured(artifact) => artifact,
+            Manifest::Legacy(files) => ImplementationArtifact::from_legacy(&base, files),
+        };
+        if let Some(evidence) = evidence {
+            return evidence.prepare(
+                run_id,
+                &producer_id,
+                implementation_output_sha256,
+                artifact,
+                &base,
+            );
+        }
+        struct Guard(Arc<dyn ArtifactGuard + Send + Sync>);
+        impl ArtifactGuard for Guard {
+            fn allows_repository(&self, repository: &str) -> bool {
+                self.0.allows_repository(repository)
+            }
+            fn allows_text_path(&self, repository: &str, path: &str) -> bool {
+                self.0.allows_text_path(repository, path)
+            }
+            fn scan_bytes(&self, bytes: &[u8]) -> Result<(), ArtifactError> {
+                self.0.scan_bytes(bytes)
+            }
+        }
+        Ok(prepare_implementation_artifact(
+            &artifact,
+            &base,
+            &ArtifactPolicy::default(),
+            &Guard(guard),
+        )?)
+    })
+    .await
+    .map_err(|_| HarnessError::ArtifactIntakeDenied)?
+    .map(Arc::new)
+}
+
+async fn stage_candidate(
+    staging: Arc<ArtifactStagingStore>,
+    run_id: RunId,
+    grant: &ArtifactTestGrant,
+    producer_id: &str,
+    prepared: Arc<PreparedImplementationArtifact>,
+    recovering: bool,
+) -> Result<VerifiedCandidate, HarnessError> {
+    let producer_id = producer_id.to_owned();
+    let local_repository = grant.local_repository.clone();
+    let base_sha = grant.inspected_base.clone();
+    let repository = grant.repository.clone();
+    tokio::task::spawn_blocking(move || -> Result<_, HarnessError> {
+        check_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
+        let candidate = if recovering {
+            staging.retrieve(run_id, &producer_id, &prepared)
+        } else {
+            staging.stage(
+                run_id,
+                &producer_id,
+                &TrustedArtifactSource {
+                    repository: &repository,
+                    local_repository: &local_repository,
+                },
+                &prepared,
+            )
+        }
+        .map_err(HandoffError::from)?;
+        check_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
+        Ok(candidate)
+    })
+    .await
+    .map_err(|_| HarnessError::ArtifactIntakeDenied)?
+}
+
 #[cfg(test)]
 mod tests {
+    mod isolated_docker;
     mod publication_fixture;
     use super::*;
     use autofactum_script_runner::{
@@ -408,7 +492,10 @@ mod tests {
         }
 
         fn allows_text_path(&self, _: &str, path: &str) -> bool {
-            path == "hello.txt" && self.0.load(Ordering::SeqCst)
+            matches!(
+                path,
+                "hello.txt" | "frontend/src/docker-preflight-fixture.ts"
+            ) && self.0.load(Ordering::SeqCst)
         }
 
         fn scan_bytes(&self, _: &[u8]) -> Result<(), ArtifactError> {
@@ -641,7 +728,8 @@ spec:
         async fn init_pending(&self) {
             let blueprint = BlueprintVersionId::new();
             let definition = serde_json::to_value(&self.bundle).unwrap();
-            self.database
+            let blueprint = self
+                .database
                 .ensure_blueprint_version(&NewBlueprintVersion {
                     id: blueprint,
                     name: "fixture".into(),
@@ -661,7 +749,7 @@ spec:
                 .database
                 .ensure_run(&NewRun {
                     id: self.grant.run_id,
-                    blueprint_version_id: blueprint,
+                    blueprint_version_id: blueprint.id,
                     input_sha256: digest_json(&input).unwrap(),
                     input,
                 })
@@ -679,7 +767,17 @@ spec:
                 .await
                 .unwrap();
             self.database
-                .initialize_nodes(run.id, &["implement".into(), "test".into(), "pr".into()])
+                .initialize_nodes(
+                    run.id,
+                    &self
+                        .bundle
+                        .workflow
+                        .spec
+                        .nodes
+                        .iter()
+                        .map(|node| node.id.clone())
+                        .collect::<Vec<_>>(),
+                )
                 .await
                 .unwrap();
         }

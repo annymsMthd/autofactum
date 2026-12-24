@@ -1,5 +1,5 @@
 //! Offline-only scheduler for a single operator-authorized Docker attempt.
-//! No Docker client, production grant, workflow output, or publication receipt.
+//! No Docker client, production grant, or publication receipt.
 use crate::artifact_staging::{CandidateReceipt, VerifiedCandidate};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -265,6 +265,41 @@ impl OfflineDockerScheduler {
         candidate: &VerifiedCandidate,
         task: OfflineDockerTask<'_>,
     ) -> Result<OfflineDockerState, DockerHandoffDenied> {
+        self.reconcile_inner(candidate, task, false)
+            .map(|(state, _)| state)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_grant(
+        &self,
+        grant: &OfflineDockerGrant,
+    ) -> Result<(), DockerHandoffDenied> {
+        self.check("grant.json", grant)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reconcile_test(
+        &self,
+        candidate: &VerifiedCandidate,
+        task: OfflineDockerTask<'_>,
+        recovering: bool,
+    ) -> Result<(OfflineDockerState, Option<serde_json::Value>), DockerHandoffDenied> {
+        let (state, receipt) = self.reconcile_inner(candidate, task, recovering)?;
+        Ok((
+            state,
+            receipt
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(denied)?,
+        ))
+    }
+
+    fn reconcile_inner(
+        &self,
+        candidate: &VerifiedCandidate,
+        task: OfflineDockerTask<'_>,
+        recovering: bool,
+    ) -> Result<(OfflineDockerState, Option<Receipt>), DockerHandoffDenied> {
         let slot = Self::open(&self.root)?;
         if slot.uid != self.uid {
             return Err(DockerHandoffDenied);
@@ -273,6 +308,9 @@ impl OfflineDockerScheduler {
         self.check("grant.json", &expected)?;
         if self.read("request.json")?.is_none() {
             // Never backfill an absent request from later files.
+            if recovering {
+                return Err(DockerHandoffDenied);
+            }
             for file in ["claimed.json", "result.json", "receipt.json"] {
                 if self.read(file)?.is_some() {
                     return Err(DockerHandoffDenied);
@@ -282,6 +320,9 @@ impl OfflineDockerScheduler {
         }
         self.check("request.json", &expected)?;
         let durable: Option<Receipt> = self.read("receipt.json")?.map(decode).transpose()?;
+        if recovering && durable.is_none() {
+            return Err(DockerHandoffDenied);
+        }
         let result = self.read("result.json")?;
         let claimed: Option<OfflineDockerGrant> =
             self.read("claimed.json")?.map(decode).transpose()?;
@@ -293,18 +334,21 @@ impl OfflineDockerScheduler {
             if durable.is_some() {
                 return Err(DockerHandoffDenied);
             }
-            return Ok(if claimed.is_some() {
-                OfflineDockerState::Claimed
-            } else {
-                OfflineDockerState::AwaitingOperator
-            });
+            return Ok((
+                if claimed.is_some() {
+                    OfflineDockerState::Claimed
+                } else {
+                    OfflineDockerState::AwaitingOperator
+                },
+                None,
+            ));
         };
         if claimed.is_none() {
             return Err(DockerHandoffDenied);
         }
         match serde_json::from_slice(&raw).map_err(denied)? {
             ResultFile::Failed { request } if request == expected && durable.is_none() => {
-                Ok(OfflineDockerState::Failed)
+                Ok((OfflineDockerState::Failed, None))
             }
             ResultFile::Passed { request, evidence }
                 if request == expected && evidence.matches(&expected) =>
@@ -323,7 +367,7 @@ impl OfflineDockerScheduler {
                 if receipt != stored {
                     return Err(DockerHandoffDenied);
                 }
-                Ok(OfflineDockerState::Passed)
+                Ok((OfflineDockerState::Passed, Some(receipt)))
             }
             _ => Err(DockerHandoffDenied),
         }
@@ -393,6 +437,21 @@ fn decode<T: DeserializeOwned>(raw: Vec<u8>) -> Result<T, DockerHandoffDenied> {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_passed_result(grant: &OfflineDockerGrant) -> serde_json::Value {
+    use serde_json::json;
+    let evidence = json!({
+        "version": "candidate-docker-preflight-v1", "status": "passed", "backend": BACKEND,
+        "candidate": grant.candidate, "receiptSha256": grant.receipt_sha256,
+        "frontendTree": grant.frontend_tree, "profile": grant.profile,
+        "build": { "image": BUILD_IMAGE, "probeSha256": BUILD_PROBE, "commandSha256": COMMAND,
+            "invocationSha256": "a".repeat(64), "sourceSha256": "b".repeat(64),
+            "cacheSha256": "c".repeat(64), "lockSha256": LOCK, "memoryPeak": 1,
+            "pidsPeak": 1, "cpuThrottled": 0, "seconds": 1.0 }
+    });
+    json!({"status": "passed", "request": grant, "evidence": evidence})
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
@@ -441,16 +500,7 @@ mod tests {
             assert!(slot.reconcile(&candidate, changed).is_err());
         }
         assert_eq!(reconcile().unwrap(), OfflineDockerState::AwaitingOperator);
-        let evidence = json!({
-            "version": "candidate-docker-preflight-v1", "status": "passed", "backend": BACKEND,
-            "candidate": grant.candidate, "receiptSha256": grant.receipt_sha256,
-            "frontendTree": grant.frontend_tree, "profile": grant.profile,
-            "build": { "image": BUILD_IMAGE, "probeSha256": BUILD_PROBE, "commandSha256": COMMAND,
-                "invocationSha256": "a".repeat(64), "sourceSha256": "b".repeat(64),
-                "cacheSha256": "c".repeat(64), "lockSha256": LOCK, "memoryPeak": 1,
-                "pidsPeak": 1, "cpuThrottled": 0, "seconds": 1.0 }
-        });
-        let result = json!({"status": "passed", "request": grant, "evidence": evidence});
+        let result = fixture_passed_result(&grant);
         record(&slot, "result.json", &result);
         assert!(reconcile().is_err()); // result without a claim
         let remove = |name: &str| fs::remove_file(slot.root.join(name)).unwrap();

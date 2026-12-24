@@ -1101,6 +1101,47 @@ AUTOFACTUM_PREFLIGHT_NODE="$d" AUTOFACTUM_PREFLIGHT_CACHE=/path/to/local/content
   cargo test --locked -p autofactum-worker --lib offline_scheduler_real_docker -- --ignored --nocapture
 ```
 
+#### Durable scheduler completion in a disposable test database
+
+The worker library's Rust test build also connects this handoff to the real
+candidate scheduler and PostgreSQL test-node transaction. This path requires
+explicit test configuration (private slot, grant UUID, and Build **or**
+Browser profile), a matching operator grant, and a pinned producer/test-only
+workflow. It is not linked into the worker binary. There is no environment
+toggle, worker Docker client, production admission, fallback, or downstream
+PR/approval path. The pinned frontend suite is run by the operator adapter;
+the workflow script is not executed.
+
+The scheduler stages the exact authorized candidate and reserves the
+database intake binding before publishing the private handoff request.
+While the operator is waiting, running, or interrupted before writing a
+result, the SQL node stays pending and the slot is never redispatched.
+A matching failed result cannot produce a receipt. A passing result is
+schema-checked and commits node output and the separate offline receipt in
+the existing database transaction. A crash before SQL claim can recover the
+already-persisted result; a SQL claim left running without atomic completion
+is held for investigation, not rerun. Recovery of a succeeded node checks
+current grants, staged objects, profile, original handoff files, output,
+schema, and the database receipt. Missing files are not recreated on
+successful-node recovery. The offline receipt is not accepted by the
+Lightweight runner or by the publication route.
+
+Use only a disposable PostgreSQL database with permission to create test
+databases. Set `DATABASE_URL` to that instance after it is ready. Use the
+same trusted local npm cache and an operator-owned disposable copy of the
+exact pinned Node tree under `/tmp/autofactum-build-tool-fixture.*` for the
+operator test. Verify the full normalized tar digest, including directory
+modes; matching the Node and npm binaries alone is not enough:
+
+```sh
+cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler
+AUTOFACTUM_PREFLIGHT_NODE="$d" AUTOFACTUM_PREFLIGHT_CACHE=/path/to/local/content-v2-parent \
+  cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_isolated_docker_real -- --ignored --nocapture
+```
+
+This proves test-node completion for isolated synthetic Build and Browser
+Runs, not deployment of expanded runner profiles or the live #80 canary.
+
 #### Opt-in rendered Browser trial
 
 On an already-provisioned, approved disposable **Linux amd64** runner, use
