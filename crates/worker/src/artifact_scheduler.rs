@@ -33,6 +33,7 @@ pub(super) struct ArtifactTestGrant {
     pub local_repository: PathBuf,
     pub guard: Arc<dyn ArtifactGuard + Send + Sync>,
     evidence: Option<Arc<provision::EvidenceGrant>>,
+    docker_review: Option<provision::DockerReviewGrant>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,6 +90,9 @@ pub(super) fn route(
         .annotations
         .get(CANDIDATE_TEST_ANNOTATION)
     else {
+        if docker_review_workflow(bundle) {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
         return Ok(None);
     };
     let nodes = &bundle.workflow.spec.nodes;
@@ -112,6 +116,15 @@ pub(super) fn route(
         })
     {
         return Err(HarnessError::InvalidNode);
+    }
+    if docker_review_workflow(bundle)
+        && (isolated_docker_workflow(bundle)
+            || bundle.workflow.metadata.annotations[DOCKER_REVIEW_ANNOTATION] != "v1"
+            || nodes.len() != 3
+            || !implementation.needs.is_empty()
+            || candidate_pr_node(bundle, test).is_none())
+    {
+        return Err(HarnessError::ArtifactIntakeDenied);
     }
     Ok(Some((implementation, test)))
 }
@@ -555,6 +568,10 @@ mod tests {
         }
 
         async fn with_expected_edit(pool: PgPool, expected: SourceFile) -> Self {
+            Self::setup(pool, Some(expected)).await
+        }
+
+        async fn setup(pool: PgPool, expected: Option<SourceFile>) -> Self {
             let root = tempfile::tempdir().unwrap();
             let token_file = root.path().join("candidate-token");
             fs::write(&token_file, "a".repeat(64)).unwrap();
@@ -654,34 +671,42 @@ spec:
                     },
                 })
             }
-            let app = Router::new()
-                .route(
-                    "/execute-candidate",
-                    post(runner).get(move |headers: axum::http::HeaderMap| async move {
-                        assert!(headers["authorization"] == format!("Bearer {}", "a".repeat(64)));
-                        let digest = if identity_state.load(Ordering::SeqCst) {
-                            "d"
-                        } else {
-                            "c"
-                        };
-                        Json(CandidateRunnerIdentity {
-                            profile: CandidateProfileIdentity::default(),
-                            runtime_sha256: digest.repeat(64),
-                        })
-                    }),
-                )
-                .with_state(TestRunner {
-                    requests: requests.clone(),
-                    reject_test: reject_test.clone(),
-                    forge_response: forge_response.clone(),
-                    expected: json!(expected),
-                });
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = format!("http://{}", listener.local_addr().unwrap());
-            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let address = if let Some(expected) = expected {
+                let app = Router::new()
+                    .route(
+                        "/execute-candidate",
+                        post(runner).get(move |headers: axum::http::HeaderMap| async move {
+                            assert!(
+                                headers["authorization"] == format!("Bearer {}", "a".repeat(64))
+                            );
+                            let digest = if identity_state.load(Ordering::SeqCst) {
+                                "d"
+                            } else {
+                                "c"
+                            };
+                            Json(CandidateRunnerIdentity {
+                                profile: CandidateProfileIdentity::default(),
+                                runtime_sha256: digest.repeat(64),
+                            })
+                        }),
+                    )
+                    .with_state(TestRunner {
+                        requests: requests.clone(),
+                        reject_test: reject_test.clone(),
+                        forge_response: forge_response.clone(),
+                        expected: json!(expected),
+                    });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = format!("http://{}", listener.local_addr().unwrap());
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                address
+            } else {
+                "http://127.0.0.1:1".into()
+            };
             let policy = Arc::new(Policy(AtomicBool::new(true)));
             let grant = ArtifactTestGrant {
                 evidence: None,
+                docker_review: None,
                 profile: CandidateProfileIdentity::default(),
                 run_id: RunId::new(),
                 blueprint_sha256: digest_json(&serde_json::to_value(&bundle).unwrap()).unwrap(),

@@ -69,6 +69,8 @@ def reconcile(args):
                 env[key] = os.environ[key]
         return command(
             ("/usr/bin/python3", "-I", "-c", WITHOUT_UNIX_SOCKETS, str(args.worker),
+             "--describe-docker-review" if getattr(args, "describe", False) else
+             "--reconcile-docker-review" if getattr(args, "docker_review", False) else
              "--reconcile-isolated-docker", "--status-v1",
              args.run, str(args.slot), args.grant, args.profile),
             WORKER_TIMEOUT, 4096,
@@ -119,17 +121,28 @@ def main():
     parser.add_argument("--run", required=True)
     parser.add_argument("--grant", required=True)
     parser.add_argument("--profile", choices=("build", "browser", "browser-evidence"), required=True)
+    parser.add_argument("--docker-review", action="store_true")
+    parser.add_argument("--describe", action="store_true")
     args = parser.parse_args()
+    if args.describe and not args.docker_review:
+        parser.error("--describe requires --docker-review")
+    if args.docker_review and args.profile != "browser-evidence":
+        parser.error("--docker-review requires browser-evidence")
     try:
         for path in (args.worker, args.candidate_root, args.slot,
                      args.node_distribution, args.cache_seed):
             require(path.is_absolute(), "expected absolute trusted paths")
+        if args.describe:
+            HANDOFF["private_slot"](args.slot)
+            sys.stdout.buffer.write(reconcile(args))
+            return
         coordinate(args)
     except Denied as error:
         parser.exit(1, f"{error}\n")
     except (OSError, ValueError):
         parser.exit(1, "offline coordination denied; inspect private attempt\n")
-    print("isolated test node passed (offline only)")
+    print("same-Run Docker review test passed" if args.docker_review else
+          "isolated test node passed (offline only)")
 
 
 if __name__ == "__main__":

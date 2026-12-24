@@ -786,3 +786,372 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
     );
     server.abort();
 }
+
+#[sqlx::test(migrations = "../storage/migrations")]
+#[ignore = "requires preloaded pinned Docker images, local Node/cache and real Tesseract"]
+async fn artifact_scheduler_same_run_docker_review(pool: PgPool) {
+    use sqlx::ConnectOptions;
+    use std::{io::Write, os::unix::fs::DirBuilderExt};
+    let changed_path = "frontend/src/docker-preflight-fixture.ts";
+    let content = "export const dockerPreflightFixture = true;\n";
+    let mut fixture = Fixture::setup(pool.clone(), None).await;
+    let source = &fixture.grant.local_repository;
+    let archive = Command::new("git")
+        .args([
+            "archive",
+            "363cf792425939954cd24e9c0a50b1823045a430",
+            "frontend",
+        ])
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    let mut tar = Command::new("/usr/bin/tar")
+        .args(["-xf", "-"])
+        .current_dir(source)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    tar.stdin
+        .take()
+        .unwrap()
+        .write_all(&archive.stdout)
+        .unwrap();
+    assert!(tar.wait().unwrap().success());
+    git(source, &["add", "."]);
+    git(source, &["commit", "-m", "fixture frontend"]);
+    fixture.grant.inspected_base = git(source, &["rev-parse", "HEAD"]);
+    let mut definition = serde_json::to_value(&fixture.bundle).unwrap();
+    definition["workflow"]["metadata"]["annotations"][DOCKER_REVIEW_ANNOTATION] = json!("v1");
+    definition["workflow"]["spec"]["nodes"][2]["approval"] = json!({"policy":"manual"});
+    fixture.bundle = serde_json::from_value(definition).unwrap();
+    fixture.bundle.validate().unwrap();
+    fixture.grant.blueprint_sha256 =
+        digest_json(&serde_json::to_value(&fixture.bundle).unwrap()).unwrap();
+    fixture.init_pending().await;
+    let id = fixture.grant.run_id;
+    let db = &fixture.database;
+    let run = db.load_run(id).await.unwrap();
+    db.save_automation_settings(&AutomationSettingsRecord {
+        target_repository: REPOSITORY.into(),
+        workflow_repository: fixture.bundle.source.repository.clone(),
+        workflow_path: fixture.bundle.source.path.clone(),
+        workflow_ref: "main".into(),
+        approval_scope: None,
+    })
+    .await
+    .unwrap();
+    db.save_github_app_connection(1, "fixture", &[0; 32])
+        .await
+        .unwrap();
+    db.set_github_installation(1).await.unwrap();
+    db.set_github_repositories(&[REPOSITORY.into()])
+        .await
+        .unwrap();
+
+    let producer_output = json!({
+        "apiVersion": "autofactum.dev/implementation-artifact/v1alpha1",
+        "repository": REPOSITORY, "baseSha": fixture.grant.inspected_base,
+        "changes": [{"kind":"add", "path":changed_path, "content":content}]
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a2a_url = format!("http://{}/a2a/v1", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let a2a_calls = calls.clone();
+    let answer = producer_output.clone();
+    let pin = fixture.grant.inspected_base.clone();
+    let a2a = Router::new().route("/a2a/v1", post(move |Json(body): Json<Value>| {
+        let (calls, answer, pin) = (a2a_calls.clone(), answer.clone(), pin.clone());
+        async move {
+            let message = &body["params"]["message"];
+            let message_id = message["messageId"].as_str().unwrap();
+            let text = message["parts"][0]["text"].as_str().unwrap();
+            let output = if text == "Reply with exactly OPENCLAW_READY. Do not use tools." {
+                "OPENCLAW_READY".to_string()
+            } else {
+                assert_eq!(message_id, format!("autofactum-{}-implement", id.into_uuid()));
+                assert!(text.contains(&format!(
+                    "Trusted candidate context: repository \"{REPOSITORY}\", exact inspected Git commit {pin}."
+                )));
+                calls.fetch_add(1, Ordering::SeqCst);
+                answer.to_string()
+            };
+            Json(json!({"jsonrpc":"2.0","id":message_id,"result":{"task":{
+                "id":format!("task-{message_id}"),"contextId":message["contextId"].as_str().unwrap_or("probe-context"),
+                "status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"parts":[{"text":output}]}]
+            }}}))
+        }
+    }));
+    let a2a_server = tokio::spawn(async move { axum::serve(listener, a2a).await.unwrap() });
+    let token = fixture.root.path().join("a2a-token");
+    OpenClawA2aService::new(db.clone(), token.clone())
+        .configure(a2a_url, "restricted".into(), "fixture-peer-token".into())
+        .await
+        .unwrap();
+    let root = fixture.root.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["grants", "scratch"] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join(name))
+            .unwrap();
+    }
+    let evidence = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(evidence.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["intake", "published"] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(evidence.path().join(name))
+            .unwrap();
+    }
+    let ocr = PathBuf::from(std::env::var_os("AUTOFACUM_EVIDENCE_TESSERACT").unwrap());
+    let tessdata = PathBuf::from(std::env::var_os("AUTOFACUM_EVIDENCE_TESSDATA").unwrap());
+    let slot = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(slot.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let grant_id = Uuid::now_v7();
+    let grant_path = root.join("grants").join(format!("{}.json", id.into_uuid()));
+    let hex = |digest: [u8; 32]| {
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let grant = json!({
+        "runId": id, "runInputSha256": hex(run.input_sha256),
+        "blueprintSha256": hex(fixture.grant.blueprint_sha256), "repository": REPOSITORY,
+        "inspectedBase": fixture.grant.inspected_base, "localRepository": source,
+        "textPaths": [changed_path], "secretPatterns": ["FIXTURE_SECRET"],
+        "reviewArtifactNames": ["review.png"],
+        "dockerReview": {"slot":slot.path(), "grantId":grant_id}
+    });
+    let write = |path: &Path, bytes: &[u8]| {
+        let f = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+        f.as_file().write_all(bytes).unwrap();
+        f.as_file().sync_all().unwrap();
+        f.persist(path).unwrap();
+    };
+    let grant_bytes = serde_json::to_vec(&grant).unwrap();
+    let remote = Arc::new(Mutex::new(Remote {
+        run_id: id,
+        changed_path: changed_path.into(),
+        changed_content_base64: STANDARD.encode(content),
+        base: fixture.grant.inspected_base.clone(),
+        base_tree: git(source, &["rev-parse", "HEAD^{tree}"]),
+        tree: String::new(),
+        branch: artifact_staging::artifact_pr_head_branch(id, "pr"),
+        digest: String::new(),
+        message: None,
+        published_ref: false,
+        pull: None,
+        reads: 0,
+        writes: vec![],
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().fallback(github).with_state(remote.clone());
+    let github_server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let advance = || async {
+        let credentials = Arc::new(Credentials);
+        // No script runner or Docker client exists in this Harness.
+        let harness = Harness {
+            repository: db.clone(),
+            reader: GithubRepositoryReader::new(credentials.clone()).unwrap(),
+            intake: CredentialedGithubIssueIntake::new(
+                credentials.clone(),
+                db.clone(),
+                "http://factory.invalid".into(),
+            ),
+            output: GovernedGithubOutput::new(
+                Arc::new(HttpGithubWriteApi::with_base_url(url.clone()).unwrap()),
+                credentials.clone(),
+                db.clone(),
+            ),
+            exact_output: artifact_staging::GithubArtifactPrProvider::for_loopback_fixture(
+                credentials,
+                &url,
+            )
+            .unwrap(),
+            openclaw: OpenClawA2aService::new(db.clone(), token.clone()),
+            runner: ScriptRunnerClient::new("http://127.0.0.1:1".into()).unwrap(),
+            candidate_provision: None,
+        }
+        .with_candidate_provision(root)
+        .unwrap()
+        .with_candidate_evidence(evidence.path(), ocr.clone(), tessdata.clone())
+        .unwrap();
+        harness
+            .advance_run(db.load_run(id).await.unwrap(), &fixture.bundle)
+            .await
+    };
+    assert!(!advance().await.unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    write(&grant_path, &grant_bytes);
+    assert!(advance().await.unwrap()); // ordinary scheduler claims and completes producer
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!advance().await.unwrap()); // no candidate script/native fallback
+    assert_eq!(
+        db.load_candidate_test_receipt(id, "test").await.unwrap(),
+        None
+    );
+    let pinned = inspect_artifact_test(db, id, &fixture.grant).await.unwrap();
+    assert_eq!(
+        pinned.implementation_output_sha256,
+        digest_json(&producer_output).unwrap()
+    );
+    let coordinate = |describe: bool| {
+        let mut command = tokio::process::Command::new("/usr/bin/python3");
+        command
+            .arg("-I")
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../scripts/coordinate-offline-candidate-docker.py"),
+            )
+            .arg("--docker-review")
+            .arg("--profile")
+            .arg("browser-evidence")
+            .arg("--worker")
+            .arg(std::env::var_os("AUTOFACTUM_TEST_WORKER_BINARY").unwrap())
+            .arg("--candidate-root")
+            .arg(root)
+            .arg("--run")
+            .arg(id.into_uuid().to_string())
+            .arg("--slot")
+            .arg(slot.path())
+            .arg("--grant")
+            .arg(grant_id.to_string())
+            .arg("--node-distribution")
+            .arg(std::env::var_os("AUTOFACTUM_PREFLIGHT_NODE").unwrap())
+            .arg("--cache-seed")
+            .arg(std::env::var_os("AUTOFACTUM_PREFLIGHT_CACHE").unwrap())
+            .env(
+                "DATABASE_URL",
+                pool.connect_options().to_url_lossy().as_str(),
+            )
+            .env("AUTOFACUM_CANDIDATE_EVIDENCE_ROOT", evidence.path())
+            .env("AUTOFACUM_EVIDENCE_TESSERACT", &ocr)
+            .env("AUTOFACUM_EVIDENCE_TESSDATA", &tessdata);
+        if describe {
+            command.arg("--describe");
+        }
+        async move { command.output().await.unwrap() }
+    };
+    let proposed = coordinate(true).await;
+    assert!(
+        proposed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&proposed.stderr)
+    );
+    assert_eq!(fs::read_dir(slot.path()).unwrap().count(), 0);
+    let docker_grant: Value = serde_json::from_slice(&proposed.stdout).unwrap();
+    write(&slot.path().join("grant.json"), &proposed.stdout);
+    let pass = coordinate(false).await;
+    assert!(
+        pass.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+    let marker = slot.path().join("coordinator-dispatch.json");
+    let dispatch = fs::metadata(&marker).unwrap();
+    assert!(coordinate(false).await.status.success());
+    assert_eq!(
+        fs::metadata(&marker).unwrap().modified().unwrap(),
+        dispatch.modified().unwrap()
+    );
+    let pending = || async { db.list_pending_approvals().await.unwrap() };
+    assert!(pending().await.is_empty());
+    assert!(advance().await.unwrap()); // request manual digest approval
+    assert_eq!(remote.lock().unwrap().reads, 0);
+    let approval = pending().await.pop().unwrap();
+    assert_eq!(approval.policy, "manual");
+    assert!(
+        db.approve_node(id, "pr", &[0; 32], "fixture-reviewer")
+            .await
+            .is_err()
+    );
+    db.approve_node(id, "pr", &approval.action_sha256, "fixture-reviewer")
+        .await
+        .unwrap();
+    fs::remove_file(&grant_path).unwrap();
+    assert!(!advance().await.unwrap());
+    write(&grant_path, &grant_bytes);
+    let mut changed = grant.clone();
+    changed["dockerReview"]["grantId"] = json!(Uuid::now_v7());
+    write(&grant_path, &serde_json::to_vec(&changed).unwrap());
+    assert!(advance().await.is_err());
+    write(&grant_path, &grant_bytes);
+    let profile_grant_path = slot.path().join("grant.json");
+    let mut wrong_profile = docker_grant.clone();
+    wrong_profile["profile"]["policySha256"] = json!(hex([0; 32]));
+    write(
+        &profile_grant_path,
+        &serde_json::to_vec(&wrong_profile).unwrap(),
+    );
+    assert!(advance().await.is_err());
+    assert!(!coordinate(false).await.status.success());
+    write(&profile_grant_path, &proposed.stdout);
+    for file in ["receipt.json", "review.png"] {
+        let path = slot.path().join(file);
+        let original = fs::read(&path).unwrap();
+        write(&path, b"changed");
+        assert!(advance().await.is_err(), "accepted changed {file}");
+        assert!(!coordinate(false).await.status.success());
+        write(&path, &original);
+    }
+    let receipt = db
+        .load_candidate_test_receipt(id, "test")
+        .await
+        .unwrap()
+        .unwrap();
+    let replace = |value: Value| {
+        sqlx::query(
+        "UPDATE candidate_test_receipts SET receipt = $1 WHERE run_id = $2 AND node_id = 'test'"
+    ).bind(value).bind(id.into_uuid()).execute(&pool)
+    };
+    replace(json!({"kind":"isolated-docker-test-v1"}))
+        .await
+        .unwrap();
+    assert!(advance().await.is_err());
+    replace(receipt).await.unwrap();
+    {
+        let mut remote = remote.lock().unwrap();
+        assert_eq!(remote.reads, 0);
+        assert!(remote.writes.is_empty());
+        remote.tree = docker_grant["candidate"]["tree_sha"]
+            .as_str()
+            .unwrap()
+            .into();
+        remote.digest = hex(approval.action_sha256);
+    }
+    assert!(matches!(
+        advance().await,
+        Err(HarnessError::Candidate(HandoffError::Unresolved))
+    ));
+    assert_eq!(remote.lock().unwrap().writes.len(), 5);
+    assert!(advance().await.unwrap()); // only readback after lost acknowledgement
+    assert_eq!(remote.lock().unwrap().writes.len(), 5);
+    let png = fs::read(slot.path().join("review.png")).unwrap();
+    let image_sha = hex(Sha256::digest(&png).into());
+    let published = evidence
+        .path()
+        .join("published")
+        .join(hex(approval.action_sha256));
+    assert_eq!(fs::read(published.join(&image_sha)).unwrap(), png);
+    assert_eq!(
+        fs::read_dir(evidence.path().join("intake"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(advance().await.unwrap());
+    assert_eq!(db.load_run(id).await.unwrap().status, RunStatus::Succeeded);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM workflow_runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    a2a_server.abort();
+    github_server.abort();
+}

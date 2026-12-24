@@ -206,9 +206,24 @@ impl ReviewEvidenceStore {
         let receipt = candidate.receipt();
         if receipt.identity.repository != prepared.repository()
             || receipt.base_sha() != prepared.base_sha()
-            || receipt.identity.batch_sha256 != hex(prepared.manifest_sha256())
-            || descriptors.is_empty()
-            || image_digest(&descriptors) != receipt.evidence_sha256
+            || match &action.test.docker_review {
+                Some(binding) => {
+                    // The Docker-tested batch is text-only. The independently
+                    // validated attachment must match the approved test proof.
+                    receipt.evidence_sha256.is_some()
+                        || descriptors.len() != 1
+                        || prepared.review_artifacts().first().is_none_or(|image| {
+                            image.name() != crate::offline_docker::SCREENSHOT_NAME
+                                || <[u8; 32]>::from(Sha256::digest(image.bytes()))
+                                    != binding.screenshot_sha256
+                        })
+                }
+                None => {
+                    receipt.identity.batch_sha256 != hex(prepared.manifest_sha256())
+                        || descriptors.is_empty()
+                        || image_digest(&descriptors) != receipt.evidence_sha256
+                }
+            }
         {
             return Err(EvidenceError::Mismatch);
         }

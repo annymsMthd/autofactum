@@ -20,6 +20,7 @@ pub struct IsolatedDockerReconciliation {
     pub state: OfflineDockerState,
     pub staging_key: String,
     pub(super) capture: Option<VerifiedCapture>,
+    tested_candidate: Option<(VerifiedCandidate, CandidateTestReceipt)>,
 }
 
 pub(super) struct VerifiedCapture {
@@ -50,12 +51,55 @@ pub async fn reconcile_isolated_docker_run(
     profile: OfflineDockerProfile,
     evidence: Option<OfflineDockerEvidenceConfig>,
 ) -> Result<IsolatedDockerReconciliation, HarnessError> {
+    reconcile_operator_run(
+        repository, root, run_id, slot, grant_id, profile, evidence, false,
+    )
+    .await
+}
+
+pub async fn reconcile_docker_review_run(
+    repository: PgRunRepository,
+    root: &Path,
+    run_id: RunId,
+    slot: &Path,
+    grant_id: Uuid,
+    evidence: OfflineDockerEvidenceConfig,
+) -> Result<IsolatedDockerReconciliation, HarnessError> {
+    reconcile_operator_run(
+        repository,
+        root,
+        run_id,
+        slot,
+        grant_id,
+        OfflineDockerProfile::BrowserEvidence,
+        Some(evidence),
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_operator_run(
+    repository: PgRunRepository,
+    root: &Path,
+    run_id: RunId,
+    slot: &Path,
+    grant_id: Uuid,
+    profile: OfflineDockerProfile,
+    evidence: Option<OfflineDockerEvidenceConfig>,
+    review: bool,
+) -> Result<IsolatedDockerReconciliation, HarnessError> {
     if (profile == OfflineDockerProfile::BrowserEvidence) != evidence.is_some() {
         return Err(HarnessError::ArtifactIntakeDenied);
     }
     let mut provision = CandidateProvision::open(root)?;
     if let Some(evidence) = evidence {
         provision.configure_evidence(&evidence.root, evidence.tesseract, evidence.tessdata)?;
+    }
+    if review {
+        let (bundle, grant, binding) =
+            load_review_grant(&repository, &provision, run_id, slot, grant_id).await?;
+        return reconcile_review(&repository, &provision, &bundle, &grant, binding, false).await;
     }
     reconcile_with_provision(
         &repository,
@@ -67,6 +111,106 @@ pub async fn reconcile_isolated_docker_run(
         false,
     )
     .await
+}
+
+async fn load_review_grant(
+    repository: &PgRunRepository,
+    provision: &CandidateProvision,
+    run_id: RunId,
+    slot: &Path,
+    grant_id: Uuid,
+) -> Result<(WorkflowBundle, ArtifactTestGrant, [u8; 32]), HarnessError> {
+    let run = repository.load_run(run_id).await?;
+    let pinned = repository
+        .load_blueprint_version(run.blueprint_version_id)
+        .await?;
+    if digest_json(&pinned.definition)? != pinned.content_sha256 {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    let bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
+    bundle.validate()?;
+    let (grant, binding) = provision
+        .grant(repository, &run, &bundle, false)
+        .await?
+        .ok_or(HarnessError::ArtifactIntakeDenied)?;
+    let docker = grant
+        .docker_review
+        .as_ref()
+        .ok_or(HarnessError::ArtifactIntakeDenied)?;
+    if docker.slot != slot || docker.grant_id != grant_id {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    Ok((bundle, grant, binding))
+}
+
+/// Derive the operator's exact grant proposal from the normal producer's
+/// durable output. This does not write a slot grant, request, or test receipt.
+pub async fn describe_docker_review_run(
+    repository: PgRunRepository,
+    root: &Path,
+    run_id: RunId,
+    slot: &Path,
+    grant_id: Uuid,
+    evidence: OfflineDockerEvidenceConfig,
+) -> Result<OfflineDockerGrant, HarnessError> {
+    let mut provision = CandidateProvision::open(root)?;
+    provision.configure_evidence(&evidence.root, evidence.tesseract, evidence.tessdata)?;
+    let (_, grant, binding) =
+        load_review_grant(&repository, &provision, run_id, slot, grant_id).await?;
+    OfflineDockerScheduler::open(slot).map_err(denied)?;
+    if !grant
+        .evidence
+        .as_ref()
+        .is_some_and(|evidence| evidence.allows_offline_capture(slot))
+        || std::fs::read_dir(slot)
+            .map_err(|_| HarnessError::ArtifactIntakeDenied)?
+            .next()
+            .is_some()
+    {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    let pinned = inspect_artifact_test(&repository, run_id, &grant).await?;
+    if pinned.tested.status != NodeExecutionStatus::Pending
+        || repository
+            .load_candidate_test_receipt(run_id, &pinned.tested.node_id)
+            .await?
+            .is_some()
+    {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    repository
+        .verify_candidate_test_intake(run_id, &pinned.producer_id, &binding)
+        .await?;
+    let text = ArtifactTestGrant {
+        evidence: None,
+        ..grant.clone()
+    };
+    let prepared = prepare_candidate(&text, pinned.manifest, vec![]).await?;
+    let candidate = stage_candidate(
+        provision.staging.clone(),
+        run_id,
+        &text,
+        &pinned.producer_id,
+        prepared,
+        false,
+    )
+    .await?;
+    provision.source_grant_binding(run_id, binding).verify()?;
+    let blueprint = grant
+        .blueprint_sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    OfflineDockerGrant::describe(
+        &candidate,
+        OfflineDockerTask {
+            grant_id,
+            blueprint_sha256: &blueprint,
+            test_node: &pinned.tested.node_id,
+            profile: OfflineDockerProfile::BrowserEvidence,
+        },
+    )
+    .map_err(denied)
 }
 
 pub(super) async fn reconcile_with_provision(
@@ -132,6 +276,74 @@ pub(super) async fn reconcile_with_provision(
     .await
 }
 
+async fn reconcile_review(
+    repository: &PgRunRepository,
+    provision: &CandidateProvision,
+    bundle: &WorkflowBundle,
+    grant: &ArtifactTestGrant,
+    binding: [u8; 32],
+    verify_only: bool,
+) -> Result<IsolatedDockerReconciliation, HarnessError> {
+    let (producer, _) = route(bundle)?.ok_or(HarnessError::ArtifactIntakeDenied)?;
+    let docker = grant
+        .docker_review
+        .as_ref()
+        .ok_or(HarnessError::ArtifactIntakeDenied)?;
+    repository
+        .verify_candidate_test_intake(grant.run_id, &producer.id, &binding)
+        .await?;
+    reconcile_isolated_docker_test(
+        repository,
+        grant,
+        provision.staging.clone(),
+        IsolatedDockerTest {
+            slot: &docker.slot,
+            grant_id: docker.grant_id,
+            profile: OfflineDockerProfile::BrowserEvidence,
+            source_grant: Some(provision.source_grant_binding(grant.run_id, binding)),
+            verify_only,
+        },
+    )
+    .await
+}
+
+pub(super) async fn recover_docker_review(
+    repository: &PgRunRepository,
+    provision: &CandidateProvision,
+    bundle: &WorkflowBundle,
+    grant: &ArtifactTestGrant,
+    binding: [u8; 32],
+) -> Result<
+    (
+        VerifiedCandidate,
+        CandidateTestReceipt,
+        Arc<PreparedImplementationArtifact>,
+    ),
+    HarnessError,
+> {
+    let outcome = reconcile_review(repository, provision, bundle, grant, binding, true).await?;
+    let (candidate, test) = outcome
+        .tested_candidate
+        .ok_or(HarnessError::ArtifactIntakeDenied)?;
+    let capture = outcome.capture.ok_or(HarnessError::ArtifactIntakeDenied)?;
+    let pinned = inspect_artifact_test(repository, grant.run_id, grant).await?;
+    if capture.output != pinned.implementation_output_sha256 {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    let image = autofactum_workflow_schema::ReviewArtifact {
+        name: crate::offline_docker::SCREENSHOT_NAME.into(),
+        media_type: "image/png".into(),
+        sha256: format!("{:x}", Sha256::digest(&capture.bytes)),
+        size_bytes: capture.bytes.len(),
+        content_base64: {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(capture.bytes)
+        },
+    };
+    let prepared = prepare_candidate(grant, pinned.manifest, vec![image]).await?;
+    Ok((candidate, test, prepared))
+}
+
 pub(super) async fn reconcile_isolated_docker_test(
     repository: &PgRunRepository,
     grant: &ArtifactTestGrant,
@@ -157,9 +369,12 @@ pub(super) async fn reconcile_isolated_docker_test(
         ..
     } = inspect_artifact_test(repository, run_id, &text_grant).await?;
     let (_, test) = route(&bundle)?.ok_or(HarnessError::ArtifactIntakeDenied)?;
-    // Never let an offline result unlock any downstream workflow step.
+    // Only the separately authorized same-Run route can unlock a PR.
+    let review = docker_review_workflow(&bundle);
     let capture = config.profile == OfflineDockerProfile::BrowserEvidence;
-    if bundle.workflow.spec.nodes.len() != 2
+    if review != grant.docker_review.is_some()
+        || (review && (!capture || config.source_grant.is_none()))
+        || (!review && bundle.workflow.spec.nodes.len() != 2)
         || capture != grant.evidence.is_some()
         || grant.evidence.as_ref().is_some_and(|evidence| {
             !evidence.allows_offline_capture(config.slot)
@@ -195,7 +410,7 @@ pub(super) async fn reconcile_isolated_docker_test(
     let approved = OfflineDockerGrant::describe(&candidate, task).map_err(denied)?;
     slot.check_grant(&approved).map_err(denied)?;
     let intake = digest_json(&json!({
-        "kind": "isolated-docker-test-v1",
+        "kind": if review { "docker-review-test-v1" } else { "isolated-docker-test-v1" },
         "grant": approved,
         "slot": config.slot.to_str().ok_or(HarnessError::ArtifactIntakeDenied)?,
         "run_input": run.input_sha256,
@@ -227,6 +442,7 @@ pub(super) async fn reconcile_isolated_docker_test(
     let grant_id = config.grant_id;
     let profile = config.profile;
     let test_node = test.id.clone();
+    let verified_candidate = (review && config.verify_only).then(|| candidate.clone());
     let (state, proof) = tokio::task::spawn_blocking(move || {
         let scan = |png: &[u8]| {
             evidence
@@ -259,6 +475,7 @@ pub(super) async fn reconcile_isolated_docker_test(
         state,
         staging_key,
         capture: None,
+        tested_candidate: None,
     };
     if config.verify_only && (outcome.state != OfflineDockerState::Passed || proof.is_none()) {
         return Err(HarnessError::ArtifactIntakeDenied);
@@ -282,7 +499,7 @@ pub(super) async fn reconcile_isolated_docker_test(
             .ok_or(HarnessError::ArtifactIntakeDenied)?,
     )?;
     let receipt = json!({
-        "kind": "isolated-docker-test-v1",
+        "kind": if review { "docker-review-test-v1" } else { "isolated-docker-test-v1" },
         "intake_sha256": intake,
         "output_sha256": digest_json(&output)?,
         "handoff": proof,
@@ -323,6 +540,16 @@ pub(super) async fn reconcile_isolated_docker_test(
             return Err(HarnessError::ArtifactIntakeDenied);
         }
         binding.verify()?;
+        if let Some(candidate) = verified_candidate {
+            let test_receipt = CandidateTestReceipt::from_docker_review(
+                candidate.receipt().clone(),
+                test.id.clone(),
+                runtime,
+                digest_json(&receipt)?,
+                Sha256::digest(&bytes).into(),
+            );
+            outcome.tested_candidate = Some((candidate, test_receipt));
+        }
         outcome.capture = Some(VerifiedCapture {
             repository: grant.repository.clone(),
             base: grant.inspected_base.clone(),

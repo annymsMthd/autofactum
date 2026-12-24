@@ -1249,7 +1249,70 @@ OCR denial/recovery using the test scanner:
 cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_isolated_docker_browser_evidence -- --ignored --nocapture
 ```
 
-#### Opt-in operator Docker screenshot handoff (#80 / #90)
+#### Same-Run Docker Browser Evidence to manual PR review (#80)
+
+Use this disabled-by-default route only on a disposable, explicitly reviewed
+Run. On its pinned workflow, set `autofactum.dev/candidate-test: test` and
+`autofactum.dev/docker-review-test: v1`; do not use the offline-only marker.
+The three nodes are one normal `openclaw.a2a` producer, its single read-only
+candidate test node, and its sole direct `github.pull-request` dependent with
+`approval: {policy: manual}`. The test schema must accept
+`{"status":"passed"}`. The Docker profile owns the commands; the worker
+never dispatches this test node's script or calls a native/Lightweight runner.
+
+Use the existing private candidate and evidence roots and OCR configuration.
+Before the producer is eligible, install its ordinary private Run grant with
+the exact reviewed repository, base and paths, plus:
+
+```json
+{
+  "reviewArtifactNames": ["review.png"],
+  "dockerReview": {
+    "slot": "/absolute/private/empty-slot",
+    "grantId": "<non-nil UUID>"
+  }
+}
+```
+
+Keep the slot outside the repository, candidate and evidence roots. Omit
+`allowDockerReviewHandoff`; neither a destination Run nor a manual intake
+sidecar is used. Let the normal worker dispatch the producer and persist its
+output and grant binding. With the same private configuration, use the
+existing operator coordinator arguments above plus
+`--docker-review --profile browser-evidence --describe`. It prints an exact
+slot grant proposal derived from that producer result without claiming the
+test or writing to the slot. Review the proposed candidate and profile,
+then install the reviewed JSON at `<slot>/grant.json` atomically, mode
+0600, without replacement. Run the same command without `--describe` to
+dispatch one Docker attempt. Both steps invoke the socket-denied worker;
+only the operator adapter has Docker access.
+
+The ordinary worker requests the exact manual PR approval only after
+successful Docker reconciliation. The approval binds the tested candidate,
+profile, durable Docker proof and screenshot digest. The worker rechecks
+the current Run grant, exact slot grant/profile, candidate, receipt and
+original OCR-scanned PNG on recovery and before publication. Keep the whole
+private slot until the PR and private evidence record are reconciled. A
+missing or changed binding does not permit replacing the PNG, rerunning
+Docker, switching profiles, or recreating the Run. A lost GitHub
+acknowledgement remains read-only on restart. No new reviewer or merge
+authority is conferred.
+
+Verify with a disposable TCP PostgreSQL database, the pinned Docker
+images, Node distribution and npm cache above, the freshly built worker,
+and real local Tesseract with English data:
+
+```sh
+cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_same_run_docker_review -- --ignored --nocapture
+```
+
+The test uses normal producer dispatch with a loopback A2A peer and a
+loopback GitHub provider; it does not exercise production intake or
+credentials.
+
+#### Earlier cross-Run operator screenshot fixture (#80 / #90)
+
+This separately gated fixture is not the same-Run canary path.
 
 Use only with an isolated offline Browser Evidence Run and a separately
 authorized destination Run in the same disposable database. Before binding

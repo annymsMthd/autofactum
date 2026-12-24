@@ -43,6 +43,15 @@ pub struct CandidateTestReceipt {
     runtime_sha256: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution: Option<TestExecutionBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    docker_review: Option<DockerReviewBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DockerReviewBinding {
+    receipt_sha256: [u8; 32],
+    screenshot_sha256: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +62,25 @@ struct TestExecutionBinding {
 }
 
 impl CandidateTestReceipt {
+    pub(crate) fn from_docker_review(
+        candidate: CandidateReceipt,
+        test_node: String,
+        runtime_sha256: [u8; 32],
+        receipt_sha256: [u8; 32],
+        screenshot_sha256: [u8; 32],
+    ) -> Self {
+        Self {
+            candidate,
+            test_node,
+            runtime_sha256,
+            execution: None,
+            docker_review: Some(DockerReviewBinding {
+                receipt_sha256,
+                screenshot_sha256,
+            }),
+        }
+    }
+
     pub(crate) fn bind_execution(
         &mut self,
         profile: CandidateProfileIdentity,
@@ -72,7 +100,8 @@ impl CandidateTestReceipt {
         command_sha256: &[u8; 32],
         runtime_sha256: &[u8; 32],
     ) -> bool {
-        &self.candidate == candidate
+        self.docker_review.is_none()
+            && &self.candidate == candidate
             && self.test_node == node
             && &self.runtime_sha256 == runtime_sha256
             && self.execution.as_ref().is_some_and(|binding| {
@@ -104,6 +133,10 @@ impl ArtifactPullRequest {
 
     pub(crate) fn runtime_sha256(&self) -> &[u8; 32] {
         self.test.runtime_sha256()
+    }
+
+    pub(crate) fn matches_test_receipt(&self, test: &CandidateTestReceipt) -> bool {
+        &self.test == test
     }
 
     pub fn modes(&self) -> &BTreeMap<String, String> {
@@ -252,6 +285,7 @@ impl VerifiedCandidate {
             test_node: test_node.into(),
             runtime_sha256,
             execution: None,
+            docker_review: None,
         })
     }
 
@@ -405,7 +439,7 @@ impl VerifiedCandidate {
         approved_digest: &[u8; 32],
         provider: &impl ArtifactPrProvider,
     ) -> Result<GithubPullRequestResult, HandoffError> {
-        if action.candidate().evidence_sha256.is_some() {
+        if action.candidate().evidence_sha256.is_some() || action.test.docker_review.is_some() {
             return Err(HandoffError::EvidenceRequired);
         }
         self.submit_pull_request_inner(action, approved_digest, provider)

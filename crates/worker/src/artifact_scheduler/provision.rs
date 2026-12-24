@@ -36,6 +36,15 @@ struct GrantFile {
     review_artifact_names: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     allow_docker_review_handoff: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    docker_review: Option<DockerReviewGrant>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct DockerReviewGrant {
+    pub(super) slot: PathBuf,
+    pub(super) grant_id: Uuid,
 }
 
 struct Guard {
@@ -217,7 +226,20 @@ impl CandidateProvision {
         else {
             return Ok(None);
         };
-        if !file.profile.is_admitted() {
+        if !file.profile.is_admitted()
+            || docker_review_workflow(bundle) != file.docker_review.is_some()
+            || file.docker_review.as_ref().is_some_and(|docker| {
+                docker.grant_id.is_nil()
+                    || !docker.slot.is_absolute()
+                    || self.overlaps_root(&docker.slot)
+                    || overlaps(&docker.slot, &file.local_repository)
+                    || file.allow_docker_review_handoff
+                    || file.review_artifact_names.len() != 1
+                    || !file
+                        .review_artifact_names
+                        .contains(crate::offline_docker::SCREENSHOT_NAME)
+            })
+        {
             return Err(HarnessError::ArtifactIntakeDenied);
         }
         let blueprint_sha256 = digest_json(&serde_json::to_value(bundle)?)?;
@@ -310,6 +332,7 @@ impl CandidateProvision {
                     local_repository,
                     guard,
                     evidence,
+                    docker_review: file.docker_review,
                 },
                 binding,
             )))

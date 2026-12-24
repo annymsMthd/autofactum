@@ -9,6 +9,7 @@ use std::{
 pub(super) struct Trial {
     pub(super) fixture: Fixture,
     pub(super) slot: PathBuf,
+    _slot_root: tempfile::TempDir,
     pub(super) grant_id: uuid::Uuid,
     profile: OfflineDockerProfile,
     pub(super) candidate: VerifiedCandidate,
@@ -110,10 +111,9 @@ impl Trial {
         )
         .await
         .unwrap();
-        let slot = evidence
-            .as_ref()
-            .map_or(fixture.root.path(), |d| d.path())
-            .join("docker-slot");
+        let slot_root = tempfile::tempdir_in("/tmp").unwrap();
+        fs::set_permissions(slot_root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = slot_root.path().join("docker-slot");
         fs::create_dir(&slot).unwrap();
         fs::set_permissions(&slot, fs::Permissions::from_mode(0o700)).unwrap();
         let grant_id = uuid::Uuid::now_v7();
@@ -135,6 +135,7 @@ impl Trial {
         Self {
             fixture,
             slot,
+            _slot_root: slot_root,
             grant_id,
             profile,
             candidate,
@@ -474,8 +475,11 @@ impl Trial {
         let mut command = tokio::process::Command::new("/usr/bin/python3");
         self.evidence_env(&mut command);
         let path = |name: &str| {
-            real.then(|| PathBuf::from(std::env::var_os(name).unwrap()))
-                .unwrap_or_else(|| self.slot.join("missing-fixture"))
+            if real {
+                PathBuf::from(std::env::var_os(name).unwrap())
+            } else {
+                self.slot.join("missing-fixture")
+            }
         };
         command
             .env(

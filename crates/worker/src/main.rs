@@ -21,8 +21,16 @@ async fn main() -> anyhow::Result<()> {
     args.next();
     if let Some(mode) = args.next() {
         #[cfg(unix)]
-        if mode == "--reconcile-isolated-docker" {
-            return reconcile_isolated_docker(args.collect()).await;
+        if mode == "--reconcile-isolated-docker"
+            || mode == "--reconcile-docker-review"
+            || mode == "--describe-docker-review"
+        {
+            return reconcile_isolated_docker(
+                args.collect(),
+                mode != "--reconcile-isolated-docker",
+                mode == "--describe-docker-review",
+            )
+            .await;
         }
         anyhow::bail!("unsupported worker arguments");
     }
@@ -165,7 +173,11 @@ async fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-async fn reconcile_isolated_docker(args: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
+async fn reconcile_isolated_docker(
+    args: Vec<std::ffi::OsString>,
+    review: bool,
+    describe: bool,
+) -> anyhow::Result<()> {
     use autofactum_worker::offline_docker::{OfflineDockerProfile, OfflineDockerState};
 
     let (machine, args) = match args.as_slice() {
@@ -192,6 +204,10 @@ async fn reconcile_isolated_docker(args: Vec<std::ffi::OsString>) -> anyhow::Res
         Some("browser-evidence") => OfflineDockerProfile::BrowserEvidence,
         _ => anyhow::bail!("expected explicit build, browser or browser-evidence profile"),
     };
+    anyhow::ensure!(
+        !review || profile == OfflineDockerProfile::BrowserEvidence,
+        "Docker review requires browser-evidence"
+    );
     let slot = PathBuf::from(slot);
     let root = PathBuf::from(
         std::env::var_os("AUTOFACUM_CANDIDATE_ROOT")
@@ -223,16 +239,37 @@ async fn reconcile_isolated_docker(args: Vec<std::ffi::OsString>) -> anyhow::Res
         .connect(&database_url)
         .await
         .context("offline worker database connection failed")?;
-    let outcome = autofactum_worker::reconcile_isolated_docker_run(
-        autofactum_storage::PgRunRepository::new(pool),
-        &root,
-        run_id,
-        &slot,
-        grant_id,
-        profile,
-        evidence,
-    )
-    .await
+    let repository = autofactum_storage::PgRunRepository::new(pool);
+    if describe {
+        let grant = autofactum_worker::describe_docker_review_run(
+            repository,
+            &root,
+            run_id,
+            &slot,
+            grant_id,
+            evidence.context("missing Docker review evidence configuration")?,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", error.safe_message()))?;
+        println!("{}", serde_json::to_string(&grant)?);
+        return Ok(());
+    }
+    let outcome = if review {
+        autofactum_worker::reconcile_docker_review_run(
+            repository,
+            &root,
+            run_id,
+            &slot,
+            grant_id,
+            evidence.context("missing Docker review evidence configuration")?,
+        )
+        .await
+    } else {
+        autofactum_worker::reconcile_isolated_docker_run(
+            repository, &root, run_id, &slot, grant_id, profile, evidence,
+        )
+        .await
+    }
     .map_err(|error| anyhow::anyhow!("{}", error.safe_message()))?;
     if machine {
         match outcome.state {
@@ -248,6 +285,7 @@ async fn reconcile_isolated_docker(args: Vec<std::ffi::OsString>) -> anyhow::Res
     match outcome.state {
         OfflineDockerState::AwaitingOperator => println!("awaiting operator"),
         OfflineDockerState::Claimed => println!("operator claim pending or interrupted"),
+        OfflineDockerState::Passed if review => println!("same-Run Docker review test passed"),
         OfflineDockerState::Passed => println!("isolated test node passed (offline only)"),
         OfflineDockerState::Failed => anyhow::bail!("isolated Docker test failed"),
     }

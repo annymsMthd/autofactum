@@ -9,7 +9,10 @@ pub use candidate_execution::LocalCandidateTest;
 #[cfg(unix)]
 pub mod offline_docker;
 #[cfg(unix)]
-pub use artifact_scheduler::offline::{OfflineDockerEvidenceConfig, reconcile_isolated_docker_run};
+pub use artifact_scheduler::offline::{
+    OfflineDockerEvidenceConfig, describe_docker_review_run, reconcile_docker_review_run,
+    reconcile_isolated_docker_run,
+};
 #[cfg(unix)]
 pub mod review_evidence;
 
@@ -42,6 +45,16 @@ const CANDIDATE_TEST_ANNOTATION: &str = "autofactum.dev/candidate-test";
 
 const ISOLATED_DOCKER_ANNOTATION: &str = "autofactum.dev/isolated-docker-test";
 
+const DOCKER_REVIEW_ANNOTATION: &str = "autofactum.dev/docker-review-test";
+
+fn docker_review_workflow(bundle: &WorkflowBundle) -> bool {
+    bundle
+        .workflow
+        .metadata
+        .annotations
+        .contains_key(DOCKER_REVIEW_ANNOTATION)
+}
+
 fn isolated_docker_workflow(bundle: &WorkflowBundle) -> bool {
     bundle
         .workflow
@@ -52,6 +65,7 @@ fn isolated_docker_workflow(bundle: &WorkflowBundle) -> bool {
 
 pub fn candidate_workflow(bundle: &WorkflowBundle) -> bool {
     isolated_docker_workflow(bundle)
+        || docker_review_workflow(bundle)
         || bundle
             .workflow
             .metadata
@@ -117,9 +131,6 @@ impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
 impl<A, C> Harness<A, C> {
     /// Only call at worker startup with an operator-controlled private root.
     pub fn with_candidate_provision(mut self, root: &Path) -> Result<Self, HarnessError> {
-        if self.runner.candidate.is_none() {
-            return Err(HarnessError::ArtifactIntakeDenied);
-        }
         self.candidate_provision = Some(artifact_scheduler::CandidateProvision::open(root)?);
         Ok(self)
     }
@@ -444,6 +455,9 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             let Some(provision) = &self.candidate_provision else {
                 return Ok(false);
             };
+            if !docker_review_workflow(bundle) && self.runner.candidate.is_none() {
+                return Ok(false);
+            }
             let Some((grant, binding)) = provision
                 .grant(&self.repository, &run, bundle, node.id == producer.id)
                 .await?
@@ -454,6 +468,11 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 self.repository
                     .verify_candidate_test_intake(run.id, &producer.id, &binding)
                     .await?;
+                // Only the one-shot, socket-denied coordinator can advance the
+                // Docker test. A missing/failed result never falls back.
+                if docker_review_workflow(bundle) {
+                    return Ok(false);
+                }
                 self.run_or_recover_artifact_test(
                     run.id,
                     &grant,

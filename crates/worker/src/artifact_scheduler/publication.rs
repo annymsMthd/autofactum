@@ -65,14 +65,26 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
         self.repository
             .verify_candidate_test_intake(run.id, &producer.id, &binding)
             .await?;
-        let (candidate, test_receipt, prepared, linked) = self
-            .run_or_recover_artifact_test(
+        let docker = grant.docker_review.is_some();
+        let (candidate, test_receipt, prepared, linked) = if docker {
+            let (candidate, receipt, prepared) = offline::recover_docker_review(
+                &self.repository,
+                provision,
+                bundle,
+                &grant,
+                binding,
+            )
+            .await?;
+            (candidate, receipt, prepared, None)
+        } else {
+            self.run_or_recover_artifact_test(
                 run.id,
                 &grant,
                 provision.staging.clone(),
                 &provision.scratch,
             )
-            .await?;
+            .await?
+        };
         let outputs = executions
             .iter()
             .filter(|entry| entry.status == NodeExecutionStatus::Succeeded)
@@ -155,7 +167,7 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
         bundle.validate_output(pr, &output)?;
         let schema = bundle.output_schema_digest(pr)?;
         if let Some(record_sha256) = receipt {
-            if linked.is_some() {
+            if docker || linked.is_some() {
                 provider.verify(&action).await?;
             }
             let publication = CandidateEvidencePublication {
@@ -209,6 +221,21 @@ impl<P: ArtifactPrProvider> AuthorizedProvider<'_, P> {
         {
             return Err(HandoffError::ApprovalMismatch);
         }
+        if grant.docker_review.is_some() {
+            let (_, receipt, _) = offline::recover_docker_review(
+                self.database,
+                self.provision,
+                self.bundle,
+                &grant,
+                binding,
+            )
+            .await
+            .map_err(|_| HandoffError::ApprovalMismatch)?;
+            if !action.matches_test_receipt(&receipt) {
+                return Err(HandoffError::ApprovalMismatch);
+            }
+            return Ok(());
+        }
         let identity = self
             .runner
             .candidate_identity(&grant.profile)
@@ -248,7 +275,7 @@ impl<P: ArtifactPrProvider> ArtifactPrProvider for AuthorizedProvider<'_, P> {
     ) -> Result<ArtifactPrObservation, HandoffError> {
         self.verify(action).await?;
         let observation = self.provider.observe(action).await?;
-        if self.linked.is_some() {
+        if docker_review_workflow(self.bundle) || self.linked.is_some() {
             self.verify(action).await?;
         }
         Ok(observation)
