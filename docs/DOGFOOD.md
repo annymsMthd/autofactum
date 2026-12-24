@@ -597,6 +597,59 @@ proxy behavior, runner/OCR toolchains and aggregate resource limits. A
 reviewed live Autofactum UI issue must still produce a real Run, tested tree,
 matching screenshots and PR without manual reconstruction.
 
+### Task 4.1 deployment acceptance (before enabling intake)
+
+1. Deploy readers and additive migrations with candidate intake still off.
+   The default Compose worker's loopback is not the host runner's loopback;
+   the legacy runner service is not a candidate runner. Keep the dedicated
+   candidate listener on loopback and place its worker in the same network
+   namespace. Do not publish, forward, or proxy the candidate endpoint.
+2. In a disposable copy of that topology, run
+   `python3 scripts/smoke-candidate-toolchain.py <loopback-port> <synthetic-token-file>`.
+   This exercises the actual runner sandbox; passing does not prove a build.
+   Run the pinned canary test commands under the same envelope with trusted,
+   offline dependencies, not developer-home caches or live package downloads.
+   Verify `memory.max=268435456`, `memory.swap.max=0`, `pids.max=64`, and a
+   `cpu.max` quota equal to its period in the service's effective cgroup.
+   Verify descendant membership and observe task rejection, charged tmpfs
+   memory, CPU throttling, and process cleanup using only disposable fixtures.
+   In particular, successful host builds or `node --version` do not show that
+   a Node build can run under the sandbox's inherited address-space limit.
+   Stop if the pinned test doesn't fit: don't silently weaken the isolation
+   or substitute an unrelated test. A different envelope/toolchain is a
+   separate reviewed decision.
+3. In the worker environment, verify the configured real Tesseract binary and
+   matching English trained data using synthetic PNG/WebP fixtures: sanitized
+   text passes, a marker matching the configured secret rules in visible
+   text is rejected, and missing trained data or OCR failure rejects intake.
+   Include transparent text against each background if accepting alpha.
+   Check worker write and API read access as the service UIDs, without
+   widening 0700/0600 permissions. For a split mount, present only the
+   canonical root and a read-only `published` subtree to the API; no intake
+   or private storage mounts belong in the runner or proxy.
+4. Check the actual private HTTPS ingress with a synthetic Run and scoped
+   credential. Preserve the review bearer without using it for the proxy's
+   own authentication; disable proxy/CDN caching, body capture, and credential
+   logging on both catalog and download routes. An authorized current-head
+   request should return the expected catalog and image digest with
+   `Cache-Control: private, no-store`. Repeat the same URLs with no or a wrong
+   credential, a foreign Run, after revocation and after a changed head. No
+   case may return cached bytes or names. Verify upstream denials remain
+   empty non-cacheable 404s; an ingress can independently reject malformed
+   requests (for example, duplicate Authorization headers). Verify the
+   browser clears an open image on denial and the private root is not
+   reachable as static content.
+5. Only after those gates pass, authorize one reviewed UI issue and one exact
+   Run. Capture only sanitized screenshots in a trusted environment and use
+   the digest-bound sidecar intake. Preserve the existing digest-bound manual
+   PR gate. Record the issue and Run IDs, inspected base and tested tree SHAs,
+   test receipt, screenshot names/digests, and PR number/head; verify the
+   tested tree matches the PR tree and the screenshots are outside Git.
+   Do not merge as part of this proof. To roll back, stop new marked intake
+   and reconcile or quarantine pending work by its durable receipts before
+   changing producers. Preserve private evidence and never convert an
+   interrupted patch into an unverified full replacement.
+
 ### Local screenshot preflight (task 3.1)
 
 The Unix worker's `review_evidence::ReviewEvidenceGuard` wraps trusted
