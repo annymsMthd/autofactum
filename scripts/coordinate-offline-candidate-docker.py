@@ -61,13 +61,18 @@ os.execv(sys.argv[1], sys.argv[1:])
 
 def reconcile(args):
     try:
+        env = dict(ENV, DATABASE_URL=os.environ["DATABASE_URL"],
+                   AUTOFACUM_CANDIDATE_ROOT=str(args.candidate_root))
+        if args.profile == "browser-evidence":
+            for key in ("AUTOFACUM_CANDIDATE_EVIDENCE_ROOT", "AUTOFACUM_EVIDENCE_TESSERACT",
+                        "AUTOFACUM_EVIDENCE_TESSDATA"):
+                env[key] = os.environ[key]
         return command(
             ("/usr/bin/python3", "-I", "-c", WITHOUT_UNIX_SOCKETS, str(args.worker),
              "--reconcile-isolated-docker", "--status-v1",
              args.run, str(args.slot), args.grant, args.profile),
             WORKER_TIMEOUT, 4096,
-            dict(ENV, DATABASE_URL=os.environ["DATABASE_URL"],
-                 AUTOFACUM_CANDIDATE_ROOT=str(args.candidate_root)),
+            env,
         )
     except (Denied, OSError, KeyError):
         raise Denied("worker reconciliation denied, failed or timed out") from None
@@ -113,7 +118,7 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--grant", required=True)
-    parser.add_argument("--profile", choices=("build", "browser"), required=True)
+    parser.add_argument("--profile", choices=("build", "browser", "browser-evidence"), required=True)
     args = parser.parse_args()
     try:
         for path in (args.worker, args.candidate_root, args.slot,

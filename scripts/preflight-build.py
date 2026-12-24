@@ -487,13 +487,66 @@ def browser_probe_script():
     return CONTROLS.read_text() + BROWSER.read_text()
 
 
-def run_browser(docker, name, pending, dist, manifest):
-    p = BROWSER_TRIAL
+SCREENSHOT_LIMIT = 512 * 1024
+SCREENSHOT_NAME = "review.png"
+
+
+def browser_probe(capture=False):
     script, driver = browser_probe_script(), BROWSER_DRIVER.read_text()
+    p = BROWSER_TRIAL
+    if capture:
+        # Keep the text-only and native probes byte-for-byte compatible. These
+        # exact hooks fail closed if the shared driver changes shape.
+        def insert(before, body):
+            nonlocal driver
+            require(driver.count(before) == 1, "Browser capture hook drift")
+            driver = driver.replace(before, body + before)
+
+        insert("  assert.ok(!(await page('Page.navigate', {url: origin", """  await page('Emulation.setDeviceMetricsOverride', {
+    width: 960, height: 640, deviceScaleFactor: 1, mobile: false,
+  });
+""")
+        insert("  await call('Browser.close');", """  const {data} = await page('Page.captureScreenshot', {
+    format: 'png', fromSurface: true, captureBeyondViewport: false,
+    clip: {x: 0, y: 0, width: 960, height: 640, scale: 1},
+  });
+  const png = Buffer.from(data, 'base64');
+  assert.ok(png.length > 0 && png.length <= 512 * 1024);
+  writeFileSync('/work/review.png', png, {flag: 'wx', mode: 0o600});
+""")
+        driver = "import {writeFileSync} from 'node:fs';\n" + driver
+        script += """
+test -f /work/review.png && test ! -L /work/review.png || exit 1
+size=$(stat -c '%s' /work/review.png)
+test "$size" -gt 0 && test "$size" -le 524288 || exit 1
+printf 'browser-png-v1 %s\\n' "$size"
+cat /work/review.png
+"""
+        p = p | {"trial_capture_limit_bytes": SCREENSHOT_LIMIT + 4096}
+    return p, script, driver
+
+
+def browser_probe_identity(p, script, driver):
+    return digest(canonical_json({"trial": p, "shell": script, "driver": driver,
+                                  "security": security_options(p)}).encode())
+
+
+def split_browser_capture(output):
+    metrics, marker, frame = output.partition(b"browser-rendered-v1\n")
+    length, separator, png = frame.partition(b"\n")
+    match = re.fullmatch(rb"browser-png-v1 ([1-9][0-9]{0,5})", length)
+    require(marker and separator and match and len(png) == int(match[1])
+            and len(png) <= SCREENSHOT_LIMIT and png.startswith(b"\x89PNG\r\n\x1a\n"),
+            "invalid Browser capture frame")
+    return metrics + marker, png
+
+
+def run_browser(docker, name, pending, dist, manifest, *, capture=False):
+    p, script, driver = browser_probe(capture)
     inputs = {"/dist": dist}
 
     def check_pins():
-        require(browser_probe_script() == script and BROWSER_DRIVER.read_text() == driver,
+        require(browser_probe(capture) == (p, script, driver),
                 "Browser probe drift")
         verify_browser_input(dist.parent, manifest)
 
@@ -503,7 +556,10 @@ def run_browser(docker, name, pending, dist, manifest):
     output, elapsed = run_disposable(docker, name, pending, inputs, p, args, check_pins)
     require(output != b"browser-namespace-unavailable\n",
             "Browser readiness rejected: nested user/PID/network namespace check failed")
-    identity = digest(canonical_json({"trial": p, "shell": script, "driver": driver, "security": security_options(p)}).encode())
+    identity = browser_probe_identity(p, script, driver)
+    if capture:
+        output, png = split_browser_capture(output)
+        return browser_result(output, elapsed, identity), png
     return browser_result(output, elapsed, identity)
 
 

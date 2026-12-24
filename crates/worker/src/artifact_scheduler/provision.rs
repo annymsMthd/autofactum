@@ -5,7 +5,9 @@ use crate::{
     review_evidence::{ReviewEvidenceGuard, SecretRules, SecretScanner, Tesseract},
 };
 use autofactum_storage::RunRecord;
-use autofactum_workflow_schema::{PreparedImplementationArtifact, ReviewArtifact};
+use autofactum_workflow_schema::{
+    PreparedImplementationArtifact, ReviewArtifact, validate_captured_review_image,
+};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
@@ -112,6 +114,28 @@ fn read_private<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&body).map(Some).map_err(denied)
 }
 
+#[derive(Clone)]
+pub(super) struct SourceGrantBinding {
+    directory: PathBuf,
+    run_id: RunId,
+    digest: [u8; 32],
+}
+
+impl SourceGrantBinding {
+    pub(super) fn verify(&self) -> Result<(), HarnessError> {
+        let file = read_private::<GrantFile>(&self.directory, self.run_id, MAX_GRANT_BYTES)?
+            .ok_or(HarnessError::ArtifactIntakeDenied)?;
+        if producer_binding(&file)? != self.digest {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        Ok(())
+    }
+}
+
+fn producer_binding(file: &GrantFile) -> Result<[u8; 32], HarnessError> {
+    digest_json(&json!({"purpose": "candidate-producer/v2", "grant": file}))
+}
+
 impl CandidateProvision {
     pub(crate) fn open(root: &Path) -> Result<Self, HarnessError> {
         let root = private_directory(root)?;
@@ -122,6 +146,18 @@ impl CandidateProvision {
             root,
             evidence: None,
         })
+    }
+
+    pub(super) fn source_grant_binding(
+        &self,
+        run_id: RunId,
+        digest: [u8; 32],
+    ) -> SourceGrantBinding {
+        SourceGrantBinding {
+            directory: self.grants.clone(),
+            run_id,
+            digest,
+        }
     }
 
     pub(crate) fn configure_evidence(
@@ -202,7 +238,7 @@ impl CandidateProvision {
         }
         let evidence = self.evidence.clone();
         tokio::task::spawn_blocking(move || {
-            let binding = digest_json(&json!({"purpose": "candidate-producer/v2", "grant": file}))?;
+            let binding = producer_binding(&file)?;
             let local_repository = file.local_repository.canonicalize().map_err(denied)?;
             if local_repository != file.local_repository || !local_repository.is_dir() {
                 return Err(HarnessError::ArtifactIntakeDenied);
@@ -289,6 +325,27 @@ struct EvidenceIntake {
 impl EvidenceGrant {
     pub(super) fn store(&self) -> &ReviewEvidenceStore {
         &self.private.store
+    }
+
+    pub(super) fn allows_offline_screen(&self, slot: &Path) -> bool {
+        !overlaps(slot, &self.private.root)
+            && self.guard.evidence_names.len() == 1
+            && self
+                .guard
+                .evidence_names
+                .contains(crate::offline_docker::SCREENSHOT_NAME)
+    }
+
+    pub(super) fn scan_offline_screen(&self, png: &[u8]) -> Result<(), ArtifactError> {
+        let guard = ReviewEvidenceGuard::new(&*self.guard, &*self.scanner, &self.private.ocr);
+        validate_captured_review_image(
+            &self.guard.repository,
+            crate::offline_docker::SCREENSHOT_NAME,
+            "image/png",
+            png,
+            &ArtifactPolicy::default(),
+            &guard,
+        )
     }
 
     pub(super) fn prepare(

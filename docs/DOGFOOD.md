@@ -1128,7 +1128,8 @@ and repository allowlist, and the exact operator `grant.json` in the slot.
 Use the disposable test fixtures below to prepare this state. This mode does
 not import Runs, run the producer or workflow script, migrate the database,
 offer an alternative runner, transition the Run to success, or open review,
-publication or approval. Image grants are rejected.
+publication or approval. Image grants are rejected by the text-only profiles;
+the separate offline capture profile below requires one exact image grant.
 
 The scheduler stages the exact authorized candidate and reserves the
 database intake binding before publishing the private handoff request.
@@ -1205,6 +1206,48 @@ AUTOFACTUM_PREFLIGHT_NODE="$d" AUTOFACTUM_PREFLIGHT_CACHE=/path/to/local/content
 
 This proves test-node completion for isolated synthetic Build and Browser
 Runs, not deployment of expanded runner profiles or the live #80 canary.
+
+#### Automatic private screenshot for the offline Browser test (#80 / #90)
+
+Choose `browser-evidence` instead of `browser` in both the operator-reviewed
+`OfflineDockerGrant` and the one-command coordinator. Before producer intake,
+authorize exactly `"reviewArtifactNames": ["review.png"]` in the private Run grant.
+Provision the existing private evidence and OCR settings
+(`AUTOFACUM_CANDIDATE_EVIDENCE_ROOT`, `AUTOFACUM_EVIDENCE_TESSERACT`, and
+`AUTOFACUM_EVIDENCE_TESSDATA`); only the socket-denied worker receives them.
+Use a separate private slot outside all Git worktrees, staging, the candidate
+root and the evidence root. Do not place it in a served directory or mount it
+into either container. The live manual intake sidecar is neither read nor
+created on this path.
+
+The pinned capture profile adds one 960×640 PNG after the Browser asserts
+the Automation navigation on the exact Build dist manifest. The PNG is capped
+at 512 KiB and returned only over the bounded private Docker attach pipe
+(Docker logging remains disabled). The operator installs `review.png` without
+replacement, mode 0600, after both containers are gone and the inputs are
+reverified. It writes only the name, media type, length and digest in the
+private JSON result. The screenshot is bound via that result to the exact
+request, candidate, Git tree, Build manifest and Browser probe. The worker
+checks the private file and its digest, decodes it, and applies the existing
+raw-byte, image metadata and OCR secret policy before issuing any passing
+receipt. The offline receipt records only screenshot metadata and the
+result binding; workflow node output stays `{"status":"passed"}`.
+
+Reconciliation rechecks grants and rescans the original PNG, including after
+success. Missing, changed, malformed, unsafe or unscannable evidence never
+yields a pass, and a claimed attempt is never redispatched. Treat a screenshot
+without a verified receipt as unvalidated quarantine; do not preview or
+share it. Protect and retain the whole slot for verification, then apply
+private retention. The image is not inserted into Git, the live review
+store, workflow output, PR metadata, or logs. There is no new retrieval,
+approval or publication path.
+
+With the same disposable fixtures, exercise real Docker capture and separate
+OCR denial/recovery using the test scanner:
+
+```sh
+cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_isolated_docker_browser_evidence -- --ignored --nocapture
+```
 
 #### Opt-in rendered Browser trial
 

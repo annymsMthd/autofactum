@@ -16,6 +16,10 @@ const BACKEND: &str = "docker-only-preflight-v1";
 const COMMAND: &str = "41002893da97dcc9e3dafa7877908227e6eb06216d7bf1d80af9739a0f149bb0";
 const BUILD_PROBE: &str = "63fa2aec547418f19f7c8f35816650cff746533f4818fac971dd1b7638547b52";
 const BROWSER_PROBE: &str = "0a62affff77b23af8cc22464ad9d01ae7cba19f6c87571cfc1050671046f4b68";
+const BROWSER_CAPTURE_PROBE: &str =
+    "650bd57dbf4641dc1650e838603496f72da4e0fb0466babecbd5a01536b49f04";
+pub(crate) const SCREENSHOT_NAME: &str = "review.png";
+const SCREENSHOT_LIMIT: usize = 512 * 1024;
 const BUILD_IMAGE: &str = "sha256:847f71bbb3f17fc1032d50d75bf6fb3fdcf188b16dff81f24667fe9ae9409e01";
 const BROWSER_IMAGE: &str =
     "sha256:35524db2ea7f14c0c4a6a5639fb8b6996144e873b1b9ac0ccbba3577c382a40d";
@@ -26,6 +30,8 @@ const LOCK: &str = "dd61ac7ff10851abd0cbdc4729b277c1f3eac78072a6c89cf3a3f443793c
 pub enum OfflineDockerProfile {
     Build,
     Browser,
+    #[serde(rename = "browser-evidence")]
+    BrowserEvidence,
 }
 
 impl OfflineDockerProfile {
@@ -33,6 +39,9 @@ impl OfflineDockerProfile {
         match self {
             Self::Build => "2812e8af9e9706bc236fe906e9032685792dd31558fac4b24582cbc7147e6c6b",
             Self::Browser => "0dcd8956e03e4207c20e697459ec203eeeeec02b28a222ff678a67a1ac0ecfa5",
+            Self::BrowserEvidence => {
+                "9b6e8548d78143f02a8fd06b454fe6a38e721eefec6950bfee0dd3f8b4f42859"
+            }
         }
     }
 }
@@ -156,10 +165,32 @@ struct Browser {
     browser: String,
     probe_sha256: String,
     manifest_sha256: String,
+    screenshot: Option<Screenshot>,
     memory_peak: u64,
     pids_peak: u64,
     seconds: f64,
 }
+
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Screenshot {
+    name: String,
+    media_type: String,
+    size_bytes: usize,
+    sha256: String,
+}
+
+impl Screenshot {
+    fn matches(&self, png: &[u8]) -> bool {
+        self.name == SCREENSHOT_NAME
+            && self.media_type == "image/png"
+            && self.size_bytes == png.len()
+            && self.sha256 == format!("{:x}", Sha256::digest(png))
+            && png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x03\xc0\0\0\x02\x80")
+    }
+}
+
+type ScanScreenshot<'a> = &'a dyn Fn(&[u8]) -> Result<(), DockerHandoffDenied>;
 
 impl Evidence {
     fn matches(&self, grant: &OfflineDockerGrant) -> bool {
@@ -184,9 +215,20 @@ impl Evidence {
             && (0.0..=155.0).contains(&b.seconds)
             && match (&self.browser, grant.profile.name) {
                 (None, OfflineDockerProfile::Build) => true,
-                (Some(b), OfflineDockerProfile::Browser) => {
+                (
+                    Some(b),
+                    profile @ (OfflineDockerProfile::Browser
+                    | OfflineDockerProfile::BrowserEvidence),
+                ) => {
+                    let capture = profile == OfflineDockerProfile::BrowserEvidence;
                     b.image == BROWSER_IMAGE
-                        && b.probe_sha256 == BROWSER_PROBE
+                        && b.probe_sha256
+                            == if capture {
+                                BROWSER_CAPTURE_PROBE
+                            } else {
+                                BROWSER_PROBE
+                            }
+                        && b.screenshot.is_some() == capture
                         && hex(&b.manifest_sha256, 64)
                         && browser_version(&b.browser)
                         && (1..=1_073_741_824).contains(&b.memory_peak)
@@ -233,6 +275,8 @@ struct Receipt {
     version: u32,
     request: OfflineDockerGrant,
     result_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    screenshot: Option<Screenshot>,
 }
 
 /// Local same-operator trust boundary. Use a canonical private directory on a
@@ -265,7 +309,7 @@ impl OfflineDockerScheduler {
         candidate: &VerifiedCandidate,
         task: OfflineDockerTask<'_>,
     ) -> Result<OfflineDockerState, DockerHandoffDenied> {
-        self.reconcile_inner(candidate, task, false)
+        self.reconcile_inner(candidate, task, false, None)
             .map(|(state, _)| state)
     }
 
@@ -281,8 +325,9 @@ impl OfflineDockerScheduler {
         candidate: &VerifiedCandidate,
         task: OfflineDockerTask<'_>,
         recovering: bool,
+        scan: Option<ScanScreenshot<'_>>,
     ) -> Result<(OfflineDockerState, Option<serde_json::Value>), DockerHandoffDenied> {
-        let (state, receipt) = self.reconcile_inner(candidate, task, recovering)?;
+        let (state, receipt) = self.reconcile_inner(candidate, task, recovering, scan)?;
         Ok((
             state,
             receipt
@@ -297,7 +342,16 @@ impl OfflineDockerScheduler {
         candidate: &VerifiedCandidate,
         task: OfflineDockerTask<'_>,
         recovering: bool,
+        scan: Option<ScanScreenshot<'_>>,
     ) -> Result<(OfflineDockerState, Option<Receipt>), DockerHandoffDenied> {
+        if scan.is_some() != (task.profile == OfflineDockerProfile::BrowserEvidence)
+            || (scan.is_some() && self.root.ancestors().any(|dir| {
+                !matches!(fs::symlink_metadata(dir.join(".git")), Err(error) if error.kind() == ErrorKind::NotFound)
+                    || (dir.join("HEAD").is_file() && dir.join("objects").is_dir())
+            }))
+        {
+            return Err(DockerHandoffDenied);
+        }
         let slot = Self::open(&self.root)?;
         if slot.uid != self.uid {
             return Err(DockerHandoffDenied);
@@ -309,8 +363,13 @@ impl OfflineDockerScheduler {
             if recovering {
                 return Err(DockerHandoffDenied);
             }
-            for file in ["claimed.json", "result.json", "receipt.json"] {
-                if self.read(file)?.is_some() {
+            for file in [
+                "claimed.json",
+                "result.json",
+                "receipt.json",
+                SCREENSHOT_NAME,
+            ] {
+                if self.read_bounded(file, SCREENSHOT_LIMIT)?.is_some() {
                     return Err(DockerHandoffDenied);
                 }
             }
@@ -351,10 +410,22 @@ impl OfflineDockerScheduler {
             ResultFile::Passed { request, evidence }
                 if request == expected && evidence.matches(&expected) =>
             {
+                let screenshot = evidence.browser.and_then(|browser| browser.screenshot);
+                if let Some(scan) = scan {
+                    let png = self
+                        .read_bounded(SCREENSHOT_NAME, SCREENSHOT_LIMIT)?
+                        .ok_or(DockerHandoffDenied)?;
+                    if !screenshot.as_ref().is_some_and(|s| s.matches(&png)) {
+                        return Err(DockerHandoffDenied);
+                    }
+                    scan(&png)?;
+                    self.check("grant.json", &expected)?;
+                }
                 let receipt = Receipt {
                     version: 1,
                     request,
                     result_sha256: format!("{:x}", Sha256::digest(raw)),
+                    screenshot,
                 };
                 if durable.is_none() {
                     self.install("receipt.json", &receipt)?;
@@ -380,6 +451,14 @@ impl OfflineDockerScheduler {
     }
 
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>, DockerHandoffDenied> {
+        self.read_bounded(name, LIMIT)
+    }
+
+    fn read_bounded(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, DockerHandoffDenied> {
         let path = self.root.join(name);
         let before = match fs::symlink_metadata(&path) {
             Ok(m) => m,
@@ -391,7 +470,7 @@ impl OfflineDockerScheduler {
                 && m.uid() == self.uid
                 && m.mode() & 0o077 == 0
                 && m.nlink() == 1
-                && (1..=LIMIT as u64).contains(&m.len())
+                && (1..=limit as u64).contains(&m.len())
         };
         if !private(&before) {
             return Err(DockerHandoffDenied);
@@ -402,7 +481,7 @@ impl OfflineDockerScheduler {
             return Err(DockerHandoffDenied);
         }
         let mut body = Vec::new();
-        file.take((LIMIT + 1) as u64)
+        file.take((limit + 1) as u64)
             .read_to_end(&mut body)
             .map_err(denied)?;
         if body.len() as u64 != after.len() {

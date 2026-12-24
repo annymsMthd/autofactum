@@ -39,6 +39,18 @@ def dist_stream(*entries):
 
 
 class PreflightTest(unittest.TestCase):
+    def test_screen_frame_is_bounded_and_exact(self):
+        marker = b"browser-rendered-v1\n"
+        png = b"\x89PNG\r\n\x1a\nfixture"
+        frame = lambda raw: b"browser-png-v1 %d\n" % len(raw) + raw
+        parse = M["split_browser_capture"]
+        self.assertEqual(parse(marker + frame(png)), (marker, png))
+        for bad in (marker, frame(png), marker + frame(b"other"), marker + frame(png)[:-1],
+                    marker + frame(png) + b"extra", marker + frame(png + bytes(M["SCREENSHOT_LIMIT"])),
+                    marker + b"browser-png-v1 0008\n" + png[:8]):
+            with self.assertRaises(M["Denied"]):
+                parse(bad)
+
     def test_missing_or_wrong_inspect_controls_and_tool_invocation(self):
         args = M["create_args"](POLICY, "fixture", INPUTS, SCRIPT)
         info = docker_info(args)

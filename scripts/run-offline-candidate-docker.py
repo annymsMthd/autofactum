@@ -43,8 +43,11 @@ def read(root, name):
 
 
 def install(root, name, value):
-    body = canonical(value)
-    require(len(body) <= LIMIT, "oversized handoff record")
+    install_bytes(root, name, canonical(value), LIMIT)
+
+
+def install_bytes(root, name, body, limit):
+    require(0 < len(body) <= limit, "invalid handoff record size")
     with tempfile.NamedTemporaryFile(dir=root) as file:
         file.write(body)
         file.flush()
@@ -85,7 +88,8 @@ def dispatch(args, execute=A["execute"]):
                 "handoff authorization changed")
 
     authorize()
-    require(not any(os.path.lexists(root / f) for f in ("result.json", "receipt.json")),
+    screenshot = A["P"]["SCREENSHOT_NAME"]
+    require(not any(os.path.lexists(root / f) for f in ("result.json", "receipt.json", screenshot)),
             "attempt already resolved")
     receipt = A["read_receipt"](args.receipt, request["receiptSha256"])
     require(canonical(receipt) == canonical(request["candidate"]), "wrong staging receipt")
@@ -93,9 +97,14 @@ def dispatch(args, execute=A["execute"]):
     args.profile, args.profile_sha256 = name, profile["policySha256"]
     args.receipt_sha256 = request["receiptSha256"]
     expected = {key: request[key] for key in ("candidate", "receiptSha256", "frontendTree", "profile")}
+    def capture(png):
+        authorize()
+        install_bytes(root, screenshot, png, A["P"]["SCREENSHOT_LIMIT"])
+
     try:
         authorize()
-        evidence = execute(args, authorize, expected)
+        evidence = execute(args, authorize, expected,
+                           **({"capture": capture} if name == "browser-evidence" else {}))
     except Exception:
         # Never copy adapter/candidate diagnostics into the handoff. Revocation or
         # lost durability leaves the claim unresolved and can never yield a pass.

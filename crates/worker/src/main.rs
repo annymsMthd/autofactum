@@ -174,7 +174,7 @@ async fn reconcile_isolated_docker(args: Vec<std::ffi::OsString>) -> anyhow::Res
     };
     let [run, slot, grant, profile] = args else {
         anyhow::bail!(
-            "usage: autofactum-worker --reconcile-isolated-docker [--status-v1] RUN_UUID ABSOLUTE_SLOT GRANT_UUID build|browser"
+            "usage: autofactum-worker --reconcile-isolated-docker [--status-v1] RUN_UUID ABSOLUTE_SLOT GRANT_UUID build|browser|browser-evidence"
         );
     };
     let parse_id = |value: &std::ffi::OsStr| {
@@ -189,7 +189,8 @@ async fn reconcile_isolated_docker(args: Vec<std::ffi::OsString>) -> anyhow::Res
     let profile = match profile.to_str() {
         Some("build") => OfflineDockerProfile::Build,
         Some("browser") => OfflineDockerProfile::Browser,
-        _ => anyhow::bail!("expected explicit build or browser profile"),
+        Some("browser-evidence") => OfflineDockerProfile::BrowserEvidence,
+        _ => anyhow::bail!("expected explicit build, browser or browser-evidence profile"),
     };
     let slot = PathBuf::from(slot);
     let root = PathBuf::from(
@@ -200,6 +201,20 @@ async fn reconcile_isolated_docker(args: Vec<std::ffi::OsString>) -> anyhow::Res
         root.is_absolute() && slot.is_absolute(),
         "expected absolute private paths"
     );
+    let evidence = if profile == OfflineDockerProfile::BrowserEvidence {
+        let path = |key| {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .with_context(|| format!("missing {key}"))
+        };
+        Some(autofactum_worker::OfflineDockerEvidenceConfig {
+            root: path("AUTOFACUM_CANDIDATE_EVIDENCE_ROOT")?,
+            tesseract: path("AUTOFACUM_EVIDENCE_TESSERACT")?,
+            tessdata: path("AUTOFACUM_EVIDENCE_TESSDATA")?,
+        })
+    } else {
+        None
+    };
     let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL must be configured")?;
     // Only the already-provisioned database; do not start the standard worker
     // or acquire GitHub, Discord, script-runner or Docker clients.
@@ -215,6 +230,7 @@ async fn reconcile_isolated_docker(args: Vec<std::ffi::OsString>) -> anyhow::Res
         &slot,
         grant_id,
         profile,
+        evidence,
     )
     .await
     .map_err(|error| anyhow::anyhow!("{}", error.safe_message()))?;

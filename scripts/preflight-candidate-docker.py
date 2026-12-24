@@ -29,7 +29,7 @@ def sha(value):
 
 
 def profile(name, policy, script):
-    require(name in ("build", "browser"), "unsupported local Docker profile")
+    require(name in ("build", "browser", "browser-evidence"), "unsupported local Docker profile")
     descriptor = {
         "backend": "docker-only-preflight-v1",
         "buildPolicySha256": P["POLICY_HASH"],
@@ -37,14 +37,17 @@ def profile(name, policy, script):
         "packageBlob": PACKAGE,
         "buildCommand": policy["command"],
     }
-    if name == "browser":
-        browser = P["BROWSER_TRIAL"]
+    if name != "build":
+        browser, shell, driver = P["browser_probe"](name == "browser-evidence")
         descriptor["browser"] = {
             "policy": browser, "security": P["security_options"](browser),
-            "probeSha256": P["digest"](P["browser_probe_script"]().encode()),
-            "driverSha256": P["digest"](P["BROWSER_DRIVER"].read_bytes()),
+            "probeSha256": P["digest"](shell.encode()),
+            "driverSha256": P["digest"](driver.encode()),
             "artifactLimits": P["ARTIFACT_LIMITS"],
         }
+    if name == "browser-evidence":
+        descriptor["screenshot"] = {"name": P["SCREENSHOT_NAME"], "maxBytes": P["SCREENSHOT_LIMIT"],
+                                    "mediaType": "image/png"}
     return {"name": name, "version": 1, "policySha256": sha(descriptor)}
 
 
@@ -120,7 +123,7 @@ def verify_tool(tool, policy):
     require(P["archive_digest"](tool) == policy["node_distribution_tar_sha256"], "Node distribution drift")
 
 
-def execute(args, authorize=lambda: None, expected=None):
+def execute(args, authorize=lambda: None, expected=None, *, capture=None):
     policy, script = P["policy"](), P["probe_script"](True)
     selected = profile(args.profile, policy, script)
     require(selected["policySha256"] == args.profile_sha256, "profile pin mismatch")
@@ -138,7 +141,8 @@ def execute(args, authorize=lambda: None, expected=None):
                "frontendTree": subtree, "profile": selected}
     if expected is not None:
         require(all(binding[key] == expected[key] for key in binding), "candidate binding mismatch")
-    browser = args.profile == "browser"
+    browser = args.profile != "build"
+    require((capture is not None) == (args.profile == "browser-evidence"), "capture not authorized")
     with P["preflight_slot"]() as (docker, root, scratch):
         verify_tool(tool, policy)
         source, cache = scratch / "source", scratch / "cache"
@@ -160,8 +164,11 @@ def execute(args, authorize=lambda: None, expected=None):
             manifest = P["artifact_manifest"](files, policy, trial, script, binding=binding)
             with P["browser_input"](scratch, files, manifest) as (dist, manifest_sha):
                 authorize()
-                mem, tasks, product, elapsed, probe = P["run_browser"](
-                    docker, root.name, root / "pending", dist, manifest)
+                metrics = P["run_browser"](docker, root.name, root / "pending", dist, manifest,
+                                           **({"capture": True} if capture is not None else {}))
+                if capture is not None:
+                    metrics, png = metrics
+                mem, tasks, product, elapsed, probe = metrics
                 browser_evidence = {"image": P["BROWSER_TRIAL"]["image_id"], "browser": product,
                                     "probeSha256": probe, "manifestSha256": manifest_sha,
                                     "memoryPeak": mem, "pidsPeak": tasks, "seconds": round(elapsed, 3)}
@@ -181,6 +188,10 @@ def execute(args, authorize=lambda: None, expected=None):
                           "sourceSha256": trial["SOURCE_HASH"], "cacheSha256": trial["CACHE_HASH"],
                           "lockSha256": trial["LOCK_HASH"], "memoryPeak": mem, "pidsPeak": tasks,
                           "cpuThrottled": throttled, "seconds": round(elapsed, 3)}}
+    if capture is not None:
+        capture(png)
+        browser_evidence["screenshot"] = {"name": P["SCREENSHOT_NAME"], "mediaType": "image/png",
+                                          "sizeBytes": len(png), "sha256": P["digest"](png)}
     if browser:
         evidence["browser"] = browser_evidence
     return evidence
@@ -191,7 +202,7 @@ def main():
     modes = parser.add_subparsers(dest="command", required=True)
     for mode in ("profile", "run"):
         sub = modes.add_parser(mode, allow_abbrev=False)
-        sub.add_argument("profile", choices=("build", "browser"))
+        sub.add_argument("profile", choices=("build", "browser", "browser-evidence") if mode == "profile" else ("build", "browser"))
         if mode == "run":
             for label in ("receipt", "node-distribution", "cache-seed"):
                 sub.add_argument("--" + label, type=Path, required=True)

@@ -1,8 +1,8 @@
 //! One-shot operator reconciliation for an exact, offline-only test node.
 use super::*;
 use crate::offline_docker::{
-    OfflineDockerGrant, OfflineDockerProfile, OfflineDockerScheduler, OfflineDockerState,
-    OfflineDockerTask,
+    DockerHandoffDenied, OfflineDockerGrant, OfflineDockerProfile, OfflineDockerScheduler,
+    OfflineDockerState, OfflineDockerTask,
 };
 use uuid::Uuid;
 
@@ -10,12 +10,20 @@ pub(super) struct IsolatedDockerTest<'a> {
     pub slot: &'a Path,
     pub grant_id: Uuid,
     pub profile: OfflineDockerProfile,
+    pub source_grant: Option<provision::SourceGrantBinding>,
 }
 
 /// Reconciliation outcome and the verified staging key for operator dispatch.
 pub struct IsolatedDockerReconciliation {
     pub state: OfflineDockerState,
     pub staging_key: String,
+}
+
+/// Trusted local configuration. This does not confer evidence authority.
+pub struct OfflineDockerEvidenceConfig {
+    pub root: PathBuf,
+    pub tesseract: PathBuf,
+    pub tessdata: PathBuf,
 }
 
 /// Reconcile one previously prepared Run. Never drives a producer, runner,
@@ -27,6 +35,7 @@ pub async fn reconcile_isolated_docker_run(
     slot: &Path,
     grant_id: Uuid,
     profile: OfflineDockerProfile,
+    evidence: Option<OfflineDockerEvidenceConfig>,
 ) -> Result<IsolatedDockerReconciliation, HarnessError> {
     let run = repository.load_run(run_id).await?;
     let pinned = repository
@@ -56,7 +65,20 @@ pub async fn reconcile_isolated_docker_run(
         return Err(HarnessError::ArtifactIntakeDenied);
     }
 
-    let provision = CandidateProvision::open(root)?;
+    let capture = profile == OfflineDockerProfile::BrowserEvidence;
+    if capture != evidence.is_some() {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    let mut provision = CandidateProvision::open(root)?;
+    if let Some(evidence) = evidence {
+        let root = root
+            .canonicalize()
+            .map_err(|_| HarnessError::ArtifactIntakeDenied)?;
+        if slot.starts_with(&root) || root.starts_with(slot) {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        provision.configure_evidence(&evidence.root, evidence.tesseract, evidence.tessdata)?;
+    }
     let (grant, binding) = provision
         .grant(&repository, &run, &bundle, false)
         .await?
@@ -67,11 +89,12 @@ pub async fn reconcile_isolated_docker_run(
     reconcile_isolated_docker_test(
         &repository,
         &grant,
-        provision.staging,
+        provision.staging.clone(),
         IsolatedDockerTest {
             slot,
             grant_id,
             profile,
+            source_grant: Some(provision.source_grant_binding(run_id, binding)),
         },
     )
     .await
@@ -84,6 +107,12 @@ pub(super) async fn reconcile_isolated_docker_test(
     config: IsolatedDockerTest<'_>,
 ) -> Result<IsolatedDockerReconciliation, HarnessError> {
     let run_id = grant.run_id;
+    // The staged candidate is text-only. Never read the live manual intake
+    // sidecar or include a browser-produced image in Git or a build bind.
+    let text_grant = ArtifactTestGrant {
+        evidence: None,
+        ..grant.clone()
+    };
     let PinnedTest {
         bundle,
         tested,
@@ -94,10 +123,18 @@ pub(super) async fn reconcile_isolated_docker_test(
         request_sha256,
         run,
         ..
-    } = inspect_artifact_test(repository, run_id, grant).await?;
+    } = inspect_artifact_test(repository, run_id, &text_grant).await?;
     let (_, test) = route(&bundle)?.ok_or(HarnessError::ArtifactIntakeDenied)?;
     // Never let an offline result unlock any downstream workflow step.
-    if bundle.workflow.spec.nodes.len() != 2 || grant.evidence.is_some() {
+    let capture = config.profile == OfflineDockerProfile::BrowserEvidence;
+    if bundle.workflow.spec.nodes.len() != 2
+        || capture != grant.evidence.is_some()
+        || grant.evidence.as_ref().is_some_and(|evidence| {
+            !evidence.allows_offline_screen(config.slot)
+                || config.slot.starts_with(&grant.local_repository)
+                || grant.local_repository.starts_with(config.slot)
+        })
+    {
         return Err(HarnessError::ArtifactIntakeDenied);
     }
     let recovering = tested.status == NodeExecutionStatus::Succeeded;
@@ -109,7 +146,7 @@ pub(super) async fn reconcile_isolated_docker_test(
     }
     let prepared = prepare_candidate(
         run_id,
-        grant,
+        &text_grant,
         &producer_id,
         implementation_output_sha256,
         manifest,
@@ -150,9 +187,6 @@ pub(super) async fn reconcile_isolated_docker_test(
             .await?;
     }
 
-    let (state, proof) = slot
-        .reconcile_test(&candidate, task, recovering)
-        .map_err(denied)?;
     let staging_key = candidate
         .git_dir()
         .parent() // published/
@@ -161,6 +195,40 @@ pub(super) async fn reconcile_isolated_docker_test(
         .and_then(std::ffi::OsStr::to_str)
         .ok_or(HarnessError::ArtifactIntakeDenied)?
         .to_owned();
+    let evidence = grant.evidence.clone();
+    let source_grant = config.source_grant.clone();
+    let slot_path = config.slot.to_path_buf();
+    let grant_id = config.grant_id;
+    let profile = config.profile;
+    let test_node = test.id.clone();
+    let (state, proof) = tokio::task::spawn_blocking(move || {
+        let scan = |png: &[u8]| {
+            evidence
+                .as_ref()
+                .ok_or(DockerHandoffDenied)?
+                .scan_offline_screen(png)
+                .map_err(|_| DockerHandoffDenied)?;
+            source_grant
+                .as_ref()
+                .ok_or(DockerHandoffDenied)?
+                .verify()
+                .map_err(denied_grant)
+        };
+        OfflineDockerScheduler::open(&slot_path)?.reconcile_test(
+            &candidate,
+            OfflineDockerTask {
+                grant_id,
+                blueprint_sha256: &blueprint,
+                test_node: &test_node,
+                profile,
+            },
+            recovering,
+            capture.then_some(&scan),
+        )
+    })
+    .await
+    .map_err(|_| HarnessError::ArtifactIntakeDenied)?
+    .map_err(denied)?;
     let outcome = IsolatedDockerReconciliation { state, staging_key };
     if outcome.state == OfflineDockerState::Failed {
         repository.claim_candidate_test(run_id, &test.id).await?;
@@ -188,6 +256,9 @@ pub(super) async fn reconcile_isolated_docker_test(
     });
     check_source(&grant.local_repository, &grant.inspected_base).map_err(HandoffError::from)?;
     slot.check_grant(&approved).map_err(denied)?;
+    if let Some(binding) = &config.source_grant {
+        binding.verify()?;
+    }
     if let Some(recorded) = recorded {
         if recorded != receipt
             || tested.output.as_ref() != Some(&output)
@@ -204,6 +275,10 @@ pub(super) async fn reconcile_isolated_docker_test(
             .await?;
     }
     Ok(outcome)
+}
+
+fn denied_grant(_: HarnessError) -> DockerHandoffDenied {
+    DockerHandoffDenied
 }
 
 fn denied(_: crate::offline_docker::DockerHandoffDenied) -> HarnessError {

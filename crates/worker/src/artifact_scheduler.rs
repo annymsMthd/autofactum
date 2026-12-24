@@ -23,6 +23,7 @@ pub(super) const MAX_MANIFEST_BYTES: usize = 24 * 1024 * 1024;
 
 /// Values must come from current worker/operator policy and a trusted inspection,
 /// never issue data, resolved inputs, workflow output, or a receipt from a caller.
+#[derive(Clone)]
 pub(super) struct ArtifactTestGrant {
     pub run_id: RunId,
     pub profile: CandidateProfileIdentity,

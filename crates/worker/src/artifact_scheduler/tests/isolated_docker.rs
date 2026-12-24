@@ -14,6 +14,7 @@ struct Trial {
     candidate: VerifiedCandidate,
     grant: OfflineDockerGrant,
     source_grant: Option<PathBuf>,
+    evidence: Option<tempfile::TempDir>,
 }
 
 impl Trial {
@@ -59,8 +60,22 @@ impl Trial {
         git(source, &["commit", "-m", "pinned frontend"]);
         fixture.grant.inspected_base = git(source, &["rev-parse", "HEAD"]);
         fixture.init_pending().await;
+        let evidence = (profile == OfflineDockerProfile::BrowserEvidence).then(|| {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            for child in ["evidence", "evidence/intake", "evidence/published"] {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(dir.path().join(child))
+                    .unwrap();
+            }
+            let ocr = dir.path().join("ocr");
+            fs::write(&ocr, "#!/bin/sh\nread -r magic && [ \"$magic\" = P6 ]\n").unwrap();
+            fs::set_permissions(ocr, fs::Permissions::from_mode(0o700)).unwrap();
+            dir
+        });
         let source_grant = if binary {
-            Some(Self::provision_binary(&fixture).await)
+            Some(Self::provision_binary(&fixture, evidence.as_ref().map(|d| d.path())).await)
         } else {
             None
         };
@@ -102,7 +117,10 @@ impl Trial {
         )
         .await
         .unwrap();
-        let slot = fixture.root.path().join("docker-slot");
+        let slot = evidence
+            .as_ref()
+            .map_or(fixture.root.path(), |d| d.path())
+            .join("docker-slot");
         fs::create_dir(&slot).unwrap();
         fs::set_permissions(&slot, fs::Permissions::from_mode(0o700)).unwrap();
         let grant_id = uuid::Uuid::now_v7();
@@ -129,6 +147,7 @@ impl Trial {
             candidate,
             grant,
             source_grant,
+            evidence,
         }
     }
 
@@ -164,6 +183,7 @@ impl Trial {
             slot: &self.slot,
             grant_id: self.grant_id,
             profile: self.profile,
+            source_grant: None,
         })
         .await
     }
@@ -196,6 +216,7 @@ async fn artifact_scheduler_isolated_docker_fails_closed(pool: PgPool) {
                 slot: &trial.slot,
                 grant_id: trial.grant_id,
                 profile: OfflineDockerProfile::Browser,
+                source_grant: None,
             })
             .await
             .is_err()
@@ -374,7 +395,7 @@ impl Trial {
         assert!(out.stdout.is_empty());
     }
 
-    async fn provision_binary(fixture: &Fixture) -> PathBuf {
+    async fn provision_binary(fixture: &Fixture, evidence: Option<&Path>) -> PathBuf {
         let database = &fixture.database;
         let id = fixture.grant.run_id;
         let run = database.load_run(id).await.unwrap();
@@ -413,20 +434,23 @@ impl Trial {
             .open(&path)
             .unwrap();
         let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        serde_json::to_writer(
-            &file,
-            &json!({
-                "runId": id, "runInputSha256": hex(run.input_sha256),
-                "blueprintSha256": hex(fixture.grant.blueprint_sha256), "repository": REPOSITORY,
-                "inspectedBase": fixture.grant.inspected_base,
-                "localRepository": fixture.grant.local_repository,
-                "textPaths": ["frontend/src/docker-preflight-fixture.ts"],
-                "secretPatterns": ["FIXTURE_SECRET"]
-            }),
-        )
-        .unwrap();
+        let mut grant = json!({
+            "runId": id, "runInputSha256": hex(run.input_sha256),
+            "blueprintSha256": hex(fixture.grant.blueprint_sha256), "repository": REPOSITORY,
+            "inspectedBase": fixture.grant.inspected_base,
+            "localRepository": fixture.grant.local_repository,
+            "textPaths": ["frontend/src/docker-preflight-fixture.ts"],
+            "secretPatterns": ["FIXTURE_SECRET"]
+        });
+        let mut provision = CandidateProvision::open(root).unwrap();
+        if let Some(dir) = evidence {
+            grant["reviewArtifactNames"] = json!(["review.png"]);
+            provision
+                .configure_evidence(&dir.join("evidence"), dir.join("ocr"), dir.into())
+                .unwrap();
+        }
+        serde_json::to_writer(&file, &grant).unwrap();
         file.sync_all().unwrap();
-        let provision = CandidateProvision::open(root).unwrap();
         let (_, binding) = provision
             .grant(database, &run, &fixture.bundle, false)
             .await
@@ -453,6 +477,7 @@ impl Trial {
     async fn coordinate(&self, pool: &PgPool, profile: &str, real: bool) -> std::process::Output {
         use sqlx::ConnectOptions;
         let mut command = tokio::process::Command::new("/usr/bin/python3");
+        self.evidence_env(&mut command);
         let path = |name: &str| {
             real.then(|| PathBuf::from(std::env::var_os(name).unwrap()))
                 .unwrap_or_else(|| self.slot.join("missing-fixture"))
@@ -487,10 +512,20 @@ impl Trial {
             .unwrap()
     }
 
+    fn evidence_env(&self, command: &mut tokio::process::Command) {
+        if let Some(dir) = self.evidence.as_ref().map(|d| d.path()) {
+            command
+                .env("AUTOFACUM_CANDIDATE_EVIDENCE_ROOT", dir.join("evidence"))
+                .env("AUTOFACUM_EVIDENCE_TESSERACT", dir.join("ocr"))
+                .env("AUTOFACUM_EVIDENCE_TESSDATA", dir);
+        }
+    }
+
     async fn binary(&self, pool: &PgPool, profile: &str) -> std::process::Output {
         use sqlx::ConnectOptions;
         let binary = std::env::var_os("AUTOFACTUM_TEST_WORKER_BINARY").unwrap();
         let mut command = tokio::process::Command::new(binary);
+        self.evidence_env(&mut command);
         command
             .env(
                 "DATABASE_URL",
@@ -734,4 +769,181 @@ async fn artifact_scheduler_isolated_docker_coordinator_real(pool: PgPool) {
         assert_eq!(trial.receipt().await.unwrap(), receipt);
         assert_eq!(trial.fixture.requests.load(Ordering::SeqCst), 0);
     }
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+#[ignore = "requires the compiled worker, disposable PostgreSQL, and pinned Docker/Node/cache fixtures"]
+async fn artifact_scheduler_isolated_docker_browser_evidence(pool: PgPool) {
+    use sha2::{Digest, Sha256};
+
+    let trial = Trial::prepare(pool.clone(), OfflineDockerProfile::BrowserEvidence, true).await;
+    trial.assert_pending().await;
+    trial.record("grant.json", &trial.grant);
+    let grant_path = trial.source_grant.as_ref().unwrap();
+    let grant = fs::read(grant_path).unwrap();
+    for names in [
+        json!([]),
+        json!(["wrong.png"]),
+        json!(["review.png", "extra.png"]),
+    ] {
+        let mut denied: Value = serde_json::from_slice(&grant).unwrap();
+        denied["reviewArtifactNames"] = names;
+        fs::write(grant_path, serde_json::to_vec(&denied).unwrap()).unwrap();
+        assert!(
+            !trial
+                .coordinate(&pool, "browser-evidence", false)
+                .await
+                .status
+                .success()
+        );
+        assert!(!trial.slot.join("request.json").exists());
+    }
+    fs::write(grant_path, grant).unwrap();
+    let reserved = trial.binary(&pool, "browser-evidence").await;
+    assert!(
+        reserved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reserved.stderr)
+    );
+    assert_eq!(reserved.stdout, b"awaiting operator\n");
+
+    let dir = trial.evidence.as_ref().unwrap().path();
+    let ocr_path = dir.join("ocr");
+    let ocr = fs::read(&ocr_path).unwrap();
+    // Simulate a secret in OCR output on the real captured PNG. No pass may
+    // exist before successful image decode and a clean scan.
+    fs::write(
+        &ocr_path,
+        b"#!/bin/sh\nread -r magic && [ \"$magic\" = P6 ] && printf FIXTURE_SECRET\n",
+    )
+    .unwrap();
+    let denied = trial.coordinate(&pool, "browser-evidence", true).await;
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(
+        !denied
+            .stderr
+            .windows(b"FIXTURE_SECRET".len())
+            .any(|w| w == b"FIXTURE_SECRET")
+    );
+    assert!(!trial.slot.join("receipt.json").exists());
+    trial.assert_pending().await;
+    let png_path = trial.slot.join("review.png");
+    let png = fs::read(&png_path).unwrap_or_else(|_| {
+        panic!(
+            "no private capture; dispatch={}, claim={}, result={}; {}",
+            trial.slot.join("coordinator-dispatch.json").exists(),
+            trial.slot.join("claimed.json").exists(),
+            trial.slot.join("result.json").exists(),
+            String::from_utf8_lossy(&denied.stderr)
+        )
+    });
+    assert_eq!(
+        fs::metadata(&png_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let sha = format!("{:x}", Sha256::digest(&png));
+
+    // Repair the test scanner only; reuse the exact result, never redispatch.
+    fs::write(&ocr_path, ocr).unwrap();
+    let passed = trial.coordinate(&pool, "browser-evidence", false).await;
+    assert!(
+        passed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&passed.stderr)
+    );
+    assert_eq!(passed.stdout, b"isolated test node passed (offline only)\n");
+    let receipt = trial.receipt().await.unwrap();
+    let expected = json!({
+        "name": "review.png", "mediaType": "image/png", "sizeBytes": png.len(), "sha256": sha,
+    });
+    assert_eq!(receipt["handoff"]["screenshot"], expected);
+    let run = trial
+        .fixture
+        .database
+        .load_run(trial.fixture.grant.run_id)
+        .await
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Running);
+    let PinnedTest { tested, .. } = inspect_artifact_test(
+        &trial.fixture.database,
+        trial.fixture.grant.run_id,
+        &trial.fixture.grant,
+    )
+    .await
+    .unwrap();
+    assert_eq!(tested.output, Some(json!({"status": "passed"})));
+    git(
+        trial.candidate.git_dir(),
+        &["fsck", "--full", "--no-reflogs", "--no-dangling"],
+    );
+    assert!(
+        serde_json::to_value(trial.candidate.receipt())
+            .unwrap()
+            .get("evidence_sha256")
+            .is_none()
+    );
+    assert!(
+        fs::read_dir(dir.join("evidence/published"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    let withheld = trial.slot.join("withheld.png");
+    fs::rename(&png_path, &withheld).unwrap();
+    assert!(
+        !trial
+            .coordinate(&pool, "browser-evidence", false)
+            .await
+            .status
+            .success()
+    );
+    std::os::unix::fs::symlink(&withheld, &png_path).unwrap();
+    assert!(
+        !trial
+            .coordinate(&pool, "browser-evidence", false)
+            .await
+            .status
+            .success()
+    );
+    fs::remove_file(&png_path).unwrap();
+    fs::rename(&withheld, &png_path).unwrap();
+    let mut changed = png.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(&png_path, changed).unwrap();
+    assert!(
+        !trial
+            .coordinate(&pool, "browser-evidence", false)
+            .await
+            .status
+            .success()
+    );
+    fs::write(&png_path, png).unwrap();
+    fs::set_permissions(&png_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        !trial
+            .coordinate(&pool, "browser-evidence", false)
+            .await
+            .status
+            .success()
+    );
+    fs::set_permissions(&png_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        trial
+            .coordinate(&pool, "browser-evidence", false)
+            .await
+            .status
+            .success()
+    );
+    fs::remove_file(grant_path).unwrap();
+    assert!(
+        !trial
+            .coordinate(&pool, "browser-evidence", false)
+            .await
+            .status
+            .success()
+    );
+    assert_eq!(trial.receipt().await.unwrap(), receipt);
+    assert_eq!(trial.fixture.requests.load(Ordering::SeqCst), 0);
 }

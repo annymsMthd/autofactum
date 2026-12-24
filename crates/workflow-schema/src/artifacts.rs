@@ -436,12 +436,7 @@ pub fn prepare_implementation_artifact(
             sha256,
             bytes,
         };
-        guard.scan_bytes(image.name.as_bytes())?;
-        guard.scan_bytes(&image.bytes)?;
-        if !matches_image_signature(&image) {
-            return Err(ArtifactError::BinaryRejected);
-        }
-        guard.validate_and_scan_image(&image)?;
+        scan_review_image(&image, guard)?;
         review_artifacts.push(image);
     }
 
@@ -453,6 +448,49 @@ pub fn prepare_implementation_artifact(
         original_digests,
         review_artifacts,
     })
+}
+
+/// Validate a bounded raw image from a private capture, not a producer
+/// manifest. The caller must verify its capture binding before using it.
+pub fn validate_captured_review_image(
+    repository: &str,
+    name: &str,
+    media_type: &str,
+    bytes: &[u8],
+    policy: &ArtifactPolicy,
+    guard: &impl ArtifactGuard,
+) -> Result<(), ArtifactError> {
+    validate_path(name)?;
+    if !guard.allows_repository(repository) || !guard.allows_review_artifact(repository, name) {
+        return Err(ArtifactError::PolicyDenied);
+    }
+    if policy.max_review_artifacts == 0
+        || bytes.len() > policy.max_binary_bytes
+        || bytes.len() > policy.max_total_bytes
+    {
+        return Err(ArtifactError::SizeExceeded);
+    }
+    scan_review_image(
+        &ValidatedReviewArtifact {
+            name: name.into(),
+            media_type: media_type.into(),
+            sha256: digest(bytes),
+            bytes: bytes.to_vec(),
+        },
+        guard,
+    )
+}
+
+fn scan_review_image(
+    image: &ValidatedReviewArtifact,
+    guard: &impl ArtifactGuard,
+) -> Result<(), ArtifactError> {
+    guard.scan_bytes(image.name.as_bytes())?;
+    guard.scan_bytes(&image.bytes)?;
+    if !matches_image_signature(image) {
+        return Err(ArtifactError::BinaryRejected);
+    }
+    guard.validate_and_scan_image(image)
 }
 
 fn matches_image_signature(image: &ValidatedReviewArtifact) -> bool {

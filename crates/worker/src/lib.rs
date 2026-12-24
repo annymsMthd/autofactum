@@ -9,7 +9,7 @@ pub use candidate_execution::LocalCandidateTest;
 #[cfg(unix)]
 pub mod offline_docker;
 #[cfg(unix)]
-pub use artifact_scheduler::offline::reconcile_isolated_docker_run;
+pub use artifact_scheduler::offline::{OfflineDockerEvidenceConfig, reconcile_isolated_docker_run};
 #[cfg(unix)]
 pub mod review_evidence;
 
