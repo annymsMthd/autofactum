@@ -572,6 +572,9 @@ def native_browser_result(output, elapsed, identity):
         b"native-pids-events-invalid\n": "invalid pids.events telemetry",
         b"native-pids-exhausted\n": "pids controller rejected a task (pids.events max)",
         b"native-driver-timeout\n": "driver watchdog expired or driver was killed",
+        b"native-driver-sandbox\n": "sandbox assertion timed out",
+        b"native-driver-operations\n": "operations assertion timed out",
+        b"native-driver-automation\n": "automation assertion timed out",
         b"native-driver-failed\n": "driver did not complete successfully",
     }
     if output in diagnostics:

@@ -48,6 +48,7 @@ const server = createServer((req, res) => {
   }
   if (route.startsWith('/v1/')) {
     const fixture = {
+      '/v1/discord/connections': {connections: []},
       '/v1/runs': {runs: []},
       '/v1/approvals': {approvals: [], discord_human_gates: [], github_merges: [], pull_request_gates: []},
     };
@@ -122,7 +123,7 @@ try {
   const {targetId} = await call('Target.createTarget', {url: 'about:blank'});
   const {sessionId} = await call('Target.attachToTarget', {targetId, flatten: true});
   const page = (method, params) => call(method, params, sessionId);
-  async function waitFor(expression) {
+  async function waitFor(stage, expression) {
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       const {result, exceptionDetails} = await page('Runtime.evaluate', {
@@ -131,14 +132,14 @@ try {
       if (!exceptionDetails && result.value) return result.value;
       await delay(50);
     }
-    throw new Error('rendered assertion timed out');
+    throw new Error('rendered assertion timed out: ' + stage);
   }
   assert.ok(!(await page('Page.navigate', {url: 'chrome://sandbox/'})).errorText);
-  await waitFor(`location.protocol === 'chrome:' &&
+  await waitFor('sandbox', `location.protocol === 'chrome:' &&
     /PID namespaces\\s+Yes/i.test(document.body?.innerText) &&
     /Seccomp-BPF sandbox\\s+Yes/i.test(document.body?.innerText)`);
   assert.ok(!(await page('Page.navigate', {url: origin + '/'})).errorText);
-  const point = await waitFor(`(() => {
+  const point = await waitFor('operations', `(() => {
     if (location.origin !== ${JSON.stringify(origin)} ||
         document.querySelector('h1')?.innerText !== 'Operations') return false;
     const link = document.querySelector('nav[aria-label="Primary"] a[href="/automation"]');
@@ -152,7 +153,7 @@ try {
   for (const type of ['mousePressed', 'mouseReleased']) {
     await page('Input.dispatchMouseEvent', {type, ...point, button: 'left', clickCount: 1});
   }
-  await waitFor(`location.pathname === '/automation' &&
+  await waitFor('automation', `location.pathname === '/automation' &&
     document.documentElement.dataset.probeDocument === 'same' &&
     document.querySelector('h1')?.innerText === 'Automation' &&
     document.querySelector('nav a[href="/automation"]')?.getAttribute('aria-current') === 'page' &&

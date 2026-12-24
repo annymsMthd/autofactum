@@ -84,7 +84,13 @@ native_pid_events /sys/fs/cgroup/pids.events
 case "$status" in
     0) ;;
     124|137) native_reject native-driver-timeout ;;
-    *) native_reject native-driver-failed ;;
+    *)
+        for stage in sandbox operations automation; do
+            if grep -Fxq "Error: rendered assertion timed out: $stage" /work/driver.log; then
+                native_reject "native-driver-$stage"
+            fi
+        done
+        native_reject native-driver-failed ;;
 esac
 native_affinity
 native_controls
