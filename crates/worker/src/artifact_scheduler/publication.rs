@@ -65,7 +65,7 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
         self.repository
             .verify_candidate_test_intake(run.id, &producer.id, &binding)
             .await?;
-        let (candidate, test_receipt, prepared) = self
+        let (candidate, test_receipt, prepared, linked) = self
             .run_or_recover_artifact_test(
                 run.id,
                 &grant,
@@ -130,6 +130,7 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
             producer: &producer.id,
             pr: &pr.id,
             binding,
+            linked: linked.as_ref(),
         };
         let (result, receipt) = if let Some(evidence) = &grant.evidence {
             let (result, receipt) = evidence
@@ -154,6 +155,9 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
         bundle.validate_output(pr, &output)?;
         let schema = bundle.output_schema_digest(pr)?;
         if let Some(record_sha256) = receipt {
+            if linked.is_some() {
+                provider.verify(&action).await?;
+            }
             let publication = CandidateEvidencePublication {
                 repository: grant.repository,
                 pull_request_number: i64::try_from(result.pull_request_number)
@@ -184,6 +188,7 @@ struct AuthorizedProvider<'a, P> {
     producer: &'a str,
     pr: &'a str,
     binding: [u8; 32],
+    linked: Option<&'a provision::LinkedEvidence>,
 }
 
 impl<P: ArtifactPrProvider> AuthorizedProvider<'_, P> {
@@ -218,6 +223,15 @@ impl<P: ArtifactPrProvider> AuthorizedProvider<'_, P> {
             .verify_candidate_test_intake(self.run.id, self.producer, &binding)
             .await
             .map_err(|_| HandoffError::ApprovalMismatch)?;
+        if let Some(linked) = self.linked {
+            grant
+                .evidence
+                .as_ref()
+                .ok_or(HandoffError::ApprovalMismatch)?
+                .verify_link(self.database, linked)
+                .await
+                .map_err(|_| HandoffError::ApprovalMismatch)?;
+        }
         tokio::task::spawn_blocking(move || {
             check_source(&grant.local_repository, &grant.inspected_base)
         })
@@ -233,7 +247,11 @@ impl<P: ArtifactPrProvider> ArtifactPrProvider for AuthorizedProvider<'_, P> {
         action: &ArtifactPullRequest,
     ) -> Result<ArtifactPrObservation, HandoffError> {
         self.verify(action).await?;
-        self.provider.observe(action).await
+        let observation = self.provider.observe(action).await?;
+        if self.linked.is_some() {
+            self.verify(action).await?;
+        }
+        Ok(observation)
     }
 
     async fn submit_once(&self, action: &ArtifactPullRequest) -> Result<(), HandoffError> {

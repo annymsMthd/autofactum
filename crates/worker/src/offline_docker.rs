@@ -450,8 +450,7 @@ impl OfflineDockerScheduler {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn fixture_screenshot(&self) -> Result<Vec<u8>, DockerHandoffDenied> {
+    pub(crate) fn read_screenshot(&self) -> Result<Vec<u8>, DockerHandoffDenied> {
         self.read_bounded(SCREENSHOT_NAME, SCREENSHOT_LIMIT)?
             .ok_or(DockerHandoffDenied)
     }

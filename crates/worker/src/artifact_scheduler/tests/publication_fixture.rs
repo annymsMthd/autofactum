@@ -288,6 +288,9 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
     if with_evidence {
         grant_file["reviewArtifactNames"] = json!(["review.png"]);
     }
+    if capture.is_some() {
+        grant_file["allowDockerReviewHandoff"] = json!(true);
+    }
     let grant_bytes = serde_json::to_vec(&grant_file).unwrap();
     let restore = || {
         fs::write(&path, &grant_bytes).unwrap();
@@ -380,64 +383,122 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
         .execute(&pool)
         .await
         .unwrap();
+    let linked_body = if let Some(trial) = capture {
+        let receipt = trial.receipt().await.unwrap();
+        let source_binding: Vec<u8> = sqlx::query_scalar(
+            "SELECT intake_sha256 FROM candidate_test_intakes WHERE run_id = $1 AND node_id = 'implement'",
+        )
+        .bind(trial.fixture.grant.run_id.into_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        json!({
+            "version": 2, "runId": id, "implementationNode": "implement",
+            "implementationOutputSha256": hex(digest_json(&producer_output).unwrap()),
+            "dockerHandoff": {
+                "sourceRunId": trial.fixture.grant.run_id,
+                "sourceCandidateRoot": trial.fixture.root.path(),
+                "sourceSlot": trial.slot,
+                "sourceDockerGrantId": trial.grant_id,
+                "sourceGrantBindingSha256": hex(source_binding.try_into().unwrap()),
+                "sourceTestReceiptSha256": hex(digest_json(&receipt).unwrap()),
+                "destinationGrantBindingSha256": hex(binding),
+                "repository": REPOSITORY,
+                "baseSha": trial.candidate.receipt().base_sha(),
+                "treeSha": trial.candidate.receipt().tree_sha(),
+                "screenshotSha256": png_digest,
+            }
+        })
+    } else {
+        body.clone()
+    };
     let advance = |h: Harness<HttpGithubWriteApi, Credentials>| {
         let bundle = &fixture.bundle;
-        let png = &png;
-        async move {
-            if let Some(trial) = capture {
-                if &trial.verified_capture().await? != png {
-                    return Err(HarnessError::ArtifactIntakeDenied);
-                }
-            }
-            h.advance_run(db.load_run(id).await.unwrap(), bundle).await
-        }
+        async move { h.advance_run(db.load_run(id).await.unwrap(), bundle).await }
     };
     if with_evidence {
         assert!(matches!(
             advance(new_harness()).await,
             Err(HarnessError::ArtifactIntakeDenied)
         ));
-        let mut wrong = body.clone();
-        wrong["implementationOutputSha256"] = json!(hex([0; 32]));
-        install(&wrong);
-        assert!(matches!(
-            advance(new_harness()).await,
-            Err(HarnessError::ArtifactIntakeDenied)
-        ));
-        wrong = body.clone();
-        wrong["reviewArtifacts"][0]["name"] = json!("other.png");
-        install(&wrong);
-        assert!(matches!(
-            advance(new_harness()).await,
-            Err(HarnessError::ArtifactManifest(ArtifactError::PolicyDenied))
-        ));
-        install(&body);
-        fs::set_permissions(&input_path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(matches!(
-            advance(new_harness()).await,
-            Err(HarnessError::ArtifactIntakeDenied)
-        ));
-        install(&body);
-        set_ocr("printf FIXTURE_SECRET");
-        assert!(matches!(
-            advance(new_harness()).await,
-            Err(HarnessError::ArtifactManifest(
-                ArtifactError::SecretDetected
-            ))
-        ));
-        set_ocr("exit 1");
-        assert!(matches!(
-            advance(new_harness()).await,
-            Err(HarnessError::ArtifactManifest(
-                ArtifactError::ScannerUnavailable
-            ))
-        ));
-        set_ocr("exit 0");
+        if capture.is_some() {
+            for (key, value) in [
+                ("sourceRunId", json!(id)),
+                ("sourceDockerGrantId", json!(uuid::Uuid::max())),
+                ("sourceGrantBindingSha256", json!(hex([0; 32]))),
+                ("destinationGrantBindingSha256", json!(hex([0; 32]))),
+                ("sourceTestReceiptSha256", json!(hex([0; 32]))),
+                ("repository", json!("other/repo")),
+                ("baseSha", json!("a".repeat(40))),
+                ("treeSha", json!("b".repeat(40))),
+                ("screenshotSha256", json!(hex([0; 32]))),
+            ] {
+                let mut wrong = linked_body.clone();
+                wrong["dockerHandoff"][key] = value;
+                install(&wrong);
+                assert!(
+                    matches!(
+                        advance(new_harness()).await,
+                        Err(HarnessError::ArtifactIntakeDenied)
+                    ),
+                    "accepted wrong {key}"
+                );
+            }
+            let mut wrong = linked_body.clone();
+            wrong["reviewArtifacts"] = body["reviewArtifacts"].clone();
+            install(&wrong);
+            assert!(advance(new_harness()).await.is_err());
+            install(&linked_body);
+            fs::set_permissions(&input_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(advance(new_harness()).await.is_err());
+            install(&linked_body);
+        } else {
+            let mut wrong = body.clone();
+            wrong["implementationOutputSha256"] = json!(hex([0; 32]));
+            install(&wrong);
+            assert!(matches!(
+                advance(new_harness()).await,
+                Err(HarnessError::ArtifactIntakeDenied)
+            ));
+            wrong = body.clone();
+            wrong["reviewArtifacts"][0]["name"] = json!("other.png");
+            install(&wrong);
+            assert!(matches!(
+                advance(new_harness()).await,
+                Err(HarnessError::ArtifactManifest(ArtifactError::PolicyDenied))
+            ));
+            install(&body);
+            fs::set_permissions(&input_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(
+                advance(new_harness()).await,
+                Err(HarnessError::ArtifactIntakeDenied)
+            ));
+            install(&body);
+            set_ocr("printf FIXTURE_SECRET");
+            assert!(matches!(
+                advance(new_harness()).await,
+                Err(HarnessError::ArtifactManifest(
+                    ArtifactError::SecretDetected
+                ))
+            ));
+            set_ocr("exit 1");
+            assert!(matches!(
+                advance(new_harness()).await,
+                Err(HarnessError::ArtifactManifest(
+                    ArtifactError::ScannerUnavailable
+                ))
+            ));
+            set_ocr("exit 0");
+        }
         assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.status().await, NodeExecutionStatus::Pending);
     }
     assert!(advance(harness).await.unwrap()); // tests
     if let Some(trial) = capture {
+        // Even byte-identical v1 intake cannot replace the authorized link.
+        install(&body);
+        assert!(advance(new_harness()).await.is_err());
+        install(&linked_body);
         // A copied offline receipt must not advance a normally configured
         // publication workflow even after its test node was marked successful.
         let original = db
@@ -502,7 +563,7 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
         .await
         .unwrap()
         .unwrap();
-    let (candidate, _, _) = harness
+    let (candidate, _, _, _) = harness
         .run_or_recover_artifact_test(id, &grant, fixture.staging(), fixture.root.path())
         .await
         .unwrap();
@@ -555,13 +616,18 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
                 .write_image_data(&[255, 255, 255])
                 .unwrap();
         }
-        let mut changed = body.clone();
-        changed["reviewArtifacts"][0]["sha256"] = json!(hex(Sha256::digest(&changed_png).into()));
-        changed["reviewArtifacts"][0]["sizeBytes"] = json!(changed_png.len());
-        changed["reviewArtifacts"][0]["contentBase64"] = json!(STANDARD.encode(&changed_png));
+        let mut changed = linked_body.clone();
+        let changed_digest = json!(hex(Sha256::digest(&changed_png).into()));
+        if capture.is_some() {
+            changed["dockerHandoff"]["screenshotSha256"] = changed_digest;
+        } else {
+            changed["reviewArtifacts"][0]["sha256"] = changed_digest;
+            changed["reviewArtifacts"][0]["sizeBytes"] = json!(changed_png.len());
+            changed["reviewArtifacts"][0]["contentBase64"] = json!(STANDARD.encode(&changed_png));
+        }
         install(&changed);
         assert!(advance(new_harness()).await.is_err());
-        install(&body);
+        install(&linked_body);
     }
     {
         let mut remote = remote.lock().unwrap();
@@ -591,6 +657,25 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
             .open(path)
             .unwrap();
         std::io::Write::write_all(&mut file, &grant).unwrap();
+        for name in ["grant.json", crate::offline_docker::SCREENSHOT_NAME] {
+            let private = trial.slot.join(name);
+            let quarantined = trial.slot.join("fixture-quarantine");
+            fs::rename(&private, &quarantined).unwrap();
+            assert!(
+                matches!(
+                    advance(new_harness()).await,
+                    Err(HarnessError::ArtifactIntakeDenied)
+                ),
+                "reused source without {name}"
+            );
+            fs::rename(&quarantined, &private).unwrap();
+        }
+        fs::remove_file(&input_path).unwrap();
+        assert!(matches!(
+            advance(new_harness()).await,
+            Err(HarnessError::ArtifactIntakeDenied)
+        ));
+        install(&linked_body);
         let mut wrong_head = accepted.clone();
         wrong_head["head"]["sha"] = json!("f".repeat(40));
         remote.lock().unwrap().pull = Some(wrong_head);

@@ -132,6 +132,7 @@ impl<A, C> Harness<A, C> {
             VerifiedCandidate,
             CandidateTestReceipt,
             Arc<PreparedImplementationArtifact>,
+            Option<provision::LinkedEvidence>,
         ),
         HarnessError,
     > {
@@ -158,15 +159,20 @@ impl<A, C> Harness<A, C> {
             return Err(HarnessError::ArtifactIntakeDenied);
         }
 
-        let prepared = prepare_candidate(
-            run_id,
-            grant,
-            &producer_id,
-            implementation_output_sha256,
-            manifest,
-        )
-        .await?;
-        let intake_sha256 = digest_json(&json!({
+        let (images, linked) = if let Some(evidence) = &grant.evidence {
+            evidence
+                .load(
+                    &self.repository,
+                    run_id,
+                    &producer_id,
+                    implementation_output_sha256,
+                )
+                .await?
+        } else {
+            (vec![], None)
+        };
+        let prepared = prepare_candidate(grant, manifest, images).await?;
+        let mut intake = json!({
             "version": 2,
             "runner": runner_identity,
             "run": run_id,
@@ -179,7 +185,11 @@ impl<A, C> Harness<A, C> {
             "repository": prepared.repository(),
             "base": prepared.base_sha(),
             "batch": prepared.manifest_sha256(),
-        }))?;
+        });
+        if let Some(linked) = &linked {
+            intake["docker_review_handoff"] = json!(linked.digest()?);
+        }
+        let intake_sha256 = digest_json(&intake)?;
         if recovering {
             self.repository
                 .verify_candidate_test_intake(run_id, &test.id, &intake_sha256)
@@ -199,6 +209,10 @@ impl<A, C> Harness<A, C> {
             recovering,
         )
         .await?;
+
+        if let Some(linked) = &linked {
+            linked.verify_tree(&candidate, &grant.inspected_base)?;
+        }
 
         if let Some(recorded) = recorded {
             let receipt: DurableTest =
@@ -223,7 +237,7 @@ impl<A, C> Harness<A, C> {
             {
                 return Err(HarnessError::ArtifactIntakeDenied);
             }
-            return Ok((candidate, receipt.test, prepared));
+            return Ok((candidate, receipt.test, prepared, linked));
         }
 
         self.repository
@@ -264,6 +278,9 @@ impl<A, C> Harness<A, C> {
             output_sha256: digest_json(&output)?,
             test: test_receipt,
         };
+        if let (Some(evidence), Some(linked)) = (&grant.evidence, &linked) {
+            evidence.verify_link(&self.repository, linked).await?;
+        }
         self.repository
             .complete_candidate_test(
                 run_id,
@@ -274,7 +291,7 @@ impl<A, C> Harness<A, C> {
                 &serde_json::to_value(&receipt)?,
             )
             .await?;
-        Ok((candidate, receipt.test, prepared))
+        Ok((candidate, receipt.test, prepared, linked))
     }
 }
 
@@ -370,18 +387,15 @@ async fn inspect_artifact_test(
 }
 
 async fn prepare_candidate(
-    run_id: RunId,
     grant: &ArtifactTestGrant,
-    producer_id: &str,
-    implementation_output_sha256: [u8; 32],
     manifest: Manifest,
+    images: Vec<autofactum_workflow_schema::ReviewArtifact>,
 ) -> Result<Arc<PreparedImplementationArtifact>, HarnessError> {
     let local_repository = grant.local_repository.clone();
     let base_sha = grant.inspected_base.clone();
     let repository = grant.repository.clone();
     let guard = grant.guard.clone();
     let evidence = grant.evidence.clone();
-    let producer_id = producer_id.to_owned();
     tokio::task::spawn_blocking(move || -> Result<_, HarnessError> {
         let entries = inspect_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
         let base = InspectedArtifactBase {
@@ -395,13 +409,7 @@ async fn prepare_candidate(
             Manifest::Legacy(files) => ImplementationArtifact::from_legacy(&base, files),
         };
         if let Some(evidence) = evidence {
-            return evidence.prepare(
-                run_id,
-                &producer_id,
-                implementation_output_sha256,
-                artifact,
-                &base,
-            );
+            return evidence.prepare(images, artifact, &base);
         }
         struct Guard(Arc<dyn ArtifactGuard + Send + Sync>);
         impl ArtifactGuard for Guard {
@@ -817,7 +825,7 @@ spec:
                     self.root.path(),
                 )
                 .await
-                .map(|(_, receipt, _)| receipt)
+                .map(|(_, receipt, _, _)| receipt)
         }
 
         async fn legacy_held(&self) {

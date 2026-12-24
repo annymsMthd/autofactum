@@ -9,7 +9,7 @@ use std::{
 pub(super) struct Trial {
     pub(super) fixture: Fixture,
     pub(super) slot: PathBuf,
-    grant_id: uuid::Uuid,
+    pub(super) grant_id: uuid::Uuid,
     profile: OfflineDockerProfile,
     pub(super) candidate: VerifiedCandidate,
     grant: OfflineDockerGrant,
@@ -92,21 +92,14 @@ impl Trial {
         let run_id = fixture.grant.run_id;
         let PinnedTest {
             producer_id,
-            implementation_output_sha256,
             manifest,
             ..
         } = inspect_artifact_test(&fixture.database, run_id, &fixture.grant)
             .await
             .unwrap();
-        let prepared = prepare_candidate(
-            run_id,
-            &fixture.grant,
-            &producer_id,
-            implementation_output_sha256,
-            manifest,
-        )
-        .await
-        .unwrap();
+        let prepared = prepare_candidate(&fixture.grant, manifest, vec![])
+            .await
+            .unwrap();
         let candidate = stage_candidate(
             fixture.staging(),
             run_id,
@@ -184,6 +177,7 @@ impl Trial {
             grant_id: self.grant_id,
             profile: self.profile,
             source_grant: None,
+            verify_only: false,
         })
         .await
     }
@@ -217,6 +211,7 @@ async fn artifact_scheduler_isolated_docker_fails_closed(pool: PgPool) {
                 grant_id: trial.grant_id,
                 profile: OfflineDockerProfile::Browser,
                 source_grant: None,
+                verify_only: false,
             })
             .await
             .is_err()
@@ -989,7 +984,7 @@ impl Trial {
             .ok_or(HarnessError::ArtifactIntakeDenied)?;
         let descriptor = &receipt["handoff"]["screenshot"];
         let bytes = OfflineDockerScheduler::open(&self.slot)
-            .and_then(|slot| slot.fixture_screenshot())
+            .and_then(|slot| slot.read_screenshot())
             .map_err(|_| HarnessError::ArtifactIntakeDenied)?;
         if descriptor
             != &json!({

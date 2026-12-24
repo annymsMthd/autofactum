@@ -1249,34 +1249,76 @@ OCR denial/recovery using the test scanner:
 cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_isolated_docker_browser_evidence -- --ignored --nocapture
 ```
 
-#### Disposable Docker capture-to-PR proof (#80 / #90)
+#### Opt-in operator Docker screenshot handoff (#80 / #90)
 
-The ignored worker integration test connects the verified real Docker capture
-to the existing private review and exact GitHub PR handoff. It uses two
-disposable Runs: the two-node isolated Run supplies only the verified
-screenshot; a separately granted publication Run stages the same producer
-output from the same inspected base and uses its own authenticated loopback
-candidate-runner receipt and digest-bound manual approval. The fixture
-automatically stages the verified PNG bytes as private intake for the second
-Run, compares the tested Git trees, and uses only a loopback GitHub adapter.
-The ordinary scheduler still cannot consume an offline result as a test
-receipt, even if it is copied onto an otherwise successful publication Run.
+Use only with an isolated offline Browser Evidence Run and a separately
+authorized destination Run in the same disposable database. Before binding
+the destination producer, authorize exactly `"reviewArtifactNames":
+["review.png"]` and `"allowDockerReviewHandoff": true` in its private Run
+grant. This flag defaults to false and is not a workflow input. A flagged
+grant cannot use a manual version 1 image upload. The source grant and
+offline slot are not changed to export evidence.
 
-The fixture checks stale approval, changed evidence, revoked source and
-publication grants, and mismatched PR head. It simulates a lost GitHub
-acknowledgement and restarts the harness: incomplete or conflicting reads
-publish nothing, and exact readback attaches the original PNG without
-resubmission. It checks private store access and the published PR head
-against the verified evidence record. This is not API/ingress or live Run
-acceptance. There is no production bridge, automated live intake, new
-credential, review decision, revision, or merge authority.
+After the source has a durable passing Browser Evidence receipt and both
+producer outputs are persisted, the operator authorized for **both** Runs
+can install this mode-0600 reference at the destination's existing
+`intake/<destination UUID>.json` (atomically, outside Git and runner mounts).
+It is the explicit authorization to share exactly this capture from these
+grants to this destination; do not copy the PNG or the offline test receipt.
 
-Run with the same compiled worker, disposable PostgreSQL 17, pinned Docker
-images, Node distribution and offline cache as the capture test:
+```json
+{
+  "version": 2,
+  "runId": "<destination UUID>",
+  "implementationNode": "implement",
+  "implementationOutputSha256": "<persisted producer output digest; same in both Runs>",
+  "dockerHandoff": {
+    "sourceRunId": "<offline source UUID>",
+    "sourceCandidateRoot": "<absolute canonical private candidate root>",
+    "sourceSlot": "<absolute canonical private offline slot>",
+    "sourceDockerGrantId": "<grantId in the source slot grant>",
+    "sourceGrantBindingSha256": "<source producer intake digest>",
+    "sourceTestReceiptSha256": "<digest of the source SQL test receipt JSON>",
+    "destinationGrantBindingSha256": "<destination producer intake digest>",
+    "repository": "<exact authorized owner/repository>",
+    "baseSha": "<exact inspected commit>",
+    "treeSha": "<verified offline candidate tree>",
+    "screenshotSha256": "<exact screenshot digest in the source receipt>"
+  }
+}
+```
+
+Use the producer-node rows in `candidate_test_intakes` for the two grant
+binding digests (hex of `intake_sha256`), not the test-node row. JSON digests
+use the worker's normal serialization of the persisted JSON value (compact
+JSON with sorted object keys), not the bytes of a slot file or PostgreSQL's
+formatted JSON output. Use only the existing private evidence root and
+trusted OCR; do not grant workflow, service, or reviewer access to the
+offline slot. The destination uses the reference only in memory, verifying
+the source grant, exact slot grant, existing successful receipt, tree and
+PNG and scanning the screenshot under both policies. It independently
+stages the same base and tree and must pass its own authenticated candidate
+test. The reference is pinned in the destination's durable test intake.
+Changes or revocation before PR completion block reuse and restart, with no
+fallback to the manual upload, another source, or another test profile.
+Preserve the reference and slot through recovery. This does not change the
+manual approval or exact GitHub readback gate. Once published, existing
+destination reviewer access and retention govern the private attachment;
+source revocation is not a retroactive withdrawal of a completed handoff.
+
+The disposable integration test exercises this operator intake with real
+Docker capture, an authenticated loopback test runner, a simulated OCR
+scanner, and a loopback GitHub adapter. It checks mismatched bindings,
+revocation, stale approval, lost GitHub acknowledgement and exact PR
+readback. Run with the same compiled worker, disposable PostgreSQL 17,
+pinned Docker images, Node distribution and offline cache as above:
 
 ```sh
 cargo test --locked --offline -p autofactum-worker --lib artifact_scheduler_docker_capture_to_private_review_and_exact_pr -- --ignored --nocapture
 ```
+
+No live intake, deployment, reviewer identity, revision, or merge authority
+is enabled by this check. The reviewed live #80 canary is separate.
 
 #### Opt-in rendered Browser trial
 

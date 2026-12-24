@@ -8,6 +8,8 @@ use autofactum_storage::RunRecord;
 use autofactum_workflow_schema::{
     PreparedImplementationArtifact, ReviewArtifact, validate_captured_review_image,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
@@ -32,6 +34,8 @@ struct GrantFile {
     secret_patterns: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     review_artifact_names: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_docker_review_handoff: bool,
 }
 
 struct Guard {
@@ -122,6 +126,10 @@ pub(super) struct SourceGrantBinding {
 }
 
 impl SourceGrantBinding {
+    pub(super) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
     pub(super) fn verify(&self) -> Result<(), HarnessError> {
         let file = read_private::<GrantFile>(&self.directory, self.run_id, MAX_GRANT_BYTES)?
             .ok_or(HarnessError::ArtifactIntakeDenied)?;
@@ -146,6 +154,10 @@ impl CandidateProvision {
             root,
             evidence: None,
         })
+    }
+
+    pub(super) fn overlaps_root(&self, path: &Path) -> bool {
+        overlaps(&self.root, path)
     }
 
     pub(super) fn source_grant_binding(
@@ -196,8 +208,9 @@ impl CandidateProvision {
     ) -> Result<Option<(ArtifactTestGrant, [u8; 32])>, HarnessError> {
         let grants = self.grants.clone();
         let id = run.id;
+        let read_grants = grants.clone();
         let Some(file) = tokio::task::spawn_blocking(move || {
-            read_private::<GrantFile>(&grants, id, MAX_GRANT_BYTES)
+            read_private::<GrantFile>(&read_grants, id, MAX_GRANT_BYTES)
         })
         .await
         .map_err(denied)??
@@ -231,6 +244,11 @@ impl CandidateProvision {
             || !matches_settings
             || !installed
             || !valid_base
+            || (file.allow_docker_review_handoff
+                && (file.review_artifact_names.len() != 1
+                    || !file
+                        .review_artifact_names
+                        .contains(crate::offline_docker::SCREENSHOT_NAME)))
             || file.text_paths.is_empty()
             || !file.local_repository.is_absolute()
         {
@@ -269,6 +287,12 @@ impl CandidateProvision {
                     private,
                     guard: guard.clone(),
                     scanner,
+                    allow_docker_review_handoff: file.allow_docker_review_handoff,
+                    binding: SourceGrantBinding {
+                        directory: grants,
+                        run_id: id,
+                        digest: binding,
+                    },
                 }))
             };
             if inspect {
@@ -310,6 +334,8 @@ pub(super) struct EvidenceGrant {
     private: Arc<PrivateEvidence>,
     guard: Arc<Guard>,
     scanner: Arc<SecretRules>,
+    binding: SourceGrantBinding,
+    allow_docker_review_handoff: bool,
 }
 
 #[derive(Deserialize)]
@@ -319,7 +345,50 @@ struct EvidenceIntake {
     run_id: RunId,
     implementation_node: String,
     implementation_output_sha256: String,
+    #[serde(default)]
     review_artifacts: Vec<ReviewArtifact>,
+    #[serde(default)]
+    docker_handoff: Option<DockerHandoff>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DockerHandoff {
+    source_run_id: RunId,
+    source_candidate_root: PathBuf,
+    source_slot: PathBuf,
+    source_docker_grant_id: uuid::Uuid,
+    source_grant_binding_sha256: String,
+    source_test_receipt_sha256: String,
+    destination_grant_binding_sha256: String,
+    repository: String,
+    base_sha: String,
+    tree_sha: String,
+    screenshot_sha256: String,
+}
+
+pub(crate) struct LinkedEvidence {
+    handoff: DockerHandoff,
+    producer: String,
+    output: [u8; 32],
+}
+
+impl LinkedEvidence {
+    pub(super) fn digest(&self) -> Result<[u8; 32], HarnessError> {
+        digest_json(&json!({"purpose": "docker-review-handoff/v1", "handoff": self.handoff}))
+    }
+
+    pub(super) fn verify_tree(
+        &self,
+        candidate: &VerifiedCandidate,
+        base: &str,
+    ) -> Result<(), HarnessError> {
+        if candidate.receipt().tree_sha() != self.handoff.tree_sha || base != self.handoff.base_sha
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        Ok(())
+    }
 }
 
 impl EvidenceGrant {
@@ -327,7 +396,11 @@ impl EvidenceGrant {
         &self.private.store
     }
 
-    pub(super) fn allows_offline_screen(&self, slot: &Path) -> bool {
+    pub(super) fn allows_offline_capture(&self, slot: &Path) -> bool {
+        !self.allow_docker_review_handoff && self.allows_offline_screen(slot)
+    }
+
+    fn allows_offline_screen(&self, slot: &Path) -> bool {
         !overlaps(slot, &self.private.root)
             && self.guard.evidence_names.len() == 1
             && self
@@ -348,33 +421,144 @@ impl EvidenceGrant {
         )
     }
 
-    pub(super) fn prepare(
+    fn intake(
         &self,
         run_id: RunId,
         producer: &str,
-        output_sha256: [u8; 32],
-        mut artifact: ImplementationArtifact,
-        base: &InspectedArtifactBase<'_>,
-    ) -> Result<PreparedImplementationArtifact, HarnessError> {
+        output: [u8; 32],
+    ) -> Result<EvidenceIntake, HarnessError> {
         let intake: EvidenceIntake =
             read_private(&self.private.intake, run_id, MAX_MANIFEST_BYTES)?
                 .ok_or(HarnessError::ArtifactIntakeDenied)?;
-        if intake.version != 1
-            || intake.run_id != run_id
+        if intake.run_id != run_id
             || intake.implementation_node != producer
-            || parse_digest(&intake.implementation_output_sha256).map_err(denied)? != output_sha256
+            || parse_digest(&intake.implementation_output_sha256).map_err(denied)? != output
+            || !match (intake.version, &intake.docker_handoff) {
+                (1, None) => !self.allow_docker_review_handoff,
+                (2, Some(_)) => {
+                    self.allow_docker_review_handoff && intake.review_artifacts.is_empty()
+                }
+                _ => false,
+            }
         {
             return Err(HarnessError::ArtifactIntakeDenied);
         }
-        let names = intake
-            .review_artifacts
+        Ok(intake)
+    }
+
+    pub(super) async fn load(
+        &self,
+        db: &PgRunRepository,
+        run_id: RunId,
+        producer: &str,
+        output: [u8; 32],
+    ) -> Result<(Vec<ReviewArtifact>, Option<LinkedEvidence>), HarnessError> {
+        let intake = self.intake(run_id, producer, output)?;
+        let Some(handoff) = intake.docker_handoff else {
+            return Ok((intake.review_artifacts, None));
+        };
+        let link = LinkedEvidence {
+            handoff,
+            producer: producer.to_owned(),
+            output,
+        };
+        let bytes = self.verify_link(db, &link).await?;
+        let image = ReviewArtifact {
+            name: crate::offline_docker::SCREENSHOT_NAME.into(),
+            media_type: "image/png".into(),
+            sha256: link.handoff.screenshot_sha256.clone(),
+            size_bytes: bytes.len(),
+            content_base64: STANDARD.encode(bytes),
+        };
+        Ok((vec![image], Some(link)))
+    }
+
+    pub(super) async fn verify_link(
+        &self,
+        db: &PgRunRepository,
+        link: &LinkedEvidence,
+    ) -> Result<Vec<u8>, HarnessError> {
+        let h = &link.handoff;
+        let id = self.binding.run_id;
+        let verify_destination = || -> Result<(), HarnessError> {
+            self.binding.verify()?;
+            if self
+                .intake(id, &link.producer, link.output)?
+                .docker_handoff
+                .as_ref()
+                != Some(h)
+            {
+                return Err(HarnessError::ArtifactIntakeDenied);
+            }
+            Ok(())
+        };
+        verify_destination()?;
+        if h.source_run_id == id
+            || !self.allows_offline_screen(&h.source_slot)
+            || h.repository != self.guard.repository
+            || h.source_candidate_root.is_relative()
+            || h.source_slot.is_relative()
+            || parse_digest(&h.destination_grant_binding_sha256).map_err(denied)?
+                != self.binding.digest()
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        let mut source = CandidateProvision::open(&h.source_candidate_root)?;
+        if source.root != h.source_candidate_root
+            || overlaps(&source.root, &self.private.root)
+            || overlaps(
+                &h.source_slot,
+                self.binding
+                    .directory
+                    .parent()
+                    .ok_or(HarnessError::ArtifactIntakeDenied)?,
+            )
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        source.evidence = Some(self.private.clone());
+        let capture = offline::reconcile_with_provision(
+            db,
+            &source,
+            h.source_run_id,
+            &h.source_slot,
+            h.source_docker_grant_id,
+            crate::offline_docker::OfflineDockerProfile::BrowserEvidence,
+            true,
+        )
+        .await?
+        .capture
+        .ok_or(HarnessError::ArtifactIntakeDenied)?;
+        if capture.repository != h.repository
+            || capture.base != h.base_sha
+            || capture.tree != h.tree_sha
+            || capture.output != link.output
+            || capture.grant_binding
+                != parse_digest(&h.source_grant_binding_sha256).map_err(denied)?
+            || capture.receipt_digest
+                != parse_digest(&h.source_test_receipt_sha256).map_err(denied)?
+            || format!("{:x}", Sha256::digest(&capture.bytes)) != h.screenshot_sha256
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        verify_destination()?;
+        Ok(capture.bytes)
+    }
+
+    pub(super) fn prepare(
+        &self,
+        images: Vec<ReviewArtifact>,
+        mut artifact: ImplementationArtifact,
+        base: &InspectedArtifactBase<'_>,
+    ) -> Result<PreparedImplementationArtifact, HarnessError> {
+        let names = images
             .iter()
             .map(|image| image.name.clone())
             .collect::<BTreeSet<_>>();
-        if names != self.guard.evidence_names || names.len() != intake.review_artifacts.len() {
+        if names != self.guard.evidence_names || names.len() != images.len() {
             return Err(ArtifactError::PolicyDenied.into());
         }
-        artifact.review_artifacts = intake.review_artifacts;
+        artifact.review_artifacts = images;
         let guard = ReviewEvidenceGuard::new(&*self.guard, &*self.scanner, &self.private.ocr);
         Ok(prepare_implementation_artifact(
             &artifact,
