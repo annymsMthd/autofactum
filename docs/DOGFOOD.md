@@ -1023,3 +1023,62 @@ combined command on the approved runner and retain its successful bounded
 summary before claiming rendered evidence. The live #80 canary and
 reviewed live proof are separate and still outstanding. Build and Browser
 remain denied, Lightweight is unchanged, and intake stays off.
+
+#### Opt-in native Browser adapter (Bubblewrap)
+
+On a trusted, already-provisioned Linux amd64 disposable runner with operator
+UID/GID 1000:1000, choose the native backend explicitly instead of
+`--render-browser`:
+
+```sh
+python3 scripts/test-preflight-build.py
+python3 scripts/preflight-build.py "$d" --cache-seed /path/to/local/content-v2-parent \
+  --render-browser-native /path/to/trusted/chromium-1248
+```
+
+Build still uses the exact pinned, locally available Docker image and runs all
+six offline steps. The native stage uses the verified Build Node binary and a
+local Chromium 1248 distribution pinned by its full canonical GNU tar SHA-256
+(`6a2297d015a72696156d22a91d4eb03610d68d2504b4286d88954188d494a1a0`, archive flags
+`--sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C <dir> -cf - .`).
+Use trusted, immutable operator copies; the command does not install, download,
+or accept an alternate digest. Neither a prebuilt `dist` nor the historical
+staged browser smoke is an input. The existing Build provenance, exact file
+verification and Automation route assertions apply unchanged.
+
+The default native mode needs a running systemd **user** manager with
+delegated CPU, memory, swap and PID controllers and peak telemetry in the
+standard cgroup v2 `app.slice`. To use the system manager instead, append
+`--native-system-manager` only if the operator already has noninteractive
+authorization to create and stop the bounded transient unit. That mode
+explicitly requests the same non-root UID/GID and uses `system.slice`.
+Both modes need Bubblewrap, mawk and working unprivileged user, mount, PID and
+network namespaces, including Chromium's nested sandbox. There is no sudo,
+interactive authorization, fallback, LSM override, or `--no-sandbox` path. The native trial trusts the runner OS, kernel, systemd
+and root-owned system libraries/binaries/fonts (read-only Linux runtime binds,
+not a pinned container image). It mounts no host home, credentials, worktree,
+cache, daemon socket or service state inside Bubblewrap. The probe checks
+actual cgroup and process limits, the private loopback-only network, immutable
+mounts, tmpfs sizes, no new privileges, and Chromium's PID and seccomp
+sandbox attestation. It does not claim an outer Docker-style seccomp filter.
+
+The resource envelope and attach caps above apply. A transient service tracks
+the probe and enforces the 60 s deadline, 5 s stop timeout and
+control-group termination. Mounts live in the disposable namespace; no service
+configuration is installed. The same lock serializes Build and native Browser.
+If `native-pending` remains in the private Build preflight directory, verify
+the named service is absent from the recorded manager and its cgroup gone before removing the
+marker. Never clear it to bypass uncertain cleanup. The reported backend,
+toolchain, probe and Build manifest identities describe a local trial only,
+not a Factory grant or durable receipt. The live #80 canary and reviewed proof
+remain separate, and intake stays off.
+
+**Local native-adapter verification:** the six-step Build and exact snapshot
+verification passed (3 files, 295,537 bytes; manifest
+`68fb7ff02811de6eb7da2a282b0e665bc5c51560989590e52db4209be23f6f51`).
+The native user-manager trial failed closed before Chromium: the local
+user service lacks the effective CPU controller. The explicit system-manager
+trial was denied; a noninteractive authority check reported that interactive
+authentication would be required. Both paths left no disposable unit, cgroup,
+container, scratch, or pending marker. Neither trial is a rendered pass. Complete the exact native trial on an approved runner with all the
+required controllers and authorization, without changing this host.

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shlex
 import signal
 import stat
 import subprocess
@@ -22,6 +23,9 @@ HERE = Path(__file__).resolve().parent
 POLICY = HERE.parent / "crates/script-runner/src/build-profile-v1.json"
 CONTROLS = HERE / "preflight-container-controls.sh"
 BROWSER = HERE / "preflight-browser-probe.sh"
+NATIVE_MOUNT = HERE / "preflight-browser-native-mount.sh"
+NATIVE_PROBE = HERE / "preflight-browser-native-probe.sh"
+NATIVE_CHROMIUM = "6a2297d015a72696156d22a91d4eb03610d68d2504b4286d88954188d494a1a0"
 BROWSER_DRIVER = HERE / "preflight-browser.mjs"
 PROBE = HERE / "preflight-build-probe.sh"
 SUITE = HERE / "preflight-build-suite.sh"
@@ -475,14 +479,130 @@ def run_browser(docker, name, pending, dist, manifest):
     output, elapsed = run_disposable(docker, name, pending, inputs, p, args, check_pins)
     require(output != b"browser-namespace-unavailable\n",
             "Browser readiness rejected: nested user/PID/network namespace check failed")
+    identity = digest(canonical_json({"trial": p, "shell": script, "driver": driver}).encode())
+    return browser_result(output, elapsed, identity)
+
+
+def browser_result(output, elapsed, identity):
+    p = BROWSER_TRIAL
     match = re.fullmatch(rb"memory_peak=([1-9][0-9]*) pids_peak=([1-9][0-9]*)\n"
                          rb"((?:Headless)?Chrome/[0-9]+(?:[.][0-9]+){3})\n"
                          rb"browser-rendered-v1\n", output)
     require(match is not None, "rendered Browser probe failed")
     mem, tasks = map(int, match.group(1, 2))
     require(mem <= p["memory_bytes"] and tasks <= p["pids"], "inconsistent Browser peaks")
-    identity = digest(canonical_json({"trial": p, "shell": script, "driver": driver}).encode())
     return mem, tasks, match[3].decode("ascii"), elapsed, identity
+
+
+def native_service(unit, pending, argv, env, *, system_manager=False):
+    p = BROWSER_TRIAL
+    uid = os.getuid()
+    slice_path = ("/system.slice" if system_manager else
+                  f"/user.slice/user-{uid}.slice/user@{uid}.service/app.slice")
+    cg = Path(f"/sys/fs/cgroup{slice_path}/{unit}")
+    manager = ("--system",) if system_manager else ("--user",)
+    identity = (f"--uid={uid}", f"--gid={os.getgid()}") if system_manager else ()
+    systemctl = ("/usr/bin/systemctl", *manager, "--no-ask-password")
+    stop_grace = p["outer_kill_grace_seconds"]
+
+    def absent():
+        return command((*systemctl, "show", "--property=LoadState", "--value", unit),
+                       stop_grace, 256, env) == b"not-found\n" and not cg.exists()
+
+    require(not pending.exists(), "previous native Browser cleanup unconfirmed")
+    require(absent(), "pre-existing native Browser unit or cgroup")
+    with pending.open("x") as file:
+        os.fchmod(file.fileno(), 0o600)
+        file.write(f"{manager[0]} {unit}\n")
+    try:
+        start = time.monotonic()
+        output = command((
+            "/usr/bin/systemd-run", *manager, "--no-ask-password", "--quiet", "--wait",
+            "--pipe", "--collect", f"--slice={slice_path.rsplit('/', 1)[1]}", f"--unit={unit}",
+            *identity,
+            "-p", "Type=exec",
+            "-p", f"CPUQuota={p['cpu_quota_us'] * 100 // p['cpu_period_us']}%",
+            "-p", f"CPUQuotaPeriodSec={p['cpu_period_us']}us",
+            "-p", f"MemoryMax={p['memory_bytes']}", "-p", f"MemorySwapMax={p['swap_bytes']}",
+            "-p", f"TasksMax={p['pids']}", "-p", "NoNewPrivileges=yes",
+            "-p", f"LimitNOFILE={p['open_files']}", "-p", f"LimitFSIZE={p['file_size_bytes']}",
+            "-p", f"LimitCORE={p['core_bytes']}", "-p", "OOMPolicy=stop",
+            "-p", f"RuntimeMaxSec={p['inner_deadline_seconds']}",
+            "-p", f"TimeoutStopSec={p['inner_kill_grace_seconds']}",
+            "-p", "KillMode=control-group", *argv,
+        ), p["outer_deadline_seconds"], p["trial_capture_limit_bytes"], env)
+        elapsed = time.monotonic() - start
+    finally:
+        # systemd-run can exit before the manager finishes collecting the unit.
+        if not absent():
+            if cg.exists():
+                command((*systemctl, "stop", unit), stop_grace, 1024, env)
+            deadline = time.monotonic() + stop_grace
+            while not absent():
+                require(time.monotonic() < deadline, "native Browser cleanup unconfirmed")
+                time.sleep(0.05)
+        pending.unlink()
+    return output, elapsed
+
+
+def check_native_tools(node, chrome, node_hash):
+    require(node.is_file() and not node.is_symlink(), "invalid native Node binary")
+    h = hashlib.sha256()
+    with node.open("rb") as file:
+        for chunk in iter(lambda: file.read(65536), b""):
+            h.update(chunk)
+    require(h.hexdigest() == node_hash, "native Node binary drift")
+    require(chrome.is_dir() and chrome.name == "chromium-1248" and not chrome.is_symlink(),
+            "requires a trusted chromium-1248 distribution")
+    require(archive_digest(chrome) == NATIVE_CHROMIUM, "native Chromium distribution drift")
+
+
+def run_native_browser(root, dist, manifest, node, chrome, node_hash, *, system_manager=False):
+    require(sys.platform == "linux" and os.uname().machine == "x86_64" and
+            (os.getuid(), os.getgid()) == (1000, 1000),
+            "native trial requires the pinned Linux amd64 operator identity (1000:1000)")
+    p = {k: v for k, v in BROWSER_TRIAL.items() if k != "image_id"}
+    settings = control_env(p) | {"BUILD_MANIFEST_SHA256": digest(manifest)}
+    exports = "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in sorted(settings.items()))
+    launcher = digest(Path(__file__).read_bytes())
+    controls = CONTROLS.read_text()
+    native = NATIVE_PROBE.read_text()
+    mount, driver = NATIVE_MOUNT.read_text(), BROWSER_DRIVER.read_text()
+    script = controls + exports + native
+    identity = digest(canonical_json({"backend": "bubblewrap-native-v1", "trial": p,
+                                      "manager": "system" if system_manager else "user",
+                                      "launcherSha256": launcher, "controls": controls,
+                                      "probe": native, "mount": mount,
+                                      "driver": driver, "node": node_hash,
+                                      "chromium": NATIVE_CHROMIUM}).encode())
+    env = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}", "LANG": "C.UTF-8"}
+    verify_browser_input(dist.parent, manifest)
+    check_native_tools(node, chrome, node_hash)
+    with tempfile.TemporaryDirectory(prefix="native-browser-", dir=dist.parent.parent) as tmp:
+        slot = Path(tmp)
+        for name, data in {"manifest.json": manifest, "mount.sh": mount.encode(),
+                           "probe.sh": script.encode(), "driver.mjs": driver.encode()}.items():
+            file = slot / name
+            file.write_bytes(data)
+            file.chmod(0o444)
+        (slot / "work").mkdir()
+        (slot / "shm").mkdir()
+        unit = f"{root.name}-browser.service"
+        argv = ("/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LANG=C.UTF-8",
+                "/usr/bin/unshare", "-Ur", "-m", "--propagation", "private",
+                "/bin/bash", str(slot / "mount.sh"), str(slot), str(dist), str(node),
+                str(chrome), unit, "system" if system_manager else "user")
+        try:
+            output, elapsed = native_service(unit, root / "native-pending", argv, env,
+                                             system_manager=system_manager)
+        except Denied as error:
+            raise Denied(f"native Browser service rejected: {error}") from None
+    require(digest(Path(__file__).read_bytes()) == launcher, "native Browser launcher drift")
+    check_native_tools(node, chrome, node_hash)
+    verify_browser_input(dist.parent, manifest)
+    require(output != b"native-cgroup-unavailable\n",
+            "native Browser rejected: missing effective cgroup controllers or telemetry")
+    return browser_result(output, elapsed, identity)
 
 
 def acquire_lock(lock):
@@ -500,18 +620,25 @@ def main():
                         help="run the pinned frontend suite using this local content-v2 parent")
     parser.add_argument("--verify-browser-artifact", action="store_true",
                         help="verify the exact Build v1 dist handoff; do not launch a browser")
-    parser.add_argument("--render-browser", action="store_true",
+    browser = parser.add_mutually_exclusive_group()
+    browser.add_argument("--render-browser", action="store_true",
                         help="opt in to disposable Chromium against the verified Build v1 handoff")
+    browser.add_argument("--render-browser-native", type=Path, metavar="CHROMIUM_1248",
+                         help="opt in to Bubblewrap and a bounded transient user service (no fallback)")
+    parser.add_argument("--native-system-manager", action="store_true",
+                        help="explicitly use existing noninteractive system-manager authorization")
     parser.add_argument("--compare-node22", action="store_true",
                         help="separate Node 22 feasibility trial under the same controls")
     parser.add_argument("--node22-inline-wasm-checks", action="store_true",
                         help="compare using Node 22 inline WebAssembly bounds checks")
     args = parser.parse_args()
+    require(not args.native_system_manager or args.render_browser_native,
+            "--native-system-manager requires --render-browser-native")
     require(not args.node22_inline_wasm_checks or args.compare_node22,
             "inline Wasm comparison requires --compare-node22")
     suite = args.cache_seed is not None
     require(suite or not args.compare_node22, "Node 22 comparison requires a cache seed")
-    handoff = args.verify_browser_artifact or args.render_browser
+    handoff = args.verify_browser_artifact or args.render_browser or args.render_browser_native
     require(not handoff or (suite and not args.compare_node22),
             "artifact handoff requires the exact Build v1 cache and toolchain")
     p, script = policy(), probe_script(suite)
@@ -532,6 +659,8 @@ def main():
             "unsafe lock directory")
     with (root / "lock").open("a") as lock, tempfile.TemporaryDirectory(dir=root) as tmp:
         acquire_lock(lock)
+        require(not (root / "native-pending").exists(),
+                "previous native Browser cleanup unconfirmed; inspect unit first")
         scratch = Path(tmp)
         inputs = {"/tool": tool, "/source": scratch / "source", "/cache": scratch / "cache"}
         for guest in ("/source", "/cache"):
@@ -560,10 +689,19 @@ def main():
                 require(policy() == p and probe_script(True) == script, "policy/probe drift")
                 if args.render_browser:
                     browser_result = run_browser(docker, root.name, root / "pending", dist, manifest)
+                if args.render_browser_native:
+                    browser_result = run_native_browser(root, dist, manifest, tool / "bin/node",
+                                                        args.render_browser_native.absolute(),
+                                                        p["node_binary_sha256"],
+                                                        system_manager=args.native_system_manager)
     if browser_result:
         mem, tasks, product, elapsed, identity = browser_result
+        backend = (f"backend=bubblewrap-native-v1 manager={'system' if args.native_system_manager else 'user'} "
+                   f"chromium_sha256={NATIVE_CHROMIUM} "
+                   f"node_sha256={p['node_binary_sha256']}" if args.render_browser_native
+                   else f"image={BROWSER_TRIAL['image_id']}")
         print(f"Rendered Browser interaction passed and cleaned up; manifest_sha256={manifest_sha} "
-              f"probe_sha256={identity} image={BROWSER_TRIAL['image_id']} browser={product} "
+              f"probe_sha256={identity} {backend} browser={product} "
               f"memory_peak={mem} pids_peak={tasks} seconds={elapsed:.1f}")
     elif manifest_sha:
         print(f"Browser input verified and removed; manifest_sha256={manifest_sha} "

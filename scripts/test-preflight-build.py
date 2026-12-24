@@ -422,6 +422,76 @@ limits
                     with self.assertRaisesRegex(M["Denied"], "previous cleanup"):
                         run_probe(docker, "fixture", pending, INPUTS, SCRIPT, POLICY)
 
+    def test_native_service_cleanup_and_no_fallback(self):
+        unit = "fixture.service"
+        def run(case, tmp):
+            pending = Path(tmp) / "native-pending"
+            active = False
+            manager = "--system" if case == "system_denied" else "--user"
+            launches = []
+            if case == "pending":
+                pending.touch()
+            def fake_command(argv, seconds, limit, env):
+                nonlocal active
+                if "/usr/bin/systemctl" == argv[0]:
+                    self.assertIn(manager, argv)
+                    if "stop" in argv:
+                        if case == "cleanup":
+                            raise M["Denied"]("cleanup failed")
+                        active = False
+                    if "show" in argv:
+                        return b"loaded\n" if active else b"not-found\n"
+                    return b""
+                self.assertEqual(argv[0], "/usr/bin/systemd-run")
+                self.assertIn(manager, argv)
+                self.assertIn("--no-ask-password", argv)
+                if manager == "--system":
+                    self.assertIn(f"--uid={os.getuid()}", argv)
+                    self.assertIn(f"--gid={os.getgid()}", argv)
+                self.assertIn("KillMode=control-group", argv)
+                self.assertIn("MemorySwapMax=0", argv)
+                self.assertEqual((seconds, limit), (72, 4096))
+                launches.append(argv)
+                active = case in ("timeout", "cleanup")
+                if case in ("timeout", "cleanup", "manager_denied", "system_denied"):
+                    raise M["Denied"](case)
+                return b"synthetic result"
+            real_exists = Path.exists
+            def exists(path):
+                return active if str(path).startswith("/sys/fs/cgroup/") else real_exists(path)
+            fn = M["native_service"]
+            with patch.dict(fn.__globals__, {"command": fake_command}), patch.object(Path, "exists", exists):
+                if case == "ok":
+                    self.assertEqual(fn(unit, pending, ("/fixture",), {})[0], b"synthetic result")
+                else:
+                    with self.assertRaises(M["Denied"]):
+                        fn(unit, pending, ("/fixture",), {}, system_manager=manager == "--system")
+                self.assertEqual(len(launches), int(case != "pending"))
+                self.assertEqual(active, case == "cleanup")
+                self.assertEqual(pending.exists(), case in ("cleanup", "pending"))
+
+        for case in ("ok", "timeout", "cleanup", "pending", "manager_denied", "system_denied"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                run(case, tmp)
+
+    def test_native_toolchain_content_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            node = Path(tmp) / "node"
+            chrome = Path(tmp) / "chromium-1248"
+            node.write_bytes(b"node")
+            chrome.mkdir()
+            item = chrome / "file"
+            item.write_bytes(b"browser")
+            fn = M["check_native_tools"]
+            node_hash = hashlib.sha256(node.read_bytes()).hexdigest()
+            with patch.dict(fn.__globals__, {"NATIVE_CHROMIUM": M["archive_digest"](chrome)}):
+                fn(node, chrome, node_hash)
+                with self.assertRaisesRegex(M["Denied"], "Node binary drift"):
+                    fn(node, chrome, "0" * 64)
+                item.write_bytes(b"altered browser")
+                with self.assertRaisesRegex(M["Denied"], "Chromium distribution drift"):
+                    fn(node, chrome, node_hash)
+
 
 if __name__ == "__main__":
     unittest.main()
