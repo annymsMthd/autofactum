@@ -790,10 +790,31 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
 #[sqlx::test(migrations = "../storage/migrations")]
 #[ignore = "requires preloaded pinned Docker images, local Node/cache and real Tesseract"]
 async fn artifact_scheduler_same_run_docker_review(pool: PgPool) {
-    use sqlx::ConnectOptions;
+    same_run_docker_review(pool, false).await;
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+#[ignore = "requires the standalone Docker rehearsal driver"]
+async fn artifact_scheduler_same_run_docker_deployment(pool: PgPool) {
+    same_run_docker_review(pool, true).await;
+}
+
+async fn same_run_docker_review(pool: PgPool, deployed: bool) {
+    use sqlx::{ConnectOptions, postgres::PgConnectOptions};
     use std::{io::Write, os::unix::fs::DirBuilderExt};
-    let changed_path = "frontend/src/docker-preflight-fixture.ts";
-    let content = "export const dockerPreflightFixture = true;\n";
+    let changed_path = if deployed {
+        "frontend/src/components/AppShell.tsx"
+    } else {
+        "frontend/src/docker-preflight-fixture.ts"
+    };
+    let deployment = deployed.then(|| {
+        (
+            PathBuf::from(std::env::var_os("REHEARSAL_ROOT").unwrap()),
+            PathBuf::from(std::env::var_os("AUTOFACTUM_DOCKER_REHEARSAL_DRIVER").unwrap()),
+        )
+    });
+    let database = pool.connect_options();
+    let database_name = PgConnectOptions::get_database(&database).unwrap();
     let mut fixture = Fixture::setup(pool.clone(), None).await;
     let source = &fixture.grant.local_repository;
     let archive = Command::new("git")
@@ -849,10 +870,22 @@ async fn artifact_scheduler_same_run_docker_review(pool: PgPool) {
         .await
         .unwrap();
 
+    let content = if deployed {
+        let original = fs::read_to_string(source.join(changed_path)).unwrap();
+        original.replace(
+            "Pin the issue-to-PR workflow and its trusted Discord approval destination.",
+            "Docker Deployment Rehearsal",
+        )
+    } else {
+        "export const dockerPreflightFixture = true;\n".into()
+    };
+    if deployed {
+        assert_eq!(content.matches("Docker Deployment Rehearsal").count(), 1);
+    }
     let producer_output = json!({
         "apiVersion": "autofactum.dev/implementation-artifact/v1alpha1",
         "repository": REPOSITORY, "baseSha": fixture.grant.inspected_base,
-        "changes": [{"kind":"add", "path":changed_path, "content":content}]
+        "changes": [{"kind":if deployed { "replace" } else { "add" }, "path":changed_path, "content":content}]
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a2a_url = format!("http://{}/a2a/v1", listener.local_addr().unwrap());
@@ -896,17 +929,28 @@ async fn artifact_scheduler_same_run_docker_review(pool: PgPool) {
             .create(root.join(name))
             .unwrap();
     }
-    let evidence = tempfile::tempdir_in("/tmp").unwrap();
-    fs::set_permissions(evidence.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    for name in ["intake", "published"] {
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(evidence.path().join(name))
-            .unwrap();
+    let evidence_tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let deployment_evidence = deployment.as_ref().map(|(path, _)| path.join("evidence"));
+    let evidence = deployment_evidence
+        .as_deref()
+        .unwrap_or(evidence_tmp.path());
+    if !deployed {
+        fs::set_permissions(evidence, fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["intake", "published"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(evidence.join(name))
+                .unwrap();
+        }
     }
     let ocr = PathBuf::from(std::env::var_os("AUTOFACUM_EVIDENCE_TESSERACT").unwrap());
     let tessdata = PathBuf::from(std::env::var_os("AUTOFACUM_EVIDENCE_TESSDATA").unwrap());
-    let slot = tempfile::tempdir_in("/tmp").unwrap();
+    let slot = if let Some((path, _)) = &deployment {
+        assert!(root.starts_with(path.join("private")));
+        tempfile::tempdir_in(path.join("private")).unwrap()
+    } else {
+        tempfile::tempdir_in("/tmp").unwrap()
+    };
     fs::set_permissions(slot.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let grant_id = Uuid::now_v7();
     let grant_path = root.join("grants").join(format!("{}.json", id.into_uuid()));
@@ -934,7 +978,7 @@ async fn artifact_scheduler_same_run_docker_review(pool: PgPool) {
     let remote = Arc::new(Mutex::new(Remote {
         run_id: id,
         changed_path: changed_path.into(),
-        changed_content_base64: STANDARD.encode(content),
+        changed_content_base64: STANDARD.encode(&content),
         base: fixture.grant.inspected_base.clone(),
         base_tree: git(source, &["rev-parse", "HEAD^{tree}"]),
         tree: String::new(),
@@ -977,7 +1021,7 @@ async fn artifact_scheduler_same_run_docker_review(pool: PgPool) {
         }
         .with_candidate_provision(root)
         .unwrap()
-        .with_candidate_evidence(evidence.path(), ocr.clone(), tessdata.clone())
+        .with_candidate_evidence(evidence, ocr.clone(), tessdata.clone())
         .unwrap();
         harness
             .advance_run(db.load_run(id).await.unwrap(), &fixture.bundle)
@@ -1027,13 +1071,33 @@ async fn artifact_scheduler_same_run_docker_review(pool: PgPool) {
                 "DATABASE_URL",
                 pool.connect_options().to_url_lossy().as_str(),
             )
-            .env("AUTOFACUM_CANDIDATE_EVIDENCE_ROOT", evidence.path())
+            .env("AUTOFACUM_CANDIDATE_EVIDENCE_ROOT", evidence)
             .env("AUTOFACUM_EVIDENCE_TESSERACT", &ocr)
             .env("AUTOFACUM_EVIDENCE_TESSDATA", &tessdata);
         if describe {
             command.arg("--describe");
         }
         async move { command.output().await.unwrap() }
+    };
+    let container_worker = |mode: &'static str| {
+        let mut command = tokio::process::Command::new("/usr/bin/timeout");
+        command
+            .args(["60s"])
+            .arg(&deployment.as_ref().unwrap().1)
+            .args(["worker", database_name])
+            .arg(root)
+            .args([mode, "--status-v1", &id.into_uuid().to_string()])
+            .arg(slot.path())
+            .args([&grant_id.to_string(), "browser-evidence"]);
+        async move {
+            let output = command.output().await.unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        }
     };
     let proposed = coordinate(true).await;
     assert!(
@@ -1042,6 +1106,12 @@ async fn artifact_scheduler_same_run_docker_review(pool: PgPool) {
         String::from_utf8_lossy(&proposed.stderr)
     );
     assert_eq!(fs::read_dir(slot.path()).unwrap().count(), 0);
+    if deployed {
+        assert_eq!(
+            container_worker("--describe-docker-review").await,
+            proposed.stdout
+        );
+    }
     let docker_grant: Value = serde_json::from_slice(&proposed.stdout).unwrap();
     write(&slot.path().join("grant.json"), &proposed.stdout);
     let pass = coordinate(false).await;
@@ -1050,6 +1120,12 @@ async fn artifact_scheduler_same_run_docker_review(pool: PgPool) {
         "{}",
         String::from_utf8_lossy(&pass.stderr)
     );
+    if deployed {
+        assert_eq!(
+            container_worker("--reconcile-docker-review").await,
+            b"isolated-docker-v1 passed\n",
+        );
+    }
     let marker = slot.path().join("coordinator-dispatch.json");
     let dispatch = fs::metadata(&marker).unwrap();
     assert!(coordinate(false).await.status.success());
@@ -1131,17 +1207,9 @@ async fn artifact_scheduler_same_run_docker_review(pool: PgPool) {
     assert_eq!(remote.lock().unwrap().writes.len(), 5);
     let png = fs::read(slot.path().join("review.png")).unwrap();
     let image_sha = hex(Sha256::digest(&png).into());
-    let published = evidence
-        .path()
-        .join("published")
-        .join(hex(approval.action_sha256));
+    let published = evidence.join("published").join(hex(approval.action_sha256));
     assert_eq!(fs::read(published.join(&image_sha)).unwrap(), png);
-    assert_eq!(
-        fs::read_dir(evidence.path().join("intake"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert_eq!(fs::read_dir(evidence.join("intake")).unwrap().count(), 0);
     assert!(advance().await.unwrap());
     assert_eq!(db.load_run(id).await.unwrap().status, RunStatus::Succeeded);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1152,6 +1220,47 @@ async fn artifact_scheduler_same_run_docker_review(pool: PgPool) {
             .unwrap(),
         1
     );
+    if let Some((_, driver)) = &deployment {
+        let output = Command::new("/usr/bin/timeout")
+            .args(["30s", ocr.to_str().unwrap()])
+            .arg(slot.path().join("review.png"))
+            .args([
+                "stdout",
+                "--tessdata-dir",
+                tessdata.to_str().unwrap(),
+                "-l",
+                "eng",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("Docker Deployment Rehearsal"),
+            "Automation change was not visible in published evidence"
+        );
+        let output = tokio::process::Command::new("/usr/bin/timeout")
+            .arg("90s")
+            .arg(driver)
+            .args([
+                "api",
+                database_name,
+                &id.into_uuid().to_string(),
+                &hex(approval.action_sha256),
+                &image_sha,
+                HEAD,
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        println!(
+            "Deployment proof: same-Run worker CLI and real OCR, visible Automation change, exact private evidence and anonymous API denial"
+        );
+    }
     a2a_server.abort();
     github_server.abort();
 }

@@ -1,0 +1,69 @@
+x-runtime: &runtime
+  user: "${REHEARSAL_UID:?}:${REHEARSAL_GID:?}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 128
+  mem_limit: 512m
+  memswap_limit: 512m
+  cpus: 1.0
+  tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777"]
+  networks: [private]
+  environment: &database
+    DATABASE_URL: postgresql://postgres:${REHEARSAL_PASSWORD:?}@postgres:5432/${REHEARSAL_DATABASE:-postgres}
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    environment:
+      POSTGRES_PASSWORD: ${REHEARSAL_PASSWORD:?}
+    ports: ["127.0.0.1::5432"]
+    volumes: [database:/var/lib/postgresql/data]
+    networks: [private, loopback_ports]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  api:
+    <<: *runtime
+    image: "${COMPOSE_PROJECT_NAME:?}-api"
+    build:
+      context: "${REHEARSAL_ROOT:?}/images"
+      dockerfile: "${REHEARSAL_DOCKERFILE:?}"
+      target: api
+    environment:
+      <<: *database
+      AUTOFACUM_CANDIDATE_EVIDENCE_DOWNLOAD_ROOT: /evidence
+    networks: [private, loopback_ports]
+    ports: ["127.0.0.1::3000"]
+    volumes:
+      - "${REHEARSAL_ROOT:?}/api-root:/evidence:ro"
+      - "${REHEARSAL_ROOT:?}/evidence/published:/evidence/published:ro"
+
+  worker:
+    <<: *runtime
+    profiles: [operator-cli]
+    image: "${COMPOSE_PROJECT_NAME:?}-worker"
+    build:
+      context: "${REHEARSAL_ROOT:?}/images"
+      dockerfile: "${REHEARSAL_DOCKERFILE:?}"
+      target: worker
+    environment:
+      <<: *database
+      AUTOFACUM_CANDIDATE_EVIDENCE_ROOT: "${REHEARSAL_ROOT:?}/evidence"
+      AUTOFACUM_EVIDENCE_TESSERACT: /usr/bin/tesseract
+      AUTOFACUM_EVIDENCE_TESSDATA: /usr/share/tesseract-ocr/5/tessdata
+      HOME: /tmp
+    volumes:
+      - "${REHEARSAL_ROOT:?}/private:${REHEARSAL_ROOT:?}/private"
+      - "${REHEARSAL_ROOT:?}/evidence:${REHEARSAL_ROOT:?}/evidence"
+
+volumes:
+  database:
+
+networks:
+  private:
+    internal: true
+  loopback_ports:

@@ -1310,6 +1310,60 @@ The test uses normal producer dispatch with a loopback A2A peer and a
 loopback GitHub provider; it does not exercise production intake or
 credentials.
 
+#### Disposable Docker deployment rehearsal (#87)
+
+From a trusted Linux amd64 Docker/cgroup-v2 operator checkout, run:
+
+```sh
+AUTOFACTUM_PREFLIGHT_NODE=/tmp/trusted-disposable-node-copy \
+AUTOFACTUM_PREFLIGHT_CACHE=/absolute/local/npm-content-cache \
+AUTOFACUM_EVIDENCE_TESSERACT=/usr/bin/tesseract \
+AUTOFACUM_EVIDENCE_TESSDATA=/usr/share/tesseract-ocr/5/tessdata \
+  scripts/rehearse-docker-review.sh
+```
+
+The pinned Build/Browser images, Node distribution, npm cache and private
+operator lock requirements above still apply. The host coordinator needs
+real English Tesseract on its own trusted runtime; the disposable worker
+image separately installs Git, Tesseract and English data. The rehearsal
+builds fresh API and worker binaries from the current checkout (requires
+the offline Cargo cache and `strip`), and packages them using the separate
+Compose file and Dockerfile. Image setup may fetch public base images and
+Debian packages; it does not fetch candidate dependencies. It creates a
+unique Compose project, loopback-only HTTP and TCP PostgreSQL endpoints,
+random DB credentials and mode-0700 disposable roots. It does not use the
+default Compose stack or a host/production database. The API sees only
+the published evidence subtree through read-only binds. The worker has
+private writable mounts and no Docker socket. Both services check effective
+cgroup-v2 limits (1 CPU, 512 MiB RAM, zero swap, 128 tasks), read-only root,
+64 MiB restricted tmpfs, seccomp, no capabilities and no new privileges.
+
+Only the trusted host coordinator can start the pinned offline Build and
+Browser containers. The deployment fixture compares the production worker
+CLI's proposal against the host coordinator's proposal and uses the
+containerized worker CLI to recheck the resulting Browser Evidence receipt
+with real OCR. The fixture stages an Automation-page description change
+in a throwaway Git repository and checks that English OCR sees the exact
+change in the final screenshot. It exercises the same Run with real
+scheduler logic and simulated A2A and GitHub, including stale-digest
+approval denial, changed/revoked evidence bindings, lost PR acknowledgement
+and exact PR readback. A throwaway reviewer records the correct manual
+approval in the fixture; this does not bypass or replace the real gate.
+The deployed API returns the completed Run over loopback HTTP, sees the
+exact published bytes through the read-only mount and denies anonymous
+requests with private/no-store responses. Full integration readiness is
+not expected with simulated credentials.
+The source checkout and default deployment are not changed.
+
+The fixture does not start the continuous worker service, use live GitHub
+or A2A, exercise reviewer login or authorized download through a browser,
+or configure an HTTPS ingress. The Browser tests a pinned offline API
+fixture, not a deployed Factory Floor session. A separately reviewed
+canary with HTTPS, real reviewer interaction and the production trust
+configuration remains required before activation. The script normally
+removes its project, database and private files; if cleanup is uncertain,
+inspect the named project and pending marker before disposing of anything.
+
 #### Earlier cross-Run operator screenshot fixture (#80 / #90)
 
 This separately gated fixture is not the same-Run canary path.
