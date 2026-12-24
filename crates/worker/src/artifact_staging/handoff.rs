@@ -3,8 +3,10 @@
 use super::*;
 use autofactum_github_adapter::{FileChange, GithubPullRequestResult, PullRequestPlan};
 mod evidence;
+mod github;
 pub(super) use evidence::evidence_digest;
 pub use evidence::{EvidenceAccess, EvidenceError, ReviewEvidence, ReviewEvidenceStore, ReviewPr};
+pub use github::GithubArtifactPrProvider;
 
 use std::{collections::BTreeMap, os::unix::ffi::OsStrExt};
 

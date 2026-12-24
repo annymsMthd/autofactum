@@ -1,3 +1,6 @@
+mod exact_candidate;
+pub use exact_candidate::*;
+
 use std::{collections::HashMap, fmt, sync::Arc};
 
 use autofactum_domain::RunId;

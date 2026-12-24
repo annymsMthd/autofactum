@@ -232,8 +232,37 @@ cargo test --locked -p autofactum-worker --lib artifact_staging
 
 The fixtures exercise exact source bytes and modes, rejection of changed
 checkouts and published trees, approval mismatch, and a simulated lost
-acknowledgement recovered without a second submission. PR verification uses a
-fake provider; do not send these plans through the legacy publisher.
+acknowledgement recovered without a second submission using a simulated
+provider. Do not send exact-candidate plans through the legacy publisher.
+
+### Exact GitHub publication adapter (task 4.1 prerequisite)
+
+`GithubArtifactPrProvider` is an opt-in Worker library adapter using the
+existing repository-scoped GitHub credential provider. It is not registered
+with the scheduler. Call it through the verified candidate's approved
+handoff, never directly from a workflow or in place of the approval gate.
+
+The adapter resolves the pinned parent in the target repository, preserves
+file bytes and modes, and requires the GitHub-created tree and single-parent
+commit to match the tested action before creating the reserved head ref. It
+never updates or force-pushes a ref. It checks the base and head again before
+the PR write and reconciles using the exact commit message (including the
+approved action digest), repository, refs, SHAs, PR metadata, and all PR
+states for the reserved head. An unreadable or incomplete listing does not
+count as absence. An uncertain result is read-only on subsequent attempts;
+even a branch-only result does not authorize another write.
+
+GitHub has no transaction spanning the base ref, head ref and PR mutation.
+Checks on both sides of publication detect observable concurrent drift but
+cannot prevent another actor from moving a ref between requests. A stop
+can leave unreferenced Git objects, a branch without a PR, or a PR requiring
+operator investigation. Do not move the branch, edit the intent, or retry a
+write to force reconciliation.
+
+Loopback mock HTTP checks (no credentials, database or external calls):
+```sh
+cargo test --locked -p autofactum-github-adapter exact_candidate
+```
 
 ### Opt-in local Harness and script runner
 
@@ -276,9 +305,9 @@ This opt-in test requires the sandbox prerequisites above. The deployed
 scheduler still needs trusted artifact intake, verified-candidate lookup and
 durable test receipts; the deployed runner needs a reviewed per-job isolation
 and resource-limit configuration, authenticated transport, and provisioned
-toolchains. The live exact-parent/tree GitHub adapter, evidence authorization wiring,
-and review UI are also outstanding. No live run, PR or UI
-dogfood verification is claimed.
+toolchains. Scheduler wiring for the exact GitHub adapter, trusted approval
+and credential integration, evidence authorization and the review UI remain
+outstanding. No live run, PR or UI dogfood verification is claimed.
 
 ### Local screenshot preflight (task 3.1)
 
