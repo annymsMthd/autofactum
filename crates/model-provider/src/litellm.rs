@@ -170,6 +170,7 @@ impl LiteLlmProducer {
                 &message.refusal,
                 &message.reasoning_content,
                 &message.annotations,
+                &message.provider_specific_fields,
             ]
             .into_iter()
             .any(Option::is_some)
@@ -282,6 +283,9 @@ struct Message {
     refusal: Option<Value>,
     reasoning_content: Option<Value>,
     annotations: Option<Value>,
+    // LiteLLM's ChatGPT bridge emits this as null for plain text. Non-null
+    // metadata can carry tool output, so it must still fail closed.
+    provider_specific_fields: Option<Value>,
 }
 
 #[cfg(all(test, unix))]
@@ -335,11 +339,36 @@ mod tests {
             "choices": [{"finish_reason": "stop", "index": 0,
                 "message": {"content": "fixture", "role": "assistant"}}]
         });
-        let mut cases = vec![(correct.to_string(), Ok(())), (proxy.to_string(), Ok(()))];
+        // ChatGPT Responses SSE -> LiteLLM v1.115.0 Chat Completions -> FastAPI JSON.
+        let chatgpt = r#"{"id":"resp_fixture","created":1,"model":"gpt-fixture","object":"chat.completion","system_fingerprint":null,"choices":[{"finish_reason":"stop","index":0,"message":{"content":"fixture","role":"assistant","tool_calls":null,"function_call":null,"provider_specific_fields":null}}],"usage":{"completion_tokens":0,"prompt_tokens":0,"total_tokens":0,"completion_tokens_details":null,"prompt_tokens_details":null}}"#;
+        let mut cases = vec![
+            (correct.to_string(), Ok(())),
+            (proxy.to_string(), Ok(())),
+            (chatgpt.into(), Ok(())),
+            (
+                chatgpt.replace(
+                    r#""provider_specific_fields":null"#,
+                    r#""provider_specific_fields":{"tool_search_items":[{}]},"provider_specific_fields":null"#,
+                ),
+                Err(LiteLlmError::InvalidCompletion),
+            ),
+            (
+                chatgpt.replace(r#""finish_reason":"stop""#, r#""finish_reason":"length""#),
+                Err(LiteLlmError::InvalidCompletion),
+            ),
+        ];
         for (field, value) in [
             ("tool_calls", json!([{"id":"tool"}])),
             ("function_call", json!({"name":"tool"})),
             ("refusal", json!("no")),
+            (
+                "provider_specific_fields",
+                json!({"tool_search_items":[{}]}),
+            ),
+            ("provider_specific_fields", json!({})),
+            ("unknown_extension", json!(null)),
+            ("reasoning_items", json!([{"type":"reasoning"}])),
+            ("reasoning_content", json!("not artifact text")),
             ("content", json!([{"type":"text","text":"artifact"}])),
             ("content", json!("")),
             ("content", json!(KEY)),

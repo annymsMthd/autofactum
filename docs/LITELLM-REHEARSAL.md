@@ -134,3 +134,14 @@ events. The cached LiteLLM v1.115.0 proxy serializer's plain non-streaming
 completion shape passed the strict client fixture without an allowlist
 change. This does not identify the prior real response or prove compatibility
 with provider-specific fields; no real request was made or replayed.
+
+The same cached image was also tested offline with synthetic ChatGPT Responses
+SSE, using `ChatGPTResponsesAPIConfig.transform_response_api_response`,
+`LiteLLMResponsesTransformationHandler.transform_response`, and FastAPI's
+serialization of the returned `ModelResponse`. A complete plain-text response
+emits `message.provider_specific_fields: null`, which reproduced a rejection
+in the original strict client. The client now accepts that field only when
+absent or null. Non-null provider metadata (which can carry tool information),
+reasoning items, tool calls, and incomplete or ambiguous completions remain
+rejected; artifact validation is unchanged. This confirms a compatibility
+mismatch in the synthetic path, not the cause of the unretained real response.
