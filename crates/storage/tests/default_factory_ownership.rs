@@ -298,3 +298,30 @@ async fn cross_factory_root_and_descendant_writes_are_rejected(pool: PgPool) {
     .await;
     assert!(cross_event.is_err());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn service_schema_verification_accepts_exact_set_and_refuses_pending(pool: PgPool) {
+    autofactum_storage::verify_schema(&pool).await.unwrap();
+
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 22")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        autofactum_storage::verify_schema(&pool).await,
+        Err(autofactum_storage::SchemaVerificationError::MigrationSetMismatch)
+    ));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn service_schema_verification_refuses_checksum_drift(pool: PgPool) {
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 22")
+        .bind([0_u8; 32].as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        autofactum_storage::verify_schema(&pool).await,
+        Err(autofactum_storage::SchemaVerificationError::MigrationMismatch { version: 22 })
+    ));
+}

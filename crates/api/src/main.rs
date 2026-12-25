@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
                     && options.get_socket().is_none(),
                 "synthetic canary requires the isolated Compose database"
             );
-            let database = autofactum_storage::connect_and_migrate(&database_url).await?;
+            let database = autofactum_storage::connect_and_verify_schema(&database_url).await?;
             return autofactum_api::canary_review_decisions::serve(database).await;
         }
         #[cfg(not(all(unix, feature = "canary-review-decisions")))]
@@ -53,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
                     .is_some_and(|db| db.starts_with("_sqlx_test_")),
             "continuous rehearsal requires the disposable Compose test database and selected Run"
         );
-        let database = autofactum_storage::connect_and_migrate(&database_url).await?;
+        let database = autofactum_storage::connect_and_verify_schema(&database_url).await?;
         let state = ApiState::new(database)
             .with_docker_review_rehearsal(std::path::Path::new("/evidence"))
             .await?;
@@ -74,9 +74,9 @@ async fn main() -> anyhow::Result<()> {
     }
     #[cfg(not(all(unix, feature = "docker-review-rehearsal")))]
     {
-        let database = autofactum_storage::connect_and_migrate(&database_url)
+        let database = autofactum_storage::connect_and_verify_schema(&database_url)
             .await
-            .context("database startup migration failed")?;
+            .context("database schema verification failed")?;
 
         let state = ApiState::new(database);
         #[cfg(unix)]

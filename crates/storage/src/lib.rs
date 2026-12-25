@@ -2104,6 +2104,57 @@ impl PgRunRepository {
     }
 }
 
+#[derive(Debug, Error)]
+pub enum SchemaVerificationError {
+    #[error("database operation failed while verifying schema")]
+    Database(#[from] sqlx::Error),
+    #[error(
+        "database schema is not at the exact application migration set; run the explicit migrator"
+    )]
+    MigrationSetMismatch,
+    #[error("database migration {version} has an unexpected checksum or failed state")]
+    MigrationMismatch { version: i64 },
+}
+
+pub async fn connect_and_verify_schema(
+    database_url: &str,
+) -> Result<PgPool, SchemaVerificationError> {
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .connect(database_url)
+        .await?;
+    verify_schema(&pool).await?;
+    Ok(pool)
+}
+
+pub async fn verify_schema(pool: &PgPool) -> Result<(), SchemaVerificationError> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('public._sqlx_migrations') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if !exists {
+        return Err(SchemaVerificationError::MigrationSetMismatch);
+    }
+
+    let applied: Vec<(i64, Vec<u8>, bool)> =
+        sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await?;
+    let expected: Vec<_> = MIGRATOR.iter().collect();
+    if applied.len() != expected.len() {
+        return Err(SchemaVerificationError::MigrationSetMismatch);
+    }
+    for ((version, checksum, success), migration) in applied.iter().zip(expected) {
+        if *version != migration.version {
+            return Err(SchemaVerificationError::MigrationSetMismatch);
+        }
+        if !success || checksum.as_slice() != migration.checksum.as_ref() {
+            return Err(SchemaVerificationError::MigrationMismatch { version: *version });
+        }
+    }
+    Ok(())
+}
+
 pub async fn connect_and_migrate(database_url: &str) -> Result<PgPool, sqlx::Error> {
     let pool = PgPoolOptions::new()
         .max_connections(10)

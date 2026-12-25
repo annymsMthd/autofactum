@@ -49,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
     mode.validate_state(&state_directory)?;
     let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL must be configured")?;
     let pool = match mode {
-        WorkerMode::Standard => autofactum_storage::connect_and_migrate(&database_url)
+        WorkerMode::Standard => autofactum_storage::connect_and_verify_schema(&database_url)
             .await
             .context("worker database startup failed")?,
         // Never migrate an unverified database in the isolated path.
