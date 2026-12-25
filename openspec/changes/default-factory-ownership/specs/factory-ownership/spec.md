@@ -17,6 +17,10 @@ The system SHALL classify every application table as directly Factory-owned, ind
 - **WHEN** a Run descendant is inspected
 - **THEN** its Factory is deterministically resolved through enforced references to the owning Run or resource
 
+#### Scenario: Detached operational history remains valid
+- **WHEN** a disconnected integration tombstone or standalone provider watch has no live connection, Run, or gate parent
+- **THEN** it retains direct Factory ownership and remains valid without inventing a missing parent
+
 ### Requirement: Legacy data belongs to one deterministic default Factory
 The migration SHALL create or reuse one stable default Factory and assign every legacy Factory-owned record to it without changing existing record identifiers, references, ordering, or execution history.
 
@@ -58,8 +62,12 @@ The system SHALL reject a write when any referenced Factory-owned records do not
 The migration procedure SHALL run on a database copy, record before-and-after reconciliation evidence, fail closed on inconsistencies, and provide a verified restoration path before live migration is considered.
 
 #### Scenario: Preflight inconsistency
-- **WHEN** the database copy contains an ownerless, orphaned, duplicate-default, or ownership-inconsistent record
+- **WHEN** the database copy contains an ownerless, invalid orphan, duplicate-default, or ownership-inconsistent record
 - **THEN** migration or verification stops with a sanitized diagnostic and does not report readiness
+
+#### Scenario: Normal service startup cannot apply ownership migration
+- **WHEN** an API or standard worker starts against a database where the ownership migration is pending
+- **THEN** startup refuses without changing the schema or migration version and directs the operator to the separately authorized migration path
 
 #### Scenario: Rollback rehearsal
 - **WHEN** the migrated copy is discarded and restored from the verified pre-migration backup

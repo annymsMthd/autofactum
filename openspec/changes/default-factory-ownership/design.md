@@ -32,19 +32,19 @@ The ownership inventory is:
 | Class | Tables | Owning path |
 | --- | --- | --- |
 | Installation-wide | `factories`, `human_identities` | installation root; identity alone grants no Factory access |
-| Factory roots | `blueprint_versions`, `workflow_runs`, `production_lines`, `automation_settings`, `github_app_connections`, `github_app_setup_states`, `github_merge_app_connections`, `github_merge_app_setup_states`, `github_merge_app_candidates`, `model_provider_connections`, `discord_connections`, `provider_identity_links`, `provider_identity_verifications`, `provider_interactions`, `human_approval_ineligible_identities` | direct `factory_id` |
+| Factory roots | `blueprint_versions`, `workflow_runs`, `production_lines`, `automation_settings`, `github_app_connections`, `github_app_setup_states`, `github_merge_app_connections`, `github_merge_app_setup_states`, `github_merge_app_candidates`, `model_provider_connections`, `discord_connections`, `discord_connection_lifecycle`, `discord_reaction_watches`, `provider_identity_links`, `provider_identity_verifications`, `provider_interactions`, `human_approval_ineligible_identities` | direct `factory_id`; lifecycle tombstones and standalone watches remain valid without live parents |
 | Line descendants | `production_line_drafts`, `production_line_versions` | `production_lines` |
-| Discord descendants | `discord_connection_destinations`, `discord_connection_lifecycle` | `discord_connections` |
-| Run descendants | `run_events`, `approval_requests`, `node_executions`, `external_work_items`, `provider_operations`, `pull_request_approval_gates`, `human_approval_gates`, `provider_deliveries`, `approval_attestations`, `github_merge_executions`, `discord_reaction_watches`, `candidate_test_intakes`, `candidate_test_receipts`, `candidate_evidence_publications`, `candidate_evidence_read_grants` | `workflow_runs`, sometimes with an additional connection or node parent |
+| Discord descendants | `discord_connection_destinations` | `discord_connections` |
+| Run descendants | `run_events`, `approval_requests`, `node_executions`, `external_work_items`, `provider_operations`, `pull_request_approval_gates`, `human_approval_gates`, `provider_deliveries`, `approval_attestations`, `github_merge_executions`, `candidate_test_intakes`, `candidate_test_receipts`, `candidate_evidence_publications`, `candidate_evidence_read_grants` | `workflow_runs`, sometimes with an additional connection or node parent |
 
-`_sqlx_migrations` is migration-engine metadata and is reported separately, not treated as application data. Provider identity relationships remain Factory-scoped because their verification and interaction provenance depends on a Factory-owned connection; the person record remains installation-wide.
+`_sqlx_migrations` is migration-engine metadata and is reported separately, not treated as application data. `discord_connection_lifecycle` is a direct Factory root because its disconnected tombstone intentionally survives credential deletion. `discord_reaction_watches` is also direct: a watch may be created before any Run or gate exists, while optional gate, delivery, and connection references must match its Factory when present. Provider identity relationships remain Factory-scoped because their verification and interaction provenance depends on a Factory-owned connection; the person record remains installation-wide.
 
 The inventory is encoded in a version-controlled verifier rather than only this design table. The verifier compares its manifest with the live schema and fails if a future application table is unclassified.
 
 Alternative: assign `human_identities` to one Factory. Rejected because the same person can later be a member of multiple Factories without the identity record itself conferring access.
 
 ### 3. Materialize Factory keys where they enforce joins, even for semantic descendants
-All Factory-owned operational tables receive a non-null `factory_id` after backfill. Semantic descendants still derive ownership from their parent, but the materialized key enables indexed filtering and composite foreign keys. Parent tables expose unique `(factory_id, key...)` constraints. Child references include `factory_id`, so PostgreSQL rejects a child or bridge row whose Run, node, connection, line, approval, or evidence parent belongs to another Factory.
+All Factory-owned operational tables receive a non-null `factory_id` after backfill. Semantic descendants still derive ownership from their parent, but the materialized key enables indexed filtering and composite foreign keys. Parent tables expose unique `(factory_id, key...)` constraints. Child references include `factory_id`, so PostgreSQL rejects a child or bridge row whose Run, node, connection, line, approval, or evidence parent belongs to another Factory. Detached lifecycle tombstones and standalone reaction watches use their own direct key; optional parent references become composite only when populated.
 
 Existing global singleton and uniqueness constraints become Factory-scoped, for example `(factory_id, singleton)`, `(factory_id, provider)`, and Factory-scoped provider idempotency keys. Existing external IDs remain unchanged. The migration does not rewrite primary identifiers, JSON payloads, timestamps, event sequence numbers, attempts, or receipts.
 
@@ -55,7 +55,14 @@ Introduce a typed `FactoryId` and require it when constructing storage repositor
 
 A missing or cross-Factory record returns the existing not-found/conflict boundary rather than revealing a foreign record. Database constraints remain authoritative. This change does not claim authorization because callers still run as one deployment identity.
 
-### 5. Use an expand/backfill/validate migration in one transaction
+### 5. Separate ordinary startup from explicit schema migration
+API and standard-worker startup currently call `connect_and_migrate`, which could apply ownership changes to the configured database merely by starting a candidate binary. Replace that path with connection plus schema-version verification. If the ownership migration or any later migration is pending, normal services exit before application queries and leave schema and `_sqlx_migrations` unchanged.
+
+Only a dedicated migration command may run SQLx migrations. The command requires an explicit operator invocation and prints the target database identity and pending versions before applying them; rehearsal automation invokes it only for the disposable copy. This is an execution boundary, not a secret environment flag hidden in normal startup. Tests start API and standard worker against a pre-ownership database and prove refusal without mutation.
+
+Alternative: retain automatic migration with an opt-in environment variable. Rejected because a stale deployment value or copied Compose configuration could silently authorize production mutation.
+
+### 6. Use an expand/backfill/validate migration in one transaction
 The ownership migration:
 1. Creates the registry and default Factory.
 2. Adds nullable Factory columns and new composite candidate keys.
@@ -69,7 +76,12 @@ The implementation must test PostgreSQL's actual dependency order. It must not d
 
 Alternative: multiple deploys with dual-write nullable columns. Deferred until scale requires it; the current database is small and issue acceptance requires a controlled copy rehearsal, while a partial nullable state would permit ambiguous writes.
 
-### 6. Verify with a manifest and cryptographic reconciliation
+### 7. Preserve direct-SQL evidence grant compatibility
+The candidate evidence ACL is operator-provisioned with direct SQL rather than through `PgRunRepository`. Update the documented grant/revoke statement and HTTPS rehearsal to include the Factory resolved from the target Run. The download authorization query joins publication, grant, Run, node, approval, Automation settings, and GitHub connection on the same `factory_id`; it never chooses an installation-wide singleton.
+
+Compatibility tests provision and revoke a default-Factory grant exactly as operators do today, then prove download succeeds only with matching default-Factory settings and GitHub connection. A disabled fixture Factory with the same repository and token hash must not satisfy or confuse the join.
+
+### 8. Verify with a manifest and cryptographic reconciliation
 A copy-only verifier captures before and after:
 - table and ownership classification;
 - row counts;
@@ -83,7 +95,7 @@ It stores no secrets or raw sensitive payloads. Tests cover an empty database, a
 
 The Factory Run record links the issue, commit, test evidence, unsupported steps, independent review, and PR. Factory inability to create a migration or execute privileged database rehearsal is recorded as outside intervention rather than hidden.
 
-### 7. Roll back by verified restore, not reverse mutation
+### 9. Roll back by verified restore, not reverse mutation
 Before any future live migration, create and verify a versioned backup while the Factory is idle. Acceptance rehearses restoring that backup into a fresh disposable PostgreSQL instance, checks the pre-migration schema and digests, and runs the prior application version's health and storage smoke tests. A failed migration transaction is rolled back by PostgreSQL; a completed migration is rolled back only by stopping new binaries and restoring the verified backup.
 
 A destructive down migration is rejected because it could silently discard Factory ownership or new writes. Implementation and PR work remain copy-only; production migration requires separate authorization.
@@ -100,9 +112,11 @@ A destructive down migration is rejected because it could silently discard Facto
 ## Migration Plan
 1. Build a synthetic populated pre-ownership fixture covering every table and ownership path; capture the baseline manifest and digests.
 2. Back up a disposable populated database and verify the backup can be listed and restored.
-3. Apply all migrations from the prior released schema to the candidate schema in one transaction and run reconciliation.
-4. Repeat on an empty database and rerun setup/reconciliation without data changes.
-5. Attempt ownerless, orphaned, and cross-Factory writes through repositories and direct SQL; require atomic rejection.
-6. Start the candidate API and workers bound to the default Factory and run existing storage, approval, provider, and recovery smoke tests.
-7. Restore the pre-migration backup into a new database, compare the baseline, and run the prior application version's smoke tests.
-8. Retain sanitized hashes, timings, Factory Run linkage, unsupported-step notes, and cleanup proof for independent review. Do not apply to the live database or enable another Factory.
+3. Start candidate API and standard worker against the pending pre-ownership schema; verify both refuse without changing schema or migration version.
+4. Invoke the dedicated migrator against the disposable copy, apply all migrations in one transaction, and run reconciliation.
+5. Repeat on an empty database and rerun setup/reconciliation without data changes.
+6. Attempt ownerless, invalid-orphan, and cross-Factory writes through repositories and direct SQL; require atomic rejection while preserving valid disconnected tombstones and standalone watches.
+7. Provision and revoke evidence grants through the documented direct-SQL path; verify Factory-matched download joins and disabled-Factory denial.
+8. Start the candidate API and workers bound to the default Factory and run existing storage, approval, provider, and recovery smoke tests.
+9. Restore the pre-migration backup into a new database, compare the baseline, and run the prior application version's smoke tests.
+10. Retain sanitized hashes, timings, Factory Run linkage, unsupported-step notes, and cleanup proof for independent review. Do not apply to the live database or enable another Factory.
