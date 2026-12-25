@@ -294,3 +294,9 @@ denials and approval, one simulated PR write sequence and restart without
 resubmission. Screenshot SHA-256:
 5bd0638864cdf6fe691e1dc1f7cc2373415a78f34141120305a2154247074dda.
 Disposable resources were removed. This is not live GitHub acceptance.
+
+The eb632d0 pass used a temporary Compose override for PR-only mode.
+The checked-in LiteLLM overlay now sets AUTOFACUM_ISOLATED_PR_ONLY=1
+for the continuous worker. On both initial start and recreation, the driver
+requires the exact PR-only readiness line from that specific container.
+The default mock and offline CLI paths are unchanged.

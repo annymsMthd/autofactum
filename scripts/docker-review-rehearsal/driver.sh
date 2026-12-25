@@ -29,6 +29,17 @@ case "$mode" in
           test -z "$(awk '\''$2 == "00000000" { print $2 }'\'' /proc/net/route)"
         '
         if [[ $mode == litellm-service ]]; then
+          # Scope readiness to this newly recreated worker, including restart.
+          worker_id=$("${compose[@]}" ps -q worker)
+          [[ -n $worker_id ]]
+          ready='autofactum isolated PR-only worker ready'
+          for attempt in {1..20}; do
+            if docker --host unix:///var/run/docker.sock logs "$worker_id" 2>/dev/null | grep -Fx "$ready" >/dev/null; then
+              break
+            fi
+            (( attempt < 20 )) || { echo "PR-only readiness not confirmed" >&2; exit 1; }
+            sleep 0.5
+          done
           "${compose[@]}" exec -T worker sh -ec '
             test ! -e /rehearsal-peers/a2a.sock
             test ! -e "$AUTOFACUM_STATE_DIR/secrets/openclaw-a2a-token"

@@ -2,6 +2,7 @@
 services:
   worker:
     environment:
+      AUTOFACUM_ISOLATED_PR_ONLY: "1"
       REHEARSAL_LITELLM_PORT: "18392"
       AUTOFACUM_LITELLM_ENDPOINT: http://127.0.0.1:18392/v1/chat/completions
       AUTOFACUM_LITELLM_MODEL: factory-coding
