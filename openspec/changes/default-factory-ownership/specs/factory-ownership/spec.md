@@ -22,8 +22,8 @@ The system SHALL classify every application table as directly Factory-owned, ind
 - **THEN** the history retains direct Factory ownership through the durable connection registry and remains valid without inventing a live credential parent
 
 #### Scenario: Interrupted legacy connection setup is reconciled
-- **WHEN** legacy credential or allowlist rows exist without a lifecycle row because setup stopped between commits
-- **THEN** migration creates the missing durable registry parent in the same default Factory without losing configuration or history
+- **WHEN** legacy credential, allowlist, watch, or interaction rows exist without a lifecycle row, including an identifier outside the current new-connection format
+- **THEN** migration creates the missing durable registry parent in the same default Factory without rewriting the identifier or losing configuration or history
 
 ### Requirement: Legacy data belongs to one deterministic default Factory
 The migration SHALL create or reuse one stable default Factory and assign every legacy Factory-owned record to it without changing existing record identifiers, references, ordering, or execution history.

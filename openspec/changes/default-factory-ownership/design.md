@@ -39,7 +39,7 @@ The ownership inventory is:
 
 `_sqlx_migrations` is migration-engine metadata and is reported separately, not treated as application data. `discord_connection_lifecycle` is the durable Factory-scoped registry for a connection ID because its disconnected tombstone intentionally survives deletion of `discord_connections` credential metadata. The credential row references the lifecycle row, not the reverse. `discord_reaction_watches` is direct because a watch may be created before any Run or gate exists; its non-null connection ID references the durable lifecycle registry, while optional gate and delivery references must match its Factory when present. Historical provider interactions, links, verifications, and attestations that retain a connection ID use the same durable registry. Provider identity relationships remain Factory-scoped; the person record remains installation-wide.
 
-Before adding those references, migration builds the registry from the union of lifecycle rows and every persisted connection-ID source. A missing lifecycle row with live credential metadata is inserted as `ready`; a history-only ID is inserted as `disconnected`. Existing lifecycle state wins. The verifier reports source counts and rejects one connection ID mapped to conflicting Factory owners. This preserves valid setup interrupted after credential/allowlist commit and history retained after disconnect.
+Before adding those references, migration builds the registry from the union of lifecycle rows and every persisted connection-ID source. Historical tables accepted identifiers outside the lifecycle table's current regex, so the durable registry removes that restrictive database check and preserves the exact stored text under unique `(factory_id, connection_id)`; it never rewrites an identifier to fit the modern format. New connection configuration continues to enforce the existing strict application validator before persistence. A missing lifecycle row with live credential metadata is inserted as `ready`; a history-only ID is inserted as `disconnected`. Existing lifecycle state wins. The verifier reports source counts and rejects one connection ID mapped to conflicting Factory owners. Populated fixtures include a history-only identifier containing `:` that is valid in its legacy source but invalid for new setup.
 
 The inventory is encoded in a version-controlled verifier rather than only this design table. The verifier compares its manifest with the live schema and fails if a future application table is unclassified.
 
@@ -112,6 +112,7 @@ A destructive down migration is rejected because it could silently discard Facto
 - **[Redundant Factory keys can drift]** → Enforce composite foreign keys in PostgreSQL and test direct SQL bypasses.
 - **[Backfill can weaken immutable history]** → Disable only named update triggers under a transaction lock, verify definitions/state, compare content hashes, and prove update/delete rejection after commit.
 - **[Deleted Discord credentials can orphan history]** → Use lifecycle tombstones as the durable Factory-scoped connection registry and test retained watches plus foreign-Factory rejection.
+- **[Legacy connection IDs may violate the modern setup format]** → Preserve exact text in the registry without the old lifecycle regex while retaining strict application validation for every new configured ID.
 - **[Factory-scoped uniqueness changes conflict semantics]** → Preserve behavior inside the default Factory and add explicit same-Factory conflict tests.
 - **[Old binaries cannot insert required keys]** → Treat database restore and old-binary smoke as the only supported application rollback.
 - **[Installation-wide identity could be mistaken for access]** → Keep authorization out of identity records and state explicitly that identity grants no Factory membership.
@@ -119,7 +120,7 @@ A destructive down migration is rejected because it could silently discard Facto
 
 ## Migration Plan
 1. Build a synthetic populated pre-ownership fixture covering every table and ownership path; capture the baseline manifest and digests.
-2. Back up a disposable populated database and verify the backup can be listed and restored. Include interrupted legacy Discord setup (credentials/allowlist without lifecycle), a retained watch after disconnect, and an internally complete disabled-Factory evidence chain in fixtures.
+2. Back up a disposable populated database and verify the backup can be listed and restored. Include interrupted legacy Discord setup (credentials/allowlist without lifecycle), a retained history-only watch whose connection ID contains `:`, a retained watch after disconnect, and an internally complete disabled-Factory evidence chain in fixtures.
 3. Start candidate API and standard worker against the pending pre-ownership schema; verify both refuse without changing schema or migration version.
 4. Invoke the dedicated migrator against the disposable copy, apply all migrations in one transaction, and run reconciliation.
 5. Repeat on an empty database and rerun setup/reconciliation without data changes.
