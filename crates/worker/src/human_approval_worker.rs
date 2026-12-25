@@ -53,14 +53,20 @@ where
         github_credentials: C,
     ) -> Self {
         Self {
-            repository,
+            repository: repository.clone(),
             pool: pool.clone(),
-            connections: DiscordConnectionService::new(
+            connections: DiscordConnectionService::new_with_repository(
                 pool.clone(),
                 provider.clone(),
                 secret_directory.clone(),
+                repository.clone(),
             ),
-            reactions: DiscordReactionService::new(pool, provider.clone(), secret_directory),
+            reactions: DiscordReactionService::new_with_repository(
+                pool,
+                provider.clone(),
+                secret_directory,
+                repository,
+            ),
             delivery: provider,
             github,
             github_credentials,
@@ -1451,6 +1457,76 @@ spec:
             HumanApprovalTickOutcome::Advanced
         );
         prepared
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn discord_adapters_reuse_the_startup_factory_binding(pool: PgPool) {
+        let factory_id = autofactum_storage::resolve_enabled_default_factory(&pool)
+            .await
+            .unwrap();
+        let repository = PgRunRepository::new_for_factory(pool.clone(), factory_id);
+        let directory = tempfile::tempdir().unwrap();
+        let discord = TestDiscord {
+            sends: Arc::new(AtomicUsize::new(0)),
+            decision_emoji: APPROVE,
+        };
+        DiscordConnectionService::new_with_repository(
+            pool.clone(),
+            discord.clone(),
+            directory.path().into(),
+            repository.clone(),
+        )
+        .configure(
+            "production",
+            ConfigureDiscordConnection {
+                bot_token: "generated-at-runtime".into(),
+                destinations: vec![MessageDestination {
+                    guild_id: "456".into(),
+                    channel_id: "789".into(),
+                    thread_id: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let worker = HumanApprovalWorker::new(
+            repository,
+            pool.clone(),
+            discord,
+            directory.path().into(),
+            TestGithub::bot_author(),
+            TestCredentials,
+        );
+
+        sqlx::query("UPDATE factories SET is_default=false,enabled=false WHERE id=$1")
+            .bind(factory_id.into_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO factories(id,slug,display_name,is_default,enabled)
+             VALUES($1,'replacement-default','Replacement Default',true,true)",
+        )
+        .bind(Uuid::now_v7())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let settings = worker.connections.settings("production").await.unwrap();
+        assert_eq!(settings.application_id.as_deref(), Some("42"));
+        worker
+            .reactions
+            .create_watch(
+                "production",
+                MessageDestination {
+                    guild_id: "456".into(),
+                    channel_id: "789".into(),
+                    thread_id: None,
+                },
+                "1001",
+            )
+            .await
+            .unwrap();
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]

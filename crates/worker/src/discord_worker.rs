@@ -41,9 +41,14 @@ where
         secret_directory: PathBuf,
     ) -> Self {
         Self {
-            repository,
+            repository: repository.clone(),
             pool: pool.clone(),
-            connections: DiscordConnectionService::new(pool, delivery.clone(), secret_directory),
+            connections: DiscordConnectionService::new_with_repository(
+                pool,
+                delivery.clone(),
+                secret_directory,
+                repository,
+            ),
             delivery,
         }
     }

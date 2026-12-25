@@ -164,12 +164,17 @@ async fn main() -> anyhow::Result<()> {
         ))
     })?;
     let discord = DiscordWorker::new(
-        repository,
+        repository.clone(),
         pool.clone(),
         discord_api.clone(),
         secret_directory.clone(),
     );
-    let reactions = DiscordReactionService::new(pool, discord_api, secret_directory);
+    let reactions = DiscordReactionService::new_with_repository(
+        pool,
+        discord_api,
+        secret_directory,
+        repository,
+    );
 
     match mode {
         WorkerMode::Standard => println!("autofactum worker ready"),
