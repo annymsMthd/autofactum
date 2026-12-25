@@ -29,6 +29,10 @@ The system SHALL classify every application table as directly Factory-owned, ind
 - **WHEN** the default Factory is otherwise healthy and contains only malformed legacy connections quarantined by migration
 - **THEN** API readiness remains healthy while the connections are visibly invalid, and a non-quarantined active integration failure still makes readiness fail
 
+#### Scenario: Quarantined watches cannot stall workers
+- **WHEN** a quarantined legacy connection has an otherwise active historical reaction watch
+- **THEN** the watch remains visible for audit but is ineligible for polling, and healthy watches plus downstream worker processing continue to advance
+
 ### Requirement: Legacy data belongs to one deterministic default Factory
 The migration SHALL create or reuse one stable default Factory and assign every legacy Factory-owned record to it without changing existing record identifiers, references, ordering, or execution history.
 
