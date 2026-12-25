@@ -112,12 +112,14 @@ where
             let resolved = bundle.resolve_with(node, &run.input, &outputs)?;
             validate_registered_node("github.merge", &resolved)?;
             let config: GithubMergeConfig = serde_json::from_value(resolved)?;
+            let factory_id = self.repository.factory_id().await?.into_uuid();
             let attestation = sqlx::query(
                 "SELECT id, repository, pull_request_number, expected_head_sha,
                         human_identity_id, decision
                  FROM approval_attestations
-                 WHERE run_id = $1 AND node_id = $2",
+                 WHERE factory_id = $1 AND run_id = $2 AND node_id = $3",
             )
+            .bind(factory_id)
             .bind(run.id.into_uuid())
             .bind(&config.approval_node_id)
             .fetch_optional(&self.pool)
@@ -148,9 +150,11 @@ where
             let human_identity_id: Uuid = attestation.try_get("human_identity_id")?;
             let active_link: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM provider_identity_links
-                 WHERE human_identity_id = $1 AND lifecycle_state = 'active'
+                 WHERE factory_id = $1 AND human_identity_id = $2
+                   AND lifecycle_state = 'active'
                    AND verification_provenance IS NOT NULL AND verified_at IS NOT NULL)",
             )
+            .bind(factory_id)
             .bind(human_identity_id)
             .fetch_one(&self.pool)
             .await?;
@@ -162,9 +166,10 @@ where
             let merge_subject = self.credentials.provider_subject().await?;
             let merge_linked_to_approver: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM provider_identity_links
-                 WHERE provider = 'github' AND provider_subject = $1
-                   AND human_identity_id = $2 AND lifecycle_state = 'active')",
+                 WHERE factory_id = $1 AND provider = 'github' AND provider_subject = $2
+                   AND human_identity_id = $3 AND lifecycle_state = 'active')",
             )
+            .bind(factory_id)
             .bind(&merge_subject)
             .bind(human_identity_id)
             .fetch_one(&self.pool)
@@ -199,10 +204,11 @@ where
             }
             let author_human: Option<Uuid> = sqlx::query_scalar(
                 "SELECT human_identity_id FROM provider_identity_links
-                 WHERE provider = 'github' AND provider_subject = $1
+                 WHERE factory_id = $1 AND provider = 'github' AND provider_subject = $2
                    AND lifecycle_state = 'active' AND verification_provenance IS NOT NULL
                    AND verified_at IS NOT NULL",
             )
+            .bind(factory_id)
             .bind(&observation.author_login)
             .fetch_optional(&self.pool)
             .await?;
@@ -297,13 +303,16 @@ where
     }
 
     async fn reconcile_one(&self) -> Result<bool, GithubMergeWorkerError> {
+        let factory_id = self.repository.factory_id().await?.into_uuid();
         let row = sqlx::query(
             "SELECT id, run_id, node_id, repository, pull_request_number,
                     expected_head_sha, required_checks, status
              FROM github_merge_executions
-             WHERE status IN ('reserved','submitting','uncertain','reconciling')
+             WHERE factory_id = $1
+               AND status IN ('reserved','submitting','uncertain','reconciling')
              ORDER BY updated_at,id LIMIT 1",
         )
+        .bind(factory_id)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {

@@ -358,13 +358,15 @@ async fn run_deliveries(
 ) -> Result<Json<Value>, DiscordApiError> {
     let run_id = Uuid::parse_str(&run_id)
         .map_err(|_| DiscordApiError::BadRequest("run identifier is invalid".into()))?;
+    let factory_id = default_factory_id(&state.pool).await?;
     let rows = sqlx::query(
         "SELECT node_id, provider, connection_id, destination, request_sha256,
                 status, provider_message_id, created_at, updated_at
          FROM provider_deliveries
-         WHERE run_id = $1
+         WHERE factory_id = $1 AND run_id = $2
          ORDER BY created_at, id",
     )
+    .bind(factory_id)
     .bind(run_id)
     .fetch_all(&state.pool)
     .await?;
