@@ -64,6 +64,24 @@ async fn github(State(remote): State<Arc<Mutex<Remote>>>, request: Request) -> R
                 json!({"sha": remote.base, "tree": {"sha": remote.base_tree}, "parents": [], "message": "base"})
             }
             p if p == format!("/git/commits/{HEAD}") => commit(&remote),
+            "/pulls/81" => {
+                let foreign = RunId::from_uuid(uuid::Uuid::from_u128(
+                    remote.run_id.into_uuid().as_u128() ^ 1,
+                ));
+                json!({
+                    "number": 81, "state": "open",
+                    "head": {
+                        "sha": HEAD,
+                        "ref": artifact_staging::artifact_pr_head_branch(foreign, "pr"),
+                        "repo": {"full_name": REPOSITORY}
+                    },
+                    "base": {
+                        "sha": remote.base,
+                        "ref": "main",
+                        "repo": {"full_name": REPOSITORY}
+                    }
+                })
+            }
             "/pulls" => {
                 assert!(
                     parts

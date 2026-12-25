@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import selectors
+import shutil
 import ssl
 import subprocess
 import sys
@@ -25,7 +26,7 @@ ungranted = secrets.token_hex(32)
 foreign_factory = secrets.token_hex(32)
 tokens = (reviewer, wrong_repo, expired, ungranted, foreign_factory)
 run_path = f"/v1/runs/{run}"
-foreign_run = run
+foreign_run = str(uuid.UUID(int=uuid.UUID(run).int ^ 1))
 catalog = run_path + "/review-evidence"
 image = catalog + f"/80/{head}/review.png"
 legacy = catalog + "/review.png"
@@ -101,6 +102,26 @@ for path in (catalog, image, legacy):
 # Build an otherwise complete authorization chain in a disabled Factory. The
 # real HTTPS API is bound to the enabled default Factory and must not disclose
 # that the foreign Run or its evidence exists.
+source_action = sql(f"""SELECT encode(action_sha256, 'hex')
+    FROM candidate_evidence_publications
+    WHERE run_id = '{run}' AND factory_id = autofactum_default_factory_id();""")
+foreign_action = "46" * 32
+source_slot = root / "evidence" / "published" / source_action
+foreign_slot = root / "evidence" / "published" / foreign_action
+record = json.loads((source_slot / "receipt.json").read_bytes())
+record["action_sha256"] = [0x46] * 32
+record["test"]["candidate"]["identity"]["run_id"] = foreign_run
+record["pr"]["number"] = 81
+record_bytes = json.dumps(record, separators=(",", ":")).encode()
+foreign_record = hashlib.sha256(record_bytes).hexdigest()
+foreign_slot.mkdir(mode=0o700)
+for source in source_slot.iterdir():
+    if source.name != "receipt.json":
+        shutil.copyfile(source, foreign_slot / source.name)
+        (foreign_slot / source.name).chmod(0o600)
+(foreign_slot / "receipt.json").write_bytes(record_bytes)
+(foreign_slot / "receipt.json").chmod(0o600)
+
 foreign_blueprint = str(uuid.uuid4())
 assert sql(f"""
 WITH foreign_factory AS (
@@ -117,47 +138,48 @@ WITH foreign_factory AS (
 ), foreign_workflow AS (
     INSERT INTO workflow_runs
         (id, blueprint_version_id, status, input, input_sha256, factory_id)
-    SELECT source.id, '{foreign_blueprint}', source.status,
+    SELECT '{foreign_run}', '{foreign_blueprint}', source.status,
            source.input, source.input_sha256, blueprint.factory_id
       FROM workflow_runs source CROSS JOIN blueprint
-     WHERE source.id = '{foreign_run}'
+     WHERE source.id = '{run}'
        AND source.factory_id = autofactum_default_factory_id()
     RETURNING factory_id
 ), node AS (
     INSERT INTO node_executions
-        (run_id, node_id, status, output, error, started_at, finished_at, factory_id)
-    SELECT source.run_id, source.node_id, source.status, source.output, source.error,
-           source.started_at, source.finished_at, foreign_workflow.factory_id
+        (run_id, node_id, status, attempt, output, factory_id)
+    SELECT '{foreign_run}', 'pr', 'succeeded', source.attempt,
+           '{{"number":81,"headSha":"{head}"}}'::jsonb,
+           foreign_workflow.factory_id
       FROM node_executions source CROSS JOIN foreign_workflow
-     WHERE source.run_id = '{foreign_run}' AND source.node_id = 'pr'
+     WHERE source.run_id = '{run}' AND source.node_id = 'pr'
        AND source.factory_id = autofactum_default_factory_id()
 ), approval AS (
     INSERT INTO approval_requests
         (id, run_id, node_id, policy, action_sha256, status, decided_at,
          decided_by, expires_at, factory_id)
-    SELECT gen_random_uuid(), source.run_id, source.node_id, source.policy,
-           source.action_sha256, source.status, source.decided_at,
+    SELECT gen_random_uuid(), '{foreign_run}', 'pr', source.policy,
+           decode('{foreign_action}', 'hex'), source.status, source.decided_at,
            source.decided_by, source.expires_at, foreign_workflow.factory_id
       FROM approval_requests source CROSS JOIN foreign_workflow
-     WHERE source.run_id = '{foreign_run}' AND source.node_id = 'pr'
+     WHERE source.run_id = '{run}' AND source.node_id = 'pr'
        AND source.factory_id = autofactum_default_factory_id()
 ), publication AS (
     INSERT INTO candidate_evidence_publications
         (run_id, node_id, repository, pull_request_number, head_sha,
          action_sha256, record_sha256, factory_id)
-    SELECT source.run_id, source.node_id, source.repository,
-           source.pull_request_number, source.head_sha, source.action_sha256,
-           source.record_sha256, foreign_workflow.factory_id
+    SELECT '{foreign_run}', 'pr', source.repository,
+           81, source.head_sha, decode('{foreign_action}', 'hex'),
+           decode('{foreign_record}', 'hex'), foreign_workflow.factory_id
       FROM candidate_evidence_publications source CROSS JOIN foreign_workflow
-     WHERE source.run_id = '{foreign_run}' AND source.node_id = 'pr'
+     WHERE source.run_id = '{run}' AND source.node_id = 'pr'
        AND source.factory_id = autofactum_default_factory_id()
 ), grant_row AS (
     INSERT INTO candidate_evidence_read_grants
         (token_sha256, run_id, repository, expires_at, factory_id)
-    SELECT decode('{hashed(foreign_factory)}', 'hex'), source.run_id,
+    SELECT decode('{hashed(foreign_factory)}', 'hex'), '{foreign_run}',
            source.repository, now() + interval '1 hour', foreign_workflow.factory_id
       FROM candidate_evidence_publications source CROSS JOIN foreign_workflow
-     WHERE source.run_id = '{foreign_run}' AND source.node_id = 'pr'
+     WHERE source.run_id = '{run}' AND source.node_id = 'pr'
        AND source.factory_id = autofactum_default_factory_id()
 ), settings AS (
     INSERT INTO automation_settings
@@ -180,7 +202,7 @@ RETURNING 1;
 foreign_catalog = f"/v1/runs/{foreign_run}/review-evidence"
 for path in (
     foreign_catalog,
-    foreign_catalog + f"/80/{head}/review.png",
+    foreign_catalog + f"/81/{head}/review.png",
     foreign_catalog + "/review.png",
 ):
     check_private(path, foreign_factory, 404)
