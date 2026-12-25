@@ -2,8 +2,8 @@
 
 ## 1. Ownership schema and migration
 
-- [ ] 1.1 Add a checked-in ownership manifest covering every application table and a schema test that fails on missing or duplicate classifications while reporting `_sqlx_migrations` separately.
-- [ ] 1.2 Add the Factory registry and idempotent default-Factory creation; verify clean migrations yield exactly one enabled default and disabled fixture Factories cannot be routed live.
+- [x] 1.1 Add a checked-in ownership manifest covering every application table and a schema test that fails on missing or duplicate classifications while reporting `_sqlx_migrations` separately.
+- [x] 1.2 Add the Factory registry and idempotent default-Factory creation; verify clean migrations yield exactly one enabled default and disabled fixture Factories cannot be routed live.
 - [ ] 1.3 Implement transactional expand/backfill/validate migration for all classified tables, including narrowly disabling and re-enabling the named immutable update triggers; verify populated approval attestations and line versions preserve content/stable-key hashes and still reject ordinary updates/deletes after migration.
 - [ ] 1.4 Make Discord lifecycle the durable Factory-scoped connection registry with a constrained legacy quarantine reason, relax legacy storage without weakening new setup, and backfill every connection-ID source; verify valid interrupted credentials become ready, credential-backed `legacy:bot` is invalid/quarantined, history-only `legacy:bot` is disconnected/quarantined, malformed operational state is quarantined, retained watches survive, and conflicting Factory ownership is rejected.
 - [ ] 1.5 Serialize setup, rotation, disconnect, and API startup cleanup with one session-level advisory lock per Factory connection held across filesystem and database commit; implement DB-first revocation and idempotent deletion. Inject pre/post-commit crashes and pause cleanup while another API reconnects, proving it waits and the new secret survives; also verify readiness and all quarantine selectors while healthy work advances.

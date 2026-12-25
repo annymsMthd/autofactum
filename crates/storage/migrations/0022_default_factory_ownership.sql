@@ -1,0 +1,585 @@
+-- Additive ownership boundary for the single-Factory deployment.
+-- The stable default permits previous application images to keep inserting rows
+-- while migration 0018 is retained during rollback.
+
+CREATE TABLE factories (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    slug text NOT NULL UNIQUE CHECK (slug <> ''),
+    display_name text NOT NULL CHECK (display_name <> ''),
+    is_default boolean NOT NULL DEFAULT false,
+    enabled boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX factories_one_default_idx
+    ON factories (is_default) WHERE is_default;
+CREATE UNIQUE INDEX factories_one_enabled_idx
+    ON factories (enabled) WHERE enabled;
+
+INSERT INTO factories (slug, display_name, is_default, enabled)
+VALUES ('default', 'Default Factory', true, true)
+ON CONFLICT (slug) DO NOTHING;
+
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM factories WHERE slug = 'default' AND is_default AND enabled) <> 1
+       OR (SELECT count(*) FROM factories WHERE is_default) <> 1
+       OR (SELECT count(*) FROM factories WHERE enabled) <> 1 THEN
+        RAISE EXCEPTION 'default Factory registry is inconsistent';
+    END IF;
+END;
+$$;
+
+CREATE FUNCTION autofactum_default_factory_id()
+RETURNS uuid
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT id
+      FROM factories
+     WHERE is_default AND enabled
+$$;
+
+ALTER TABLE approval_attestations
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE approval_requests
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE automation_settings
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE blueprint_versions
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE candidate_evidence_publications
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE candidate_evidence_read_grants
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE candidate_test_intakes
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE candidate_test_receipts
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE discord_connection_destinations
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE discord_connection_lifecycle
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE discord_connections
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE discord_reaction_watches
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE external_work_items
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE github_app_connections
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE github_app_setup_states
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE github_merge_app_candidates
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE github_merge_app_connections
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE github_merge_app_setup_states
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE github_merge_executions
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE human_approval_gates
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE human_approval_ineligible_identities
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE model_provider_connections
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE node_executions
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE production_line_drafts
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE production_line_versions
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE production_lines
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE provider_deliveries
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE provider_identity_links
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE provider_identity_verifications
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE provider_interactions
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE provider_operations
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE pull_request_approval_gates
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE run_events
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+ALTER TABLE workflow_runs
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+
+UPDATE approval_attestations
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE approval_requests
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE automation_settings
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE blueprint_versions
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE candidate_evidence_publications
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE candidate_evidence_read_grants
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE candidate_test_intakes
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE candidate_test_receipts
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE discord_connection_destinations
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE discord_connection_lifecycle
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE discord_connections
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE discord_reaction_watches
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE external_work_items
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE github_app_connections
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE github_app_setup_states
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE github_merge_app_candidates
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE github_merge_app_connections
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE github_merge_app_setup_states
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE github_merge_executions
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE human_approval_gates
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE human_approval_ineligible_identities
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE model_provider_connections
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE node_executions
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE production_line_drafts
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE production_line_versions
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE production_lines
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE provider_deliveries
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE provider_identity_links
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE provider_identity_verifications
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE provider_interactions
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE provider_operations
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE pull_request_approval_gates
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE run_events
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+UPDATE workflow_runs
+SET factory_id = autofactum_default_factory_id()
+WHERE factory_id IS NULL;
+
+ALTER TABLE approval_attestations
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_01 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_01 UNIQUE (factory_id, id);
+
+ALTER TABLE approval_requests
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_02 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_02 UNIQUE (factory_id, id);
+
+ALTER TABLE automation_settings
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_03 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_03 UNIQUE (factory_id, singleton);
+
+ALTER TABLE blueprint_versions
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_04 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_04 UNIQUE (factory_id, id);
+
+ALTER TABLE candidate_evidence_publications
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_05 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_05 UNIQUE (factory_id, run_id);
+
+ALTER TABLE candidate_evidence_read_grants
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_06 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_06 UNIQUE (factory_id, token_sha256, run_id, repository);
+
+ALTER TABLE candidate_test_intakes
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_07 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_07 UNIQUE (factory_id, run_id, node_id);
+
+ALTER TABLE candidate_test_receipts
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_08 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_08 UNIQUE (factory_id, run_id, node_id);
+
+ALTER TABLE discord_connection_destinations
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_09 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_09 UNIQUE (factory_id, connection_id, guild_id, channel_id, thread_id);
+
+ALTER TABLE discord_connection_lifecycle
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_10 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_10 UNIQUE (factory_id, connection_id);
+
+ALTER TABLE discord_connections
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_11 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_11 UNIQUE (factory_id, id);
+
+ALTER TABLE discord_reaction_watches
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_12 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_12 UNIQUE (factory_id, id);
+
+ALTER TABLE external_work_items
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_13 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_13 UNIQUE (factory_id, id);
+
+ALTER TABLE github_app_connections
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_14 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_14 UNIQUE (factory_id, singleton);
+
+ALTER TABLE github_app_setup_states
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_15 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_15 UNIQUE (factory_id, state_sha256);
+
+ALTER TABLE github_merge_app_candidates
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_16 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_16 UNIQUE (factory_id, singleton);
+
+ALTER TABLE github_merge_app_connections
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_17 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_17 UNIQUE (factory_id, singleton);
+
+ALTER TABLE github_merge_app_setup_states
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_18 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_18 UNIQUE (factory_id, state_sha256);
+
+ALTER TABLE github_merge_executions
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_19 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_19 UNIQUE (factory_id, id);
+
+ALTER TABLE human_approval_gates
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_20 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_20 UNIQUE (factory_id, run_id, node_id);
+
+ALTER TABLE human_approval_ineligible_identities
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_21 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_21 UNIQUE (factory_id, repository, pull_request_number, human_identity_id, reason);
+
+ALTER TABLE model_provider_connections
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_22 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_22 UNIQUE (factory_id, provider);
+
+ALTER TABLE node_executions
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_23 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_23 UNIQUE (factory_id, run_id, node_id);
+
+ALTER TABLE production_line_drafts
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_24 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_24 UNIQUE (factory_id, line_id);
+
+ALTER TABLE production_line_versions
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_25 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_25 UNIQUE (factory_id, line_id, version);
+
+ALTER TABLE production_lines
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_26 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_26 UNIQUE (factory_id, id);
+
+ALTER TABLE provider_deliveries
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_27 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_27 UNIQUE (factory_id, id);
+
+ALTER TABLE provider_identity_links
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_28 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_28 UNIQUE (factory_id, provider, provider_subject);
+
+ALTER TABLE provider_identity_verifications
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_29 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_29 UNIQUE (factory_id, id);
+
+ALTER TABLE provider_interactions
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_30 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_30 UNIQUE (factory_id, id);
+
+ALTER TABLE provider_operations
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_31 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_31 UNIQUE (factory_id, id);
+
+ALTER TABLE pull_request_approval_gates
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_32 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_32 UNIQUE (factory_id, run_id, node_id);
+
+ALTER TABLE run_events
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_33 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_33 UNIQUE (factory_id, run_id, sequence);
+
+ALTER TABLE workflow_runs
+    ALTER COLUMN factory_id SET NOT NULL,
+    ADD CONSTRAINT af_owner_34 FOREIGN KEY (factory_id)
+        REFERENCES factories(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT af_key_34 UNIQUE (factory_id, id);
+
+ALTER TABLE approval_attestations
+    ADD CONSTRAINT af_path_01 FOREIGN KEY (factory_id, run_id, node_id)
+        REFERENCES human_approval_gates(factory_id, run_id, node_id) ON DELETE RESTRICT;
+
+ALTER TABLE approval_requests
+    ADD CONSTRAINT af_path_02 FOREIGN KEY (factory_id, run_id)
+        REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE candidate_evidence_publications
+    ADD CONSTRAINT af_path_03 FOREIGN KEY (factory_id, run_id, node_id)
+        REFERENCES node_executions(factory_id, run_id, node_id) ON DELETE RESTRICT;
+
+ALTER TABLE candidate_evidence_read_grants
+    ADD CONSTRAINT af_path_04 FOREIGN KEY (factory_id, run_id)
+        REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE candidate_test_intakes
+    ADD CONSTRAINT af_path_05 FOREIGN KEY (factory_id, run_id, node_id)
+        REFERENCES node_executions(factory_id, run_id, node_id) ON DELETE RESTRICT;
+
+ALTER TABLE candidate_test_receipts
+    ADD CONSTRAINT af_path_06 FOREIGN KEY (factory_id, run_id, node_id)
+        REFERENCES candidate_test_intakes(factory_id, run_id, node_id) ON DELETE RESTRICT;
+
+ALTER TABLE discord_connection_destinations
+    ADD CONSTRAINT af_path_07 FOREIGN KEY (factory_id, connection_id)
+        REFERENCES discord_connections(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE discord_reaction_watches
+    ADD CONSTRAINT af_path_08 FOREIGN KEY (factory_id, delivery_id)
+        REFERENCES provider_deliveries(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE discord_reaction_watches
+    ADD CONSTRAINT af_path_09 FOREIGN KEY (factory_id, gate_run_id, gate_node_id)
+        REFERENCES human_approval_gates(factory_id, run_id, node_id) ON DELETE RESTRICT;
+
+ALTER TABLE external_work_items
+    ADD CONSTRAINT af_path_10 FOREIGN KEY (factory_id, run_id)
+        REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE github_merge_executions
+    ADD CONSTRAINT af_path_11 FOREIGN KEY (factory_id, approval_attestation_id)
+        REFERENCES approval_attestations(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE github_merge_executions
+    ADD CONSTRAINT af_path_12 FOREIGN KEY (factory_id, run_id)
+        REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE human_approval_gates
+    ADD CONSTRAINT af_path_13 FOREIGN KEY (factory_id, delivery_id)
+        REFERENCES provider_deliveries(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE human_approval_gates
+    ADD CONSTRAINT af_path_14 FOREIGN KEY (factory_id, reaction_watch_id)
+        REFERENCES discord_reaction_watches(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE human_approval_gates
+    ADD CONSTRAINT af_path_15 FOREIGN KEY (factory_id, run_id, node_id)
+        REFERENCES node_executions(factory_id, run_id, node_id) ON DELETE RESTRICT;
+
+ALTER TABLE node_executions
+    ADD CONSTRAINT af_path_16 FOREIGN KEY (factory_id, run_id)
+        REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE production_line_drafts
+    ADD CONSTRAINT af_path_17 FOREIGN KEY (factory_id, line_id)
+        REFERENCES production_lines(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE production_line_versions
+    ADD CONSTRAINT af_path_18 FOREIGN KEY (factory_id, line_id)
+        REFERENCES production_lines(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE provider_deliveries
+    ADD CONSTRAINT af_path_19 FOREIGN KEY (factory_id, run_id)
+        REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE provider_deliveries
+    ADD CONSTRAINT af_path_20 FOREIGN KEY (factory_id, run_id, node_id)
+        REFERENCES node_executions(factory_id, run_id, node_id) ON DELETE RESTRICT;
+
+ALTER TABLE provider_operations
+    ADD CONSTRAINT af_path_21 FOREIGN KEY (factory_id, run_id)
+        REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE pull_request_approval_gates
+    ADD CONSTRAINT af_path_22 FOREIGN KEY (factory_id, run_id)
+        REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE run_events
+    ADD CONSTRAINT af_path_23 FOREIGN KEY (factory_id, run_id)
+        REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE workflow_runs
+    ADD CONSTRAINT af_path_24 FOREIGN KEY (factory_id, blueprint_version_id)
+        REFERENCES blueprint_versions(factory_id, id) ON DELETE RESTRICT;
+CREATE INDEX workflow_runs_factory_status_created_at_idx
+    ON workflow_runs (factory_id, status, created_at);
+
+CREATE INDEX production_lines_factory_created_at_id_idx
+    ON production_lines (factory_id, created_at, id);
