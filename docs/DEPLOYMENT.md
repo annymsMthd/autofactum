@@ -200,7 +200,15 @@ docker compose build
 docker compose stop api worker
 docker compose up -d postgres state-init --wait
 docker compose run --rm --no-deps \
-  --entrypoint /usr/local/bin/autofactum-migrate api
+  --entrypoint /usr/local/bin/autofactum-migrate api --plan
+```
+
+Verify the printed database and pending versions. Apply only to the verified
+target in an authorized maintenance window:
+
+```bash
+docker compose run --rm --no-deps \
+  --entrypoint /usr/local/bin/autofactum-migrate api --apply
 docker compose up -d --wait
 curl --fail http://127.0.0.1:8081/ready
 ```

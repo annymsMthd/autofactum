@@ -24,6 +24,10 @@ export COMPOSE_PROJECT_NAME="$PROJECT"
 export AUTOFACUM_ENV_FILE="$ENV_FILE"
 
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" build
+# Only this disposable database is authorized for the explicit migration.
+docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --wait --wait-timeout 120 postgres
+docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" run --rm --no-deps \
+  --entrypoint /usr/local/bin/autofactum-migrate api --apply
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --wait --wait-timeout 120
 
 curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.github_merge.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_configured") and (.discord.status == "not_configured")' >/dev/null
@@ -88,9 +92,9 @@ docker exec "$API_CONTAINER" sh -c 'umask 077; printf smoke-token > /var/lib/aut
 DISCORD_TOKEN_SHA=$(printf smoke-token | sha256sum | cut -d' ' -f1)
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" exec -T postgres \
   psql --username autofactum --dbname autofactum --command \
-  "INSERT INTO discord_connections (id, application_id, public_key, bot_token_sha256)
+  "INSERT INTO discord_connection_lifecycle (connection_id, status) VALUES ('production', 'ready');
+   INSERT INTO discord_connections (id, application_id, public_key, bot_token_sha256)
    VALUES ('production', '123', decode(repeat('01', 32), 'hex'), decode('$DISCORD_TOKEN_SHA', 'hex'));
-   INSERT INTO discord_connection_lifecycle (connection_id, status) VALUES ('production', 'ready');
    INSERT INTO discord_connection_destinations (connection_id, guild_id, channel_id, thread_id)
    VALUES ('production', '456', '789', '');
    INSERT INTO automation_settings
