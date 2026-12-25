@@ -727,6 +727,46 @@ ALTER TABLE workflow_runs
     ADD CONSTRAINT af_path_25 FOREIGN KEY (factory_id, blueprint_version_id)
         REFERENCES blueprint_versions(factory_id, id) ON DELETE RESTRICT;
 
+-- Mixed-provider records can only use a Discord connection from their own Factory.
+-- Constraint triggers preserve GitHub rows, whose connection identifiers belong to
+-- a different provider registry, while enforcing the same invariant as the
+-- declarative composite foreign keys above for every Discord row.
+CREATE FUNCTION enforce_discord_lifecycle_factory_path()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    record_json jsonb := to_jsonb(NEW);
+    adapter text := COALESCE(record_json ->> 'provider', record_json ->> 'source_adapter');
+    connection text := COALESCE(
+        record_json ->> 'connection_id',
+        record_json ->> 'source_connection_id'
+    );
+    owner uuid := (record_json ->> 'factory_id')::uuid;
+BEGIN
+    IF adapter = 'discord' AND (
+        connection IS NULL OR NOT EXISTS (
+            SELECT 1
+              FROM discord_connection_lifecycle lifecycle
+             WHERE lifecycle.factory_id = owner
+               AND lifecycle.connection_id = connection
+        )
+    ) THEN
+        RAISE foreign_key_violation
+            USING MESSAGE = format(
+                '%s Discord connection is not owned by Factory %s',
+                TG_TABLE_NAME,
+                owner
+            );
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER af_path_26
+    AFTER INSERT OR UPDATE ON approval_attestations
+    DEFERRABLE INITIALLY IMMEDIATE
+    FOR EACH ROW EXECUTE FUNCTION enforce_discord_lifecycle_factory_path();
 
 ALTER TABLE automation_settings
     ADD CONSTRAINT af_path_27 FOREIGN KEY (factory_id, approval_connection_id)
@@ -737,9 +777,29 @@ ALTER TABLE discord_reaction_watches
 ALTER TABLE human_approval_gates
     ADD CONSTRAINT af_path_29 FOREIGN KEY (factory_id, discord_connection_id)
         REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
+CREATE CONSTRAINT TRIGGER af_path_30
+    AFTER INSERT OR UPDATE ON provider_deliveries
+    DEFERRABLE INITIALLY IMMEDIATE
+    FOR EACH ROW EXECUTE FUNCTION enforce_discord_lifecycle_factory_path();
+CREATE CONSTRAINT TRIGGER af_path_31
+    AFTER INSERT OR UPDATE ON provider_identity_links
+    DEFERRABLE INITIALLY IMMEDIATE
+    FOR EACH ROW EXECUTE FUNCTION enforce_discord_lifecycle_factory_path();
 ALTER TABLE provider_identity_verifications
     ADD CONSTRAINT af_path_32 FOREIGN KEY (factory_id, connection_id)
         REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
+CREATE CONSTRAINT TRIGGER af_path_33
+    AFTER INSERT OR UPDATE ON provider_interactions
+    DEFERRABLE INITIALLY IMMEDIATE
+    FOR EACH ROW EXECUTE FUNCTION enforce_discord_lifecycle_factory_path();
+
+CREATE FUNCTION autofactum_factory_path_constraint_count()
+RETURNS integer
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$ SELECT 33 $$;
+
 -- Uniqueness that identifies operational records is scoped to a Factory.
 ALTER TABLE approval_attestations
     DROP CONSTRAINT approval_attestations_source_adapter_provider_interaction_i_key,

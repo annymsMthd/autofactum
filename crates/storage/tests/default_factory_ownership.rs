@@ -189,6 +189,31 @@ async fn ownership_manifest_classifies_every_application_table_once(pool: PgPool
         manifest["migrationMetadata"],
         serde_json::json!(["_sqlx_migrations"])
     );
+    let path_constraint_count = manifest["pathConstraintCount"].as_i64().unwrap();
+    let declared_path_constraint_count: i32 =
+        sqlx::query_scalar("SELECT autofactum_factory_path_constraint_count()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        i64::from(declared_path_constraint_count),
+        path_constraint_count
+    );
+    let actual_path_constraints: Vec<String> = sqlx::query_scalar(
+        "SELECT conname FROM pg_constraint
+         WHERE connamespace = 'public'::regnamespace AND conname LIKE 'af_path_%'
+         ORDER BY conname",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let expected_path_constraints: Vec<String> = (1..=path_constraint_count)
+        .map(|number| format!("af_path_{number:02}"))
+        .collect();
+    assert_eq!(
+        actual_path_constraints, expected_path_constraints,
+        "Factory path constraint set must be complete and contiguous"
+    );
 
     let entries = manifest["tables"].as_array().unwrap();
     let names: Vec<&str> = entries
@@ -329,6 +354,97 @@ async fn cross_factory_root_and_descendant_writes_are_rejected(pool: PgPool) {
     .execute(&pool)
     .await;
     assert!(conflicting_connection.is_err());
+
+    sqlx::query(
+        "INSERT INTO discord_connection_lifecycle(connection_id,status,factory_id)
+         VALUES('default-only','ready',$1)",
+    )
+    .bind(default_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_executions(run_id,node_id,status,factory_id)
+         VALUES($1,'approval','pending',$2)",
+    )
+    .bind(disabled_run)
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let human_identity_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO human_identities(id,display_name) VALUES($1,'Factory Tester')")
+        .bind(human_identity_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let cross_delivery = sqlx::query(
+        "INSERT INTO provider_deliveries
+            (id,run_id,node_id,provider,connection_id,idempotency_key,destination,
+             request_sha256,status,factory_id)
+         VALUES($1,$2,'approval','discord','default-only','cross-delivery','{}',$3,
+                'reserved',$4)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(disabled_run)
+    .bind([17_u8; 32].as_slice())
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await;
+    assert!(cross_delivery.is_err());
+
+    let cross_identity = sqlx::query(
+        "INSERT INTO provider_identity_links
+            (provider,provider_subject,human_identity_id,connection_id,lifecycle_state,factory_id)
+         VALUES('discord','123',$1,'default-only','verification_required',$2)",
+    )
+    .bind(human_identity_id)
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await;
+    assert!(cross_identity.is_err());
+
+    let cross_interaction = sqlx::query(
+        "INSERT INTO provider_interactions
+            (id,provider,connection_id,provider_interaction_id,provider_subject,kind,
+             trusted,factory_id)
+         VALUES($1,'discord','default-only','cross-interaction','123','reaction',false,$2)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await;
+    assert!(cross_interaction.is_err());
+
+    sqlx::query(
+        "INSERT INTO human_approval_gates
+            (run_id,node_id,contract_version,policy_version,subject,subject_sha256,status,
+             factory_id)
+         VALUES($1,'approval','v1','test/v1','{}',$2,'waiting',$3)",
+    )
+    .bind(disabled_run)
+    .bind([18_u8; 32].as_slice())
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cross_attestation = sqlx::query(
+        "INSERT INTO approval_attestations
+            (id,run_id,node_id,subject_sha256,policy_version,human_identity_id,
+             source_adapter,provider_subject,provider_interaction_id,decision,decided_at,
+             source_connection_id,factory_id)
+         VALUES($1,$2,'approval',$3,'test/v1',$4,'discord','123','cross-attestation',
+                'approve',now(),'default-only',$5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(disabled_run)
+    .bind([18_u8; 32].as_slice())
+    .bind(human_identity_id)
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await;
+    assert!(cross_attestation.is_err());
 }
 
 #[sqlx::test(migrations = "./migrations")]

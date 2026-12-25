@@ -1,5 +1,6 @@
 {
   "migrationMetadata": ["_sqlx_migrations"],
+  "pathConstraintCount": 33,
   "tables": [
     {"name":"factories","class":"installation-wide","owner":"installation"},
     {"name":"human_identities","class":"installation-wide","owner":"installation"},

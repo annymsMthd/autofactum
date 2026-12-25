@@ -83,6 +83,8 @@ DECLARE
     table_name text;
     violations bigint;
     default_id uuid;
+    expected_path_names text[];
+    actual_path_names text[];
 BEGIN
     SELECT id INTO STRICT default_id
       FROM factories
@@ -121,10 +123,25 @@ BEGIN
         END IF;
     END LOOP;
 
+    SELECT array_agg(format('af_path_%s', lpad(number::text, 2, '0')) ORDER BY number)
+      INTO expected_path_names
+      FROM generate_series(1, autofactum_factory_path_constraint_count()) number;
+
+    SELECT array_agg(conname ORDER BY conname)
+      INTO actual_path_names
+      FROM pg_constraint
+     WHERE connamespace = 'public'::regnamespace
+       AND conname LIKE 'af_path_%';
+
+    IF actual_path_names IS DISTINCT FROM expected_path_names THEN
+        RAISE EXCEPTION 'Factory path constraint set is incomplete: expected %, found %',
+            expected_path_names, actual_path_names;
+    END IF;
+
     SELECT count(*) INTO violations
       FROM pg_constraint
      WHERE connamespace = 'public'::regnamespace
-       AND conname LIKE 'af_path_%'
+       AND conname = ANY(expected_path_names)
        AND NOT convalidated;
     IF violations <> 0 THEN
         RAISE EXCEPTION 'unvalidated Factory path constraints: %', violations;

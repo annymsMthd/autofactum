@@ -327,10 +327,11 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         let factory_id = self.factory_id().await?;
         let mut database = self.lock_connection(factory_id, connection_id).await?;
         let secret_path = self.secret_path(connection_id);
-        let previous = std::fs::read(&secret_path).ok();
-        let result = async {
-            write_secret_atomically(&secret_path, credential.expose().as_bytes())?;
-            self.persist_configuration(
+        let staged_path = self.staged_secret_path(connection_id);
+        remove_secret_idempotently(&staged_path)?;
+        write_secret_atomically(&staged_path, credential.expose().as_bytes())?;
+        if let Err(error) = self
+            .persist_configuration(
                 &mut database,
                 factory_id,
                 connection_id,
@@ -339,16 +340,16 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
                 &destinations,
             )
             .await
+        {
+            let cleanup = remove_secret_idempotently(&staged_path);
+            let close = database.close().await.map_err(DiscordError::Database);
+            cleanup?;
+            close?;
+            return Err(error);
         }
-        .await;
-        let restore = if result.is_err() {
-            restore_secret(&secret_path, previous.as_deref())
-        } else {
-            Ok(())
-        };
+        let promote = promote_secret(&staged_path, &secret_path);
         let close = database.close().await.map_err(DiscordError::Database);
-        result?;
-        restore?;
+        promote?;
         close?;
         self.settings(connection_id).await
     }
@@ -545,7 +546,7 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
             Err(_) => return Err(DiscordError::SecretStorage),
         };
 
-        let mut connection_ids = Vec::new();
+        let mut connection_ids = BTreeSet::new();
         for entry in entries {
             let entry = entry.map_err(|_| DiscordError::SecretStorage)?;
             if !entry
@@ -559,25 +560,25 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
                 .file_name()
                 .into_string()
                 .map_err(|_| DiscordError::SecretStorage)?;
-            let Some(connection_id) = name
-                .strip_prefix("discord-")
-                .and_then(|name| name.strip_suffix("-bot-token"))
-            else {
+            let Some(connection_id) = name.strip_prefix("discord-").and_then(|name| {
+                name.strip_suffix("-bot-token.staged")
+                    .or_else(|| name.strip_suffix("-bot-token"))
+            }) else {
                 continue;
             };
             if connection_id.is_empty() {
                 return Err(DiscordError::AmbiguousSecretState);
             }
-            connection_ids.push(connection_id.to_owned());
+            connection_ids.insert(connection_id.to_owned());
         }
-        connection_ids.sort();
 
         for connection_id in connection_ids {
             let mut database = self.lock_connection(factory_id, &connection_id).await?;
             let result = async {
                 let row = sqlx::query(
                     "SELECT lifecycle.status, lifecycle.quarantine_reason,
-                            (credentials.id IS NOT NULL) AS has_credentials
+                            (credentials.id IS NOT NULL) AS has_credentials,
+                            credentials.bot_token_sha256
                      FROM discord_connection_lifecycle AS lifecycle
                      LEFT JOIN discord_connections AS credentials
                        ON credentials.factory_id = lifecycle.factory_id
@@ -588,6 +589,31 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
                 .bind(&connection_id)
                 .fetch_optional(&mut *database)
                 .await?;
+
+                let staged_path = self.staged_secret_path(&connection_id);
+                if staged_path.exists() {
+                    let promote = match row.as_ref() {
+                        Some(row)
+                            if row.try_get::<bool, _>("has_credentials")?
+                                && row.try_get::<String, _>("status")? == "ready"
+                                && row
+                                    .try_get::<Option<String>, _>("quarantine_reason")?
+                                    .is_none() =>
+                        {
+                            let expected: Vec<u8> = row.try_get("bot_token_sha256")?;
+                            let staged = std::fs::read(&staged_path)
+                                .map_err(|_| DiscordError::SecretStorage)?;
+                            expected.as_slice()
+                                == <[u8; 32]>::from(Sha256::digest(&staged)).as_slice()
+                        }
+                        _ => false,
+                    };
+                    if promote {
+                        promote_secret(&staged_path, &self.secret_path(&connection_id))?;
+                    } else {
+                        remove_secret_idempotently(&staged_path)?;
+                    }
+                }
 
                 match row {
                     Some(row) if row.try_get::<bool, _>("has_credentials")? => Ok(()),
@@ -668,6 +694,11 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
     fn secret_path(&self, connection_id: &str) -> PathBuf {
         self.secret_directory
             .join(format!("discord-{connection_id}-bot-token"))
+    }
+
+    fn staged_secret_path(&self, connection_id: &str) -> PathBuf {
+        self.secret_directory
+            .join(format!("discord-{connection_id}-bot-token.staged"))
     }
 }
 
@@ -789,22 +820,20 @@ fn stable_nonce(idempotency_key: &str) -> String {
         .collect()
 }
 
-fn restore_secret(path: &Path, previous: Option<&[u8]>) -> Result<(), DiscordError> {
-    if let Some(previous) = previous {
-        write_secret_atomically(path, previous)
-    } else if path.exists() {
-        std::fs::remove_file(path).map_err(|_| DiscordError::SecretStorage)
-    } else {
-        Ok(())
-    }
-}
-
 fn remove_secret_idempotently(path: &Path) -> Result<(), DiscordError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(DiscordError::SecretStorage),
     }
+}
+
+fn promote_secret(staged: &Path, canonical: &Path) -> Result<(), DiscordError> {
+    std::fs::rename(staged, canonical).map_err(|_| DiscordError::SecretStorage)?;
+    let parent = canonical.parent().ok_or(DiscordError::SecretStorage)?;
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| DiscordError::SecretStorage)
 }
 
 fn write_secret_atomically(path: &Path, value: &[u8]) -> Result<(), DiscordError> {
@@ -1229,6 +1258,59 @@ mod tests {
         service.reconcile_disconnected_secrets().await.unwrap();
         service.reconcile_disconnected_secrets().await.unwrap();
         assert!(!secret_path.exists());
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn startup_cleanup_recovers_only_committed_staged_rotation(pool: PgPool) {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiscordConnectionService::new(
+            pool.clone(),
+            MockControl {
+                destinations: Arc::new(Mutex::new(Vec::new())),
+            },
+            directory.path().join("secrets"),
+        );
+        service
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: "valid-before-stage".into(),
+                    destinations: vec![destination(None)],
+                },
+            )
+            .await
+            .unwrap();
+        let canonical = service.secret_path("production");
+        let staged = service.staged_secret_path("production");
+
+        write_secret_atomically(&staged, b"valid-committed-stage").unwrap();
+        let committed_fingerprint: [u8; 32] = Sha256::digest(b"valid-committed-stage").into();
+        sqlx::query(
+            "UPDATE discord_connections SET bot_token_sha256 = $1
+             WHERE factory_id = autofactum_default_factory_id() AND id = 'production'",
+        )
+        .bind(committed_fingerprint.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        service.reconcile_disconnected_secrets().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&canonical).unwrap(),
+            "valid-committed-stage"
+        );
+        assert!(!staged.exists());
+        assert_eq!(
+            service.settings("production").await.unwrap().status,
+            ConnectionStatus::Ready
+        );
+
+        write_secret_atomically(&staged, b"valid-uncommitted-stage").unwrap();
+        service.reconcile_disconnected_secrets().await.unwrap();
+        assert!(!staged.exists());
+        assert_eq!(
+            std::fs::read_to_string(&canonical).unwrap(),
+            "valid-committed-stage"
+        );
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]

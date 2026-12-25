@@ -235,8 +235,8 @@ where
                 "INSERT INTO github_merge_executions
                     (id, run_id, node_id, repository, pull_request_number,
                      expected_head_sha, approval_attestation_id, idempotency_key,
-                     required_checks, observed_head_sha, merge_identity_subject)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                     required_checks, observed_head_sha, merge_identity_subject, factory_id)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
                  ON CONFLICT (factory_id, run_id, node_id) DO NOTHING RETURNING id",
             )
             .bind(execution_id)
@@ -253,6 +253,7 @@ where
             .bind(serde_json::to_value(&config.required_checks)?)
             .bind(&observation.current_head_sha)
             .bind(&merge_subject)
+            .bind(factory_id)
             .fetch_optional(&self.pool)
             .await?
             .is_some();
@@ -262,8 +263,9 @@ where
             let submitting = sqlx::query(
                 "UPDATE github_merge_executions
                  SET status='submitting', submitted_at=now(), updated_at=now()
-                 WHERE id=$1 AND status='reserved' RETURNING id",
+                 WHERE factory_id=$1 AND id=$2 AND status='reserved' RETURNING id",
             )
+            .bind(factory_id)
             .bind(execution_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -293,8 +295,8 @@ where
                     .await?;
                 }
                 Err(_) => {
-                    sqlx::query("UPDATE github_merge_executions SET status='uncertain', mismatch_reason='provider_outcome_uncertain', updated_at=now() WHERE id=$1 AND status='submitting'")
-                        .bind(execution_id).execute(&self.pool).await?;
+                    sqlx::query("UPDATE github_merge_executions SET status='uncertain', mismatch_reason='provider_outcome_uncertain', updated_at=now() WHERE factory_id=$1 AND id=$2 AND status='submitting'")
+                        .bind(factory_id).bind(execution_id).execute(&self.pool).await?;
                 }
             }
             return Ok(true);
@@ -362,9 +364,10 @@ where
             if !observation.eligible {
                 sqlx::query(
                     "UPDATE github_merge_executions
-                     SET status='failed', mismatch_reason=$2, failure_reason=$2, updated_at=now()
-                     WHERE id=$1 AND status='reserved'",
+                     SET status='failed', mismatch_reason=$3, failure_reason=$3, updated_at=now()
+                     WHERE factory_id=$1 AND id=$2 AND status='reserved'",
                 )
+                .bind(factory_id)
                 .bind(execution_id)
                 .bind(&observation.reason)
                 .execute(&self.pool)
@@ -377,8 +380,9 @@ where
             let claimed = sqlx::query(
                 "UPDATE github_merge_executions
                  SET status='submitting', submitted_at=now(), updated_at=now()
-                 WHERE id=$1 AND status='reserved' RETURNING id",
+                 WHERE factory_id=$1 AND id=$2 AND status='reserved' RETURNING id",
             )
+            .bind(factory_id)
             .bind(execution_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -412,8 +416,9 @@ where
                         "UPDATE github_merge_executions
                          SET status='uncertain', mismatch_reason='provider_outcome_uncertain',
                              updated_at=now()
-                         WHERE id=$1 AND status='submitting'",
+                         WHERE factory_id=$1 AND id=$2 AND status='submitting'",
                     )
+                    .bind(factory_id)
                     .bind(execution_id)
                     .execute(&self.pool)
                     .await?;
@@ -424,8 +429,9 @@ where
         sqlx::query(
             "UPDATE github_merge_executions
              SET status='reconciling', reconciled_at=now(), updated_at=now()
-             WHERE id=$1 AND status IN ('submitting','uncertain','reconciling')",
+             WHERE factory_id=$1 AND id=$2 AND status IN ('submitting','uncertain','reconciling')",
         )
+        .bind(factory_id)
         .bind(execution_id)
         .execute(&self.pool)
         .await?;
@@ -448,8 +454,9 @@ where
                 "UPDATE github_merge_executions
                  SET status='failed', mismatch_reason='provider_outcome_uncertain',
                      failure_reason='provider_outcome_uncertain', updated_at=now()
-                 WHERE id=$1",
+                 WHERE factory_id=$1 AND id=$2",
             )
+            .bind(factory_id)
             .bind(execution_id)
             .execute(&self.pool)
             .await?;
@@ -471,6 +478,7 @@ where
         provider_request_id: Option<&str>,
         schema: &[u8; 32],
     ) -> Result<(), GithubMergeWorkerError> {
+        let factory_id = self.repository.factory_id().await?.into_uuid();
         let output = json!({
             "repository": config.repository,
             "pullRequestNumber": config.pull_request_number,
@@ -493,27 +501,30 @@ where
             .ok_or(GithubMergeWorkerError::InvalidConfiguration)?;
         bundle.validate_output(node, &output)?;
         let mut transaction = self.pool.begin().await?;
-        sqlx::query("SELECT id FROM workflow_runs WHERE id=$1 FOR UPDATE")
+        sqlx::query("SELECT id FROM workflow_runs WHERE factory_id=$1 AND id=$2 FOR UPDATE")
+            .bind(factory_id)
             .bind(run_id.into_uuid())
             .fetch_one(&mut *transaction)
             .await?;
         let merge_changed = sqlx::query(
             "UPDATE github_merge_executions
-             SET status='succeeded', provider_request_id=$2, provider_receipt=$3,
-                 merge_sha=$3, mismatch_reason=NULL, failure_reason=NULL,
+             SET status='succeeded', provider_request_id=$3, provider_receipt=$4,
+                 merge_sha=$4, mismatch_reason=NULL, failure_reason=NULL,
                  completed_at=now(), updated_at=now()
-             WHERE id=$1 AND status IN ('submitting','uncertain','reconciling')",
+             WHERE factory_id=$1 AND id=$2 AND status IN ('submitting','uncertain','reconciling')",
         )
+        .bind(factory_id)
         .bind(execution_id)
         .bind(provider_request_id)
         .bind(merge_sha)
         .execute(&mut *transaction)
         .await?;
         let node_changed = sqlx::query(
-            "UPDATE node_executions SET status='succeeded', output=$3,
-                    output_schema_sha256=$4, updated_at=now()
-             WHERE run_id=$1 AND node_id=$2 AND status='running'",
+            "UPDATE node_executions SET status='succeeded', output=$4,
+                    output_schema_sha256=$5, updated_at=now()
+             WHERE factory_id=$1 AND run_id=$2 AND node_id=$3 AND status='running'",
         )
+        .bind(factory_id)
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(&output)
@@ -528,20 +539,21 @@ where
              SET next_event_sequence = GREATEST(
                      next_event_sequence,
                      (SELECT COALESCE(MAX(sequence), 0) + 1
-                      FROM run_events WHERE run_id = $1)
+                      FROM run_events WHERE factory_id = $1 AND run_id = $2)
                  ) + 2
-             WHERE id = $1
+             WHERE factory_id = $1 AND id = $2
              RETURNING next_event_sequence - 2",
         )
+        .bind(factory_id)
         .bind(run_id.into_uuid())
         .fetch_one(&mut *transaction)
         .await?;
-        sqlx::query("INSERT INTO run_events(run_id,sequence,kind,payload) VALUES($1,$2,'github.merge.succeeded',$3)")
-            .bind(run_id.into_uuid()).bind(sequence).bind(json!({"node_id":node_id,"expected_head_sha":config.expected_head_sha,"merge_commit_sha":merge_sha,"provider_request_id":provider_request_id}))
+        sqlx::query("INSERT INTO run_events(run_id,sequence,kind,payload,factory_id) VALUES($1,$2,'github.merge.succeeded',$3,$4)")
+            .bind(run_id.into_uuid()).bind(sequence).bind(json!({"node_id":node_id,"expected_head_sha":config.expected_head_sha,"merge_commit_sha":merge_sha,"provider_request_id":provider_request_id})).bind(factory_id)
             .execute(&mut *transaction).await?;
         let sequence = sequence + 1;
-        sqlx::query("INSERT INTO run_events(run_id,sequence,kind,payload) VALUES($1,$2,'node.succeeded',$3)")
-            .bind(run_id.into_uuid()).bind(sequence).bind(json!({"node_id":node_id,"output":output,"output_schema_sha256":hex(schema)}))
+        sqlx::query("INSERT INTO run_events(run_id,sequence,kind,payload,factory_id) VALUES($1,$2,'node.succeeded',$3,$4)")
+            .bind(run_id.into_uuid()).bind(sequence).bind(json!({"node_id":node_id,"output":output,"output_schema_sha256":hex(schema)})).bind(factory_id)
             .execute(&mut *transaction).await?;
         transaction.commit().await?;
         Ok(())
@@ -834,6 +846,13 @@ spec:
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO discord_connection_lifecycle(connection_id,status)
+             VALUES('production','ready')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO provider_identity_links(provider,provider_subject,human_identity_id,connection_id,guild_id,lifecycle_state,verification_provenance,verified_at) VALUES('discord','123',$1,'production','456','active','discord.guild-member.v10',now())")
             .bind(human).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO human_approval_gates(run_id,node_id,contract_version,policy_version,subject,subject_sha256,action_sha256,repository,pull_request_number,expected_head_sha,status,satisfied_at) VALUES($1,'approve','autofactum.dev/v1alpha1','operator/v1',$2,$3,$4,'example/project',42,$5,'satisfied',now())")

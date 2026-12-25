@@ -240,12 +240,13 @@ where
         request_sha256: &[u8; 32],
         output_schema_sha256: &[u8; 32],
     ) -> Result<ExecuteOutcome, DiscordWorkerError> {
+        let factory_id = self.repository.factory_id().await?.into_uuid();
         let destination_json = serde_json::to_value(&destination)?;
         let inserted = sqlx::query(
             "INSERT INTO provider_deliveries
                 (id, run_id, node_id, provider, connection_id, idempotency_key,
-                 destination, request_sha256)
-             VALUES ($1, $2, $3, 'discord', $4, $5, $6, $7)
+                 destination, request_sha256, factory_id)
+             VALUES ($1, $2, $3, 'discord', $4, $5, $6, $7, $8)
              ON CONFLICT (factory_id, provider, idempotency_key) DO NOTHING
              RETURNING id",
         )
@@ -256,6 +257,7 @@ where
         .bind(idempotency_key)
         .bind(&destination_json)
         .bind(request_sha256.as_slice())
+        .bind(factory_id)
         .fetch_optional(&mut **connection)
         .await?
         .is_some();
@@ -264,8 +266,9 @@ where
             "SELECT id, run_id, node_id, connection_id, destination,
                     request_sha256, provider_message_id, status
              FROM provider_deliveries
-             WHERE provider = 'discord' AND idempotency_key = $1",
+             WHERE factory_id = $1 AND provider = 'discord' AND idempotency_key = $2",
         )
+        .bind(factory_id)
         .bind(idempotency_key)
         .fetch_one(&mut **connection)
         .await?;
@@ -378,13 +381,15 @@ where
         output: &Value,
         output_schema_sha256: &[u8; 32],
     ) -> Result<(), DiscordWorkerError> {
+        let factory_id = self.repository.factory_id().await?.into_uuid();
         let mut transaction = self.pool.begin().await?;
         let delivery = sqlx::query(
             "UPDATE provider_deliveries
-             SET status = 'succeeded', provider_message_id = $3, updated_at = now()
-             WHERE id = $1 AND request_sha256 = $2 AND status = 'reserved'
+             SET status = 'succeeded', provider_message_id = $4, updated_at = now()
+             WHERE factory_id = $1 AND id = $2 AND request_sha256 = $3 AND status = 'reserved'
              RETURNING id",
         )
+        .bind(factory_id)
         .bind(delivery_id)
         .bind(request_sha256.as_slice())
         .bind(provider_message_id)
@@ -393,8 +398,9 @@ where
         if delivery.is_none() {
             let row = sqlx::query(
                 "SELECT status, request_sha256, provider_message_id
-                 FROM provider_deliveries WHERE id = $1",
+                 FROM provider_deliveries WHERE factory_id = $1 AND id = $2",
             )
+            .bind(factory_id)
             .bind(delivery_id)
             .fetch_one(&mut *transaction)
             .await?;
@@ -412,11 +418,12 @@ where
 
         let completed = sqlx::query(
             "UPDATE node_executions
-             SET status = 'succeeded', output = $3, output_schema_sha256 = $4,
+             SET status = 'succeeded', output = $4, output_schema_sha256 = $5,
                  updated_at = now()
-             WHERE run_id = $1 AND node_id = $2 AND status = 'running'
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3 AND status = 'running'
              RETURNING attempt",
         )
+        .bind(factory_id)
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(output)
@@ -426,6 +433,7 @@ where
         if completed.is_some() {
             insert_event(
                 &mut transaction,
+                factory_id,
                 run_id,
                 "node.succeeded",
                 &json!({
@@ -438,8 +446,9 @@ where
             .await?;
         } else {
             let status: String = sqlx::query_scalar(
-                "SELECT status FROM node_executions WHERE run_id = $1 AND node_id = $2",
+                "SELECT status FROM node_executions WHERE factory_id = $1 AND run_id = $2 AND node_id = $3",
             )
+            .bind(factory_id)
             .bind(run_id.into_uuid())
             .bind(node_id)
             .fetch_one(&mut *transaction)
@@ -452,9 +461,10 @@ where
         let remaining: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM node_executions
-                WHERE run_id = $1 AND status <> 'succeeded'
+                WHERE factory_id = $1 AND run_id = $2 AND status <> 'succeeded'
              )",
         )
+        .bind(factory_id)
         .bind(run_id.into_uuid())
         .fetch_one(&mut *transaction)
         .await?;
@@ -462,14 +472,22 @@ where
             let transitioned = sqlx::query(
                 "UPDATE workflow_runs
                  SET status = 'succeeded', revision = revision + 1, updated_at = now()
-                 WHERE id = $1 AND status = 'running'
+                 WHERE factory_id = $1 AND id = $2 AND status = 'running'
                  RETURNING id",
             )
+            .bind(factory_id)
             .bind(run_id.into_uuid())
             .fetch_optional(&mut *transaction)
             .await?;
             if transitioned.is_some() {
-                insert_event(&mut transaction, run_id, "run.succeeded", &json!({})).await?;
+                insert_event(
+                    &mut transaction,
+                    factory_id,
+                    run_id,
+                    "run.succeeded",
+                    &json!({}),
+                )
+                .await?;
             }
         }
         transaction.commit().await?;
@@ -484,21 +502,24 @@ where
         reason: &'static str,
         mark_delivery_failed: bool,
     ) -> Result<(), DiscordWorkerError> {
+        let factory_id = self.repository.factory_id().await?.into_uuid();
         let mut transaction = self.pool.begin().await?;
         if mark_delivery_failed && let Some(delivery_id) = delivery_id {
             sqlx::query(
                 "UPDATE provider_deliveries
                  SET status = 'failed', updated_at = now()
-                 WHERE id = $1 AND status = 'reserved'",
+                 WHERE factory_id = $1 AND id = $2 AND status = 'reserved'",
             )
+            .bind(factory_id)
             .bind(delivery_id)
             .execute(&mut *transaction)
             .await?;
         }
         let node_changed = sqlx::query(
             "UPDATE node_executions SET status = 'failed', updated_at = now()
-             WHERE run_id = $1 AND node_id = $2 AND status IN ('pending', 'running')",
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3 AND status IN ('pending', 'running')",
         )
+        .bind(factory_id)
         .bind(run_id.into_uuid())
         .bind(node_id)
         .execute(&mut *transaction)
@@ -509,13 +530,15 @@ where
             sqlx::query(
                 "UPDATE workflow_runs
                  SET status = 'failed', revision = revision + 1, updated_at = now()
-                 WHERE id = $1 AND status IN ('pending', 'running')",
+                 WHERE factory_id = $1 AND id = $2 AND status IN ('pending', 'running')",
             )
+            .bind(factory_id)
             .bind(run_id.into_uuid())
             .execute(&mut *transaction)
             .await?;
             insert_event(
                 &mut transaction,
+                factory_id,
                 run_id,
                 "discord.delivery_failed",
                 &json!({"node_id": node_id, "reason": reason}),
@@ -523,6 +546,7 @@ where
             .await?;
             insert_event(
                 &mut transaction,
+                factory_id,
                 run_id,
                 "node.failed",
                 &json!({"node_id": node_id, "error": reason}),
@@ -594,6 +618,7 @@ fn is_definite_rejection(error: &DiscordError) -> bool {
 
 async fn insert_event(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
+    factory_id: Uuid,
     run_id: RunId,
     kind: &str,
     payload: &Value,
@@ -601,20 +626,22 @@ async fn insert_event(
     let sequence: i64 = sqlx::query_scalar(
         "UPDATE workflow_runs
          SET next_event_sequence = next_event_sequence + 1
-         WHERE id = $1
+         WHERE factory_id = $1 AND id = $2
          RETURNING next_event_sequence - 1",
     )
+    .bind(factory_id)
     .bind(run_id.into_uuid())
     .fetch_one(&mut **transaction)
     .await?;
     sqlx::query(
-        "INSERT INTO run_events (run_id, sequence, kind, payload)
-         VALUES ($1, $2, $3, $4)",
+        "INSERT INTO run_events (run_id, sequence, kind, payload, factory_id)
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(run_id.into_uuid())
     .bind(sequence)
     .bind(kind)
     .bind(payload)
+    .bind(factory_id)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -865,6 +892,14 @@ spec:
         digest: &[u8; 32],
         provider_message_id: Option<&str>,
     ) {
+        sqlx::query(
+            "INSERT INTO discord_connection_lifecycle(connection_id,status)
+             VALUES('production','ready')
+             ON CONFLICT (factory_id,connection_id) DO NOTHING",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO provider_deliveries
                 (id, run_id, node_id, provider, connection_id, idempotency_key,
