@@ -41,7 +41,11 @@ without canary or rehearsal features. Set AUTOFACUM_PRIVATE_REVIEW=1,
 AUTOFACUM_REVIEW_RUN to one non-nil Run UUID, and DATABASE_URL to the
 isolated migrated database with review-only permissions. No publishing
 secrets or Docker socket. Mount candidate and OCR evidence at /candidate
-and /evidence read-only. Provide /usr/bin/tesseract and English data under
+and /evidence read-only. Also mount only this Run’s isolated slot and
+checkout read-only at the absolute paths recorded by the worker. Do not
+mount a shared workspace or other Runs. Without these paths the listener
+cannot revalidate the review bundle. Provide /usr/bin/tesseract with its
+matching runtime libraries and English data under
 /usr/share/tesseract-ocr/5/tessdata. Start with an empty private /decision
 directory; use a fresh directory on restart.
 
