@@ -320,6 +320,14 @@ impl PgRunRepository {
         }
     }
 
+    #[must_use]
+    pub fn new_for_factory(pool: PgPool, factory_id: FactoryId) -> Self {
+        Self {
+            pool,
+            factory_id: Arc::new(OnceCell::new_with(Some(factory_id))),
+        }
+    }
+
     pub async fn factory_id(&self) -> Result<FactoryId, StoreError> {
         self.factory_id
             .get_or_try_init(|| resolve_enabled_default_factory(&self.pool))

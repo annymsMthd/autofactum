@@ -22,8 +22,10 @@ reviewer = secrets.token_hex(32)
 wrong_repo = secrets.token_hex(32)
 expired = secrets.token_hex(32)
 ungranted = secrets.token_hex(32)
-tokens = (reviewer, wrong_repo, expired, ungranted)
+foreign_factory = secrets.token_hex(32)
+tokens = (reviewer, wrong_repo, expired, ungranted, foreign_factory)
 run_path = f"/v1/runs/{run}"
+foreign_run = str(uuid.uuid4())
 catalog = run_path + "/review-evidence"
 image = catalog + f"/80/{head}/review.png"
 legacy = catalog + "/review.png"
@@ -95,6 +97,80 @@ assert run_payload["id"] == run and run_payload["status"] == "succeeded"
 for path in (catalog, image, legacy):
     check_private(path, None, 404)
     check_private(path, reviewer, 404)
+
+# Build an otherwise complete authorization chain in a disabled Factory. The
+# real HTTPS API is bound to the enabled default Factory and must not disclose
+# that the foreign Run or its evidence exists.
+foreign_blueprint = str(uuid.uuid4())
+assert sql(f"""
+WITH foreign_factory AS (
+    INSERT INTO factories(slug, display_name, is_default, enabled)
+    VALUES('disabled-https-{foreign_run}', 'Disabled HTTPS Fixture', false, false)
+    RETURNING id
+), blueprint AS (
+    INSERT INTO blueprint_versions
+        (id, name, version, definition, content_sha256, factory_id)
+    SELECT '{foreign_blueprint}', 'disabled-https-{foreign_run}', 'one',
+           '{{}}'::jsonb, decode('{'41' * 32}', 'hex'), id
+      FROM foreign_factory
+    RETURNING factory_id
+), foreign_workflow AS (
+    INSERT INTO workflow_runs
+        (id, blueprint_version_id, status, input, input_sha256, factory_id)
+    SELECT '{foreign_run}', '{foreign_blueprint}', 'succeeded',
+           '{{"repository":"fixture/repo"}}'::jsonb,
+           decode('{'42' * 32}', 'hex'), factory_id
+      FROM blueprint
+    RETURNING factory_id
+), node AS (
+    INSERT INTO node_executions(run_id, node_id, status, output, factory_id)
+    SELECT '{foreign_run}', 'pr', 'succeeded',
+           '{{"number":80,"headSha":"{head}"}}'::jsonb, factory_id
+      FROM foreign_workflow
+), approval AS (
+    INSERT INTO approval_requests
+        (id, run_id, node_id, policy, action_sha256, status, decided_at,
+         decided_by, expires_at, factory_id)
+    SELECT gen_random_uuid(), '{foreign_run}', 'pr', 'manual',
+           decode('{'44' * 32}', 'hex'), 'approved', now(),
+           'disabled-reviewer', now() + interval '1 hour', factory_id
+      FROM foreign_workflow
+), publication AS (
+    INSERT INTO candidate_evidence_publications
+        (run_id, node_id, repository, pull_request_number, head_sha,
+         action_sha256, record_sha256, factory_id)
+    SELECT '{foreign_run}', 'pr', 'fixture/repo', 80, '{head}',
+           decode('{'44' * 32}', 'hex'), decode('{'45' * 32}', 'hex'), factory_id
+      FROM foreign_workflow
+), grant_row AS (
+    INSERT INTO candidate_evidence_read_grants
+        (token_sha256, run_id, repository, expires_at, factory_id)
+    SELECT decode('{hashed(foreign_factory)}', 'hex'), '{foreign_run}',
+           'fixture/repo', now() + interval '1 hour', factory_id
+      FROM foreign_workflow
+), settings AS (
+    INSERT INTO automation_settings
+        (singleton, target_repository, workflow_repository, workflow_path,
+         workflow_ref, factory_id)
+    SELECT true, 'fixture/repo', 'fixture/repo', 'fixture', 'main', factory_id
+      FROM foreign_workflow
+)
+INSERT INTO github_app_connections
+    (singleton, app_id, app_slug, installation_id, repositories,
+     pem_sha256, factory_id)
+SELECT true, 41, 'disabled-app', 42, '["fixture/repo"]'::jsonb,
+       decode('{'43' * 32}', 'hex'), factory_id
+  FROM foreign_workflow
+RETURNING 1;
+""") == "1"
+foreign_catalog = f"/v1/runs/{foreign_run}/review-evidence"
+for path in (
+    foreign_catalog,
+    foreign_catalog + f"/80/{head}/review.png",
+    foreign_catalog + "/review.png",
+):
+    check_private(path, foreign_factory, 404)
+
 grant(reviewer, "fixture/repo", "5 minutes")
 grant(wrong_repo, "foreign/repo", "5 minutes")
 grant(expired, "fixture/repo", "-5 minutes")

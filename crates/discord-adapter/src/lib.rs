@@ -328,7 +328,8 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         let mut database = self.lock_connection(factory_id, connection_id).await?;
         let secret_path = self.secret_path(connection_id);
         let staged_path = self.staged_secret_path(connection_id);
-        remove_secret_idempotently(&staged_path)?;
+        self.reconcile_staged_secret_locked(&mut database, factory_id, connection_id)
+            .await?;
         write_secret_atomically(&staged_path, credential.expose().as_bytes())?;
         if let Err(error) = self
             .persist_configuration(
@@ -341,9 +342,10 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
             )
             .await
         {
-            let cleanup = remove_secret_idempotently(&staged_path);
+            // Preserve the staged secret: a commit error can be ambiguous after
+            // PostgreSQL accepted the transaction. Startup or the next retry
+            // reconciles it against the committed fingerprint.
             let close = database.close().await.map_err(DiscordError::Database);
-            cleanup?;
             close?;
             return Err(error);
         }
@@ -590,30 +592,8 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
                 .fetch_optional(&mut *database)
                 .await?;
 
-                let staged_path = self.staged_secret_path(&connection_id);
-                if staged_path.exists() {
-                    let promote = match row.as_ref() {
-                        Some(row)
-                            if row.try_get::<bool, _>("has_credentials")?
-                                && row.try_get::<String, _>("status")? == "ready"
-                                && row
-                                    .try_get::<Option<String>, _>("quarantine_reason")?
-                                    .is_none() =>
-                        {
-                            let expected: Vec<u8> = row.try_get("bot_token_sha256")?;
-                            let staged = std::fs::read(&staged_path)
-                                .map_err(|_| DiscordError::SecretStorage)?;
-                            expected.as_slice()
-                                == <[u8; 32]>::from(Sha256::digest(&staged)).as_slice()
-                        }
-                        _ => false,
-                    };
-                    if promote {
-                        promote_secret(&staged_path, &self.secret_path(&connection_id))?;
-                    } else {
-                        remove_secret_idempotently(&staged_path)?;
-                    }
-                }
+                self.reconcile_staged_secret_locked(&mut database, factory_id, &connection_id)
+                    .await?;
 
                 match row {
                     Some(row) if row.try_get::<bool, _>("has_credentials")? => Ok(()),
@@ -669,6 +649,9 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         connection_id: &str,
     ) -> Result<PoolConnection<Postgres>, DiscordError> {
         let mut database = self.pool.acquire().await?;
+        // Cancellation must close this physical session instead of returning a
+        // still-advisory-locked connection to the pool.
+        database.close_on_drop();
         sqlx::query(
             "SELECT pg_advisory_lock(
                 hashtextextended($1::text || ':' || $2, 0)
@@ -679,6 +662,50 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         .execute(&mut *database)
         .await?;
         Ok(database)
+    }
+
+    async fn reconcile_staged_secret_locked(
+        &self,
+        database: &mut PoolConnection<Postgres>,
+        factory_id: uuid::Uuid,
+        connection_id: &str,
+    ) -> Result<(), DiscordError> {
+        let staged_path = self.staged_secret_path(connection_id);
+        if !staged_path.exists() {
+            return Ok(());
+        }
+        let row = sqlx::query(
+            "SELECT lifecycle.status, lifecycle.quarantine_reason,
+                    credentials.bot_token_sha256
+             FROM discord_connection_lifecycle AS lifecycle
+             JOIN discord_connections AS credentials
+               ON credentials.factory_id = lifecycle.factory_id
+              AND credentials.id = lifecycle.connection_id
+             WHERE lifecycle.factory_id = $1 AND lifecycle.connection_id = $2",
+        )
+        .bind(factory_id)
+        .bind(connection_id)
+        .fetch_optional(&mut **database)
+        .await?;
+        let promote = match row {
+            Some(row)
+                if row.try_get::<String, _>("status")? == "ready"
+                    && row
+                        .try_get::<Option<String>, _>("quarantine_reason")?
+                        .is_none() =>
+            {
+                let expected: Vec<u8> = row.try_get("bot_token_sha256")?;
+                let staged =
+                    std::fs::read(&staged_path).map_err(|_| DiscordError::SecretStorage)?;
+                expected.as_slice() == <[u8; 32]>::from(Sha256::digest(&staged)).as_slice()
+            }
+            _ => false,
+        };
+        if promote {
+            promote_secret(&staged_path, &self.secret_path(connection_id))
+        } else {
+            remove_secret_idempotently(&staged_path)
+        }
     }
 
     async fn factory_id(&self) -> Result<uuid::Uuid, DiscordError> {
@@ -822,7 +849,7 @@ fn stable_nonce(idempotency_key: &str) -> String {
 
 fn remove_secret_idempotently(path: &Path) -> Result<(), DiscordError> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => sync_parent(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(DiscordError::SecretStorage),
     }
@@ -860,7 +887,14 @@ fn write_secret_atomically(path: &Path, value: &[u8]) -> Result<(), DiscordError
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(|_| DiscordError::SecretStorage)?;
     }
-    Ok(())
+    sync_parent(path)
+}
+
+fn sync_parent(path: &Path) -> Result<(), DiscordError> {
+    let parent = path.parent().ok_or(DiscordError::SecretStorage)?;
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| DiscordError::SecretStorage)
 }
 
 #[cfg(test)]

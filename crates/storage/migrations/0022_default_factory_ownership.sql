@@ -744,22 +744,63 @@ DECLARE
     );
     owner uuid := (record_json ->> 'factory_id')::uuid;
 BEGIN
-    IF adapter = 'discord' AND (
-        connection IS NULL OR NOT EXISTS (
-            SELECT 1
-              FROM discord_connection_lifecycle lifecycle
-             WHERE lifecycle.factory_id = owner
-               AND lifecycle.connection_id = connection
-        )
+    IF adapter = 'discord' THEN
+        IF connection IS NULL THEN
+            RAISE foreign_key_violation
+                USING MESSAGE = format('%s has no Discord connection', TG_TABLE_NAME);
+        END IF;
+        PERFORM 1
+          FROM discord_connection_lifecycle lifecycle
+         WHERE lifecycle.factory_id = owner
+           AND lifecycle.connection_id = connection
+         FOR KEY SHARE;
+        IF NOT FOUND THEN
+            RAISE foreign_key_violation
+                USING MESSAGE = format(
+                    '%s Discord connection is not owned by Factory %s',
+                    TG_TABLE_NAME,
+                    owner
+                );
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION enforce_discord_lifecycle_children()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM approval_attestations
+         WHERE source_adapter = 'discord'
+           AND factory_id = OLD.factory_id
+           AND source_connection_id = OLD.connection_id
+        UNION ALL
+        SELECT 1 FROM provider_deliveries
+         WHERE provider = 'discord'
+           AND factory_id = OLD.factory_id
+           AND connection_id = OLD.connection_id
+        UNION ALL
+        SELECT 1 FROM provider_identity_links
+         WHERE provider = 'discord'
+           AND factory_id = OLD.factory_id
+           AND connection_id = OLD.connection_id
+        UNION ALL
+        SELECT 1 FROM provider_interactions
+         WHERE provider = 'discord'
+           AND factory_id = OLD.factory_id
+           AND connection_id = OLD.connection_id
     ) THEN
         RAISE foreign_key_violation
             USING MESSAGE = format(
-                '%s Discord connection is not owned by Factory %s',
-                TG_TABLE_NAME,
-                owner
+                'Discord lifecycle %s is still referenced in Factory %s',
+                OLD.connection_id,
+                OLD.factory_id
             );
     END IF;
-    RETURN NEW;
+    RETURN NULL;
 END;
 $$;
 
@@ -793,12 +834,17 @@ CREATE CONSTRAINT TRIGGER af_path_33
     DEFERRABLE INITIALLY IMMEDIATE
     FOR EACH ROW EXECUTE FUNCTION enforce_discord_lifecycle_factory_path();
 
+CREATE CONSTRAINT TRIGGER af_path_34
+    AFTER DELETE OR UPDATE OF factory_id, connection_id ON discord_connection_lifecycle
+    DEFERRABLE INITIALLY IMMEDIATE
+    FOR EACH ROW EXECUTE FUNCTION enforce_discord_lifecycle_children();
+
 CREATE FUNCTION autofactum_factory_path_constraint_count()
 RETURNS integer
 LANGUAGE sql
 IMMUTABLE
 PARALLEL SAFE
-AS $$ SELECT 33 $$;
+AS $$ SELECT 34 $$;
 
 -- Uniqueness that identifies operational records is scoped to a Factory.
 ALTER TABLE approval_attestations

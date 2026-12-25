@@ -146,6 +146,72 @@ BEGIN
     IF violations <> 0 THEN
         RAISE EXCEPTION 'unvalidated Factory path constraints: %', violations;
     END IF;
+
+    SELECT count(*) INTO violations
+      FROM (
+        VALUES
+          ('af_path_26', 'approval_attestations',
+           'enforce_discord_lifecycle_factory_path',
+           '^CREATE CONSTRAINT TRIGGER af_path_26 AFTER (INSERT OR UPDATE|UPDATE OR INSERT) ON (public\.)?approval_attestations DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION enforce_discord_lifecycle_factory_path\(\)$'),
+          ('af_path_30', 'provider_deliveries',
+           'enforce_discord_lifecycle_factory_path',
+           '^CREATE CONSTRAINT TRIGGER af_path_30 AFTER (INSERT OR UPDATE|UPDATE OR INSERT) ON (public\.)?provider_deliveries DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION enforce_discord_lifecycle_factory_path\(\)$'),
+          ('af_path_31', 'provider_identity_links',
+           'enforce_discord_lifecycle_factory_path',
+           '^CREATE CONSTRAINT TRIGGER af_path_31 AFTER (INSERT OR UPDATE|UPDATE OR INSERT) ON (public\.)?provider_identity_links DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION enforce_discord_lifecycle_factory_path\(\)$'),
+          ('af_path_33', 'provider_interactions',
+           'enforce_discord_lifecycle_factory_path',
+           '^CREATE CONSTRAINT TRIGGER af_path_33 AFTER (INSERT OR UPDATE|UPDATE OR INSERT) ON (public\.)?provider_interactions DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION enforce_discord_lifecycle_factory_path\(\)$'),
+          ('af_path_34', 'discord_connection_lifecycle',
+           'enforce_discord_lifecycle_children',
+           '^CREATE CONSTRAINT TRIGGER af_path_34 AFTER (DELETE OR UPDATE|UPDATE OR DELETE) OF factory_id, connection_id ON (public\.)?discord_connection_lifecycle DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION enforce_discord_lifecycle_children\(\)$')
+      ) AS expected(trigger_name, table_name, function_name, definition_pattern)
+      LEFT JOIN pg_trigger trigger_state
+        ON trigger_state.tgname = expected.trigger_name
+       AND trigger_state.tgrelid = expected.table_name::regclass
+     WHERE trigger_state.oid IS NULL
+        OR trigger_state.tgenabled <> 'O'
+        OR trigger_state.tgconstraint = 0
+        OR trigger_state.tgfoid <> expected.function_name::regproc
+        OR pg_get_triggerdef(trigger_state.oid) !~ expected.definition_pattern;
+    IF violations <> 0 THEN
+        RAISE EXCEPTION 'Factory path trigger definitions or enabled state are inconsistent: %',
+            violations;
+    END IF;
+
+    SELECT count(*) INTO violations
+      FROM (
+        SELECT 1
+          FROM approval_attestations child
+          LEFT JOIN discord_connection_lifecycle lifecycle
+            ON lifecycle.factory_id = child.factory_id
+           AND lifecycle.connection_id = child.source_connection_id
+         WHERE child.source_adapter = 'discord' AND lifecycle.connection_id IS NULL
+        UNION ALL
+        SELECT 1
+          FROM provider_deliveries child
+          LEFT JOIN discord_connection_lifecycle lifecycle
+            ON lifecycle.factory_id = child.factory_id
+           AND lifecycle.connection_id = child.connection_id
+         WHERE child.provider = 'discord' AND lifecycle.connection_id IS NULL
+        UNION ALL
+        SELECT 1
+          FROM provider_identity_links child
+          LEFT JOIN discord_connection_lifecycle lifecycle
+            ON lifecycle.factory_id = child.factory_id
+           AND lifecycle.connection_id = child.connection_id
+         WHERE child.provider = 'discord' AND lifecycle.connection_id IS NULL
+        UNION ALL
+        SELECT 1
+          FROM provider_interactions child
+          LEFT JOIN discord_connection_lifecycle lifecycle
+            ON lifecycle.factory_id = child.factory_id
+           AND lifecycle.connection_id = child.connection_id
+         WHERE child.provider = 'discord' AND lifecycle.connection_id IS NULL
+      ) AS orphaned_discord_children;
+    IF violations <> 0 THEN
+        RAISE EXCEPTION 'orphaned Discord Factory paths: %', violations;
+    END IF;
 END;
 $$;
 \else

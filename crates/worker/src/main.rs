@@ -58,7 +58,10 @@ async fn main() -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("isolated PR-only worker database connection failed"))?,
     };
     mode.check_database(&pool).await?;
-    let repository = autofactum_storage::PgRunRepository::new(pool.clone());
+    let factory_id = autofactum_storage::resolve_enabled_default_factory(&pool)
+        .await
+        .context("worker Factory scope resolution failed")?;
+    let repository = autofactum_storage::PgRunRepository::new_for_factory(pool.clone(), factory_id);
     let factory_floor_base_url =
         std::env::var("FACTORY_FLOOR_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:3000".into());
     let script_runner_url =
@@ -298,7 +301,10 @@ async fn reconcile_isolated_docker(
         .connect(&database_url)
         .await
         .context("offline worker database connection failed")?;
-    let repository = autofactum_storage::PgRunRepository::new(pool);
+    let factory_id = autofactum_storage::resolve_enabled_default_factory(&pool)
+        .await
+        .context("offline worker Factory scope resolution failed")?;
+    let repository = autofactum_storage::PgRunRepository::new_for_factory(pool, factory_id);
     if describe {
         let grant = autofactum_worker::describe_docker_review_run(
             repository,

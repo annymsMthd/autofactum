@@ -448,6 +448,108 @@ async fn cross_factory_root_and_descendant_writes_are_rejected(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn discord_lifecycle_parent_mutation_is_rejected_and_serialized(pool: PgPool) {
+    let factory_id: Uuid = sqlx::query_scalar("SELECT autofactum_default_factory_id()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let identity_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO human_identities(id, display_name) VALUES($1, 'Parent Guard')")
+        .bind(identity_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO discord_connection_lifecycle(connection_id, status, factory_id)
+         VALUES('parent-guard', 'ready', $1)",
+    )
+    .bind(factory_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO provider_identity_links
+            (provider, provider_subject, human_identity_id, connection_id,
+             lifecycle_state, factory_id)
+         VALUES('discord', 'parent-guard-subject', $1, 'parent-guard',
+                'verification_required', $2)",
+    )
+    .bind(identity_id)
+    .bind(factory_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(
+        sqlx::query(
+            "DELETE FROM discord_connection_lifecycle
+             WHERE factory_id=$1 AND connection_id='parent-guard'",
+        )
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .is_err()
+    );
+    assert!(
+        sqlx::query(
+            "UPDATE discord_connection_lifecycle SET connection_id='rekeyed'
+             WHERE factory_id=$1 AND connection_id='parent-guard'",
+        )
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .is_err()
+    );
+
+    sqlx::query(
+        "INSERT INTO discord_connection_lifecycle(connection_id, status, factory_id)
+         VALUES('concurrent-parent', 'ready', $1)",
+    )
+    .bind(factory_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let concurrent_identity = Uuid::now_v7();
+    sqlx::query("INSERT INTO human_identities(id, display_name) VALUES($1, 'Concurrent Guard')")
+        .bind(concurrent_identity)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut child_transaction = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO provider_identity_links
+            (provider, provider_subject, human_identity_id, connection_id,
+             lifecycle_state, factory_id)
+         VALUES('discord', 'concurrent-parent-subject', $1, 'concurrent-parent',
+                'verification_required', $2)",
+    )
+    .bind(concurrent_identity)
+    .bind(factory_id)
+    .execute(&mut *child_transaction)
+    .await
+    .unwrap();
+
+    let delete_pool = pool.clone();
+    let delete = tokio::spawn(async move {
+        sqlx::query(
+            "DELETE FROM discord_connection_lifecycle
+             WHERE factory_id=$1 AND connection_id='concurrent-parent'",
+        )
+        .bind(factory_id)
+        .execute(&delete_pool)
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !delete.is_finished(),
+        "parent delete must wait for the child key-share lock"
+    );
+    child_transaction.commit().await.unwrap();
+    assert!(delete.await.unwrap().is_err());
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn service_schema_verification_accepts_exact_set_and_refuses_pending(pool: PgPool) {
     autofactum_storage::verify_schema(&pool).await.unwrap();
 
