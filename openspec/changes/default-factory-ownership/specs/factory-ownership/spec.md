@@ -23,7 +23,7 @@ The system SHALL classify every application table as directly Factory-owned, ind
 
 #### Scenario: Interrupted legacy connection setup is reconciled
 - **WHEN** legacy credential, allowlist, watch, or interaction rows exist without a lifecycle row, including an identifier outside the current new-connection format
-- **THEN** migration creates the missing durable registry parent in the same default Factory without rewriting the identifier or losing configuration or history
+- **THEN** migration creates the missing durable registry parent in the same default Factory without rewriting the identifier or losing configuration or history, and disconnected tombstones remain listable without credential access
 
 ### Requirement: Legacy data belongs to one deterministic default Factory
 The migration SHALL create or reuse one stable default Factory and assign every legacy Factory-owned record to it without changing existing record identifiers, references, ordering, or execution history.
@@ -77,8 +77,8 @@ The migration procedure SHALL run on a database copy, record before-and-after re
 - **WHEN** the database copy contains an ownerless, invalid orphan, duplicate-default, or ownership-inconsistent record
 - **THEN** migration or verification stops with a sanitized diagnostic and does not report readiness
 
-#### Scenario: Normal service startup cannot apply ownership migration
-- **WHEN** an API or standard worker starts against a database where the ownership migration is pending
+#### Scenario: Service startup cannot apply ownership migration
+- **WHEN** any API mode, standard worker, canary, or Docker rehearsal starts against a database where the ownership migration is pending
 - **THEN** startup refuses without changing the schema or migration version and directs the operator to the separately authorized migration path
 
 #### Scenario: Rollback rehearsal
