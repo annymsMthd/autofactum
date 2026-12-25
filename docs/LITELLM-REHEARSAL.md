@@ -211,3 +211,16 @@ image_settings or access_programs. Existing choice and message codes remain.
 Envelope is the root or unclassified fallback. Only the first rejected
 section is reported, never the unknown key, path, index or response values.
 This changes diagnostics only, not acceptance or retry behavior.
+
+### Prompt accounting — offline compatibility
+
+The c6397fa + 88bd675 isolated run stopped at prompt_details_unknown_field
+after one HTTP 200. No field name or value was retained. Offline synthetic
+Responses inputs through the cached LiteLLM converter and FastAPI encoder
+showed that cache_write_tokens=0 emits both cache_write_tokens and
+cache_creation_tokens at zero. web_search_requests and
+google_maps_grounding_requests can also be emitted individually at zero.
+The parser accepts these four prompt-only counters only as integer zero
+when present, and requires both cache aliases together. Null, positive,
+partial cache pairs, duplicates and unknown fields remain rejected.
+Synthetic reproduction does not establish which field the live run saw.

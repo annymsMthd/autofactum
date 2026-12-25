@@ -245,6 +245,15 @@ fn validate_completion(bytes: &[u8], key: &str) -> Result<String, CompletionReje
     let Object(completion): Object<Completion> =
         serde_path_to_error::deserialize(&mut decoder).map_err(classify_completion_error)?;
     decoder.end().map_err(|_| JsonSyntax)?;
+    // LiteLLM mirrors cache writes under two names. Never accept a partial pair.
+    if let Some(Object(Usage {
+        _prompt_details: Some(Object(details)),
+        ..
+    })) = &completion._usage
+        && details.cache_write_tokens.is_some() != details.cache_creation_tokens.is_some()
+    {
+        return Err(EnvelopeMetadataType);
+    }
     let [Object(choice)] = completion.choices.as_slice() else {
         return Err(ChoiceCount);
     };
@@ -442,6 +451,11 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     }
 }
 
+// Unlike an ordinary optional counter, explicit null cannot prove inactivity.
+fn present_zero<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ZeroActivity>, D::Error> {
+    ZeroActivity::deserialize(d).map(Some)
+}
+
 fn present_tool_usage<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Object<ToolUsage>>, D::Error> {
@@ -539,6 +553,22 @@ struct Usage {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PromptTokenDetails {
+    #[serde(default, deserialize_with = "present_zero")]
+    cache_write_tokens: Option<ZeroActivity>,
+    #[serde(default, deserialize_with = "present_zero")]
+    cache_creation_tokens: Option<ZeroActivity>,
+    #[serde(
+        default,
+        rename = "web_search_requests",
+        deserialize_with = "present_zero"
+    )]
+    _web_search: Option<ZeroActivity>,
+    #[serde(
+        default,
+        rename = "google_maps_grounding_requests",
+        deserialize_with = "present_zero"
+    )]
+    _maps: Option<ZeroActivity>,
     // LiteLLM emits these placeholders for text-only usage. Missing or JSON null only.
     #[serde(rename = "text_tokens")]
     _text_tokens: Option<()>,
@@ -657,6 +687,55 @@ mod tests {
     fn completion(content: &str) -> Value {
         json!({"object":"chat.completion","choices":[{"index":0,"finish_reason":"stop",
             "message":{"role":"assistant","content":content,"tool_calls":null}}]})
+    }
+
+    #[test]
+    fn litellm_prompt_accounting_requires_exact_zero_counters() {
+        let check = |details: Value| {
+            let mut body = completion("fixture");
+            body["usage"] = json!({"prompt_tokens_details":details});
+            validate_completion(&serde_json::to_vec(&body).unwrap(), KEY)
+        };
+        let cache = json!({"cache_write_tokens":0,"cache_creation_tokens":0});
+        for details in [
+            cache.clone(),
+            json!({"web_search_requests":0}),
+            json!({"google_maps_grounding_requests":0}),
+        ] {
+            assert_eq!(check(details), Ok("fixture".to_owned()));
+        }
+        for field in [
+            "cache_write_tokens",
+            "cache_creation_tokens",
+            "web_search_requests",
+            "google_maps_grounding_requests",
+        ] {
+            for value in [
+                json!(null),
+                json!(1),
+                json!(-1),
+                json!(0.0),
+                json!("0"),
+                json!(false),
+                json!([]),
+                json!({"tool_calls":[]}),
+            ] {
+                let mut bad = cache.clone();
+                bad[field] = value;
+                assert!(check(bad).is_err(), "{field}");
+            }
+        }
+        for bad in [
+            json!({"cache_write_tokens":0}),
+            json!({"cache_creation_tokens":0}),
+            json!({"unknown":0}),
+            json!({"tool_use_tokens":0}),
+            json!({"cached_tokens_details":{"image_tokens":1}}),
+        ] {
+            assert!(check(bad).is_err());
+        }
+        let duplicate=br#"{"usage":{"prompt_tokens_details":{"web_search_requests":0,"web_search_requests":0}},"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"fixture"}}]}"#;
+        assert!(validate_completion(duplicate, KEY).is_err());
     }
 
     #[test]
