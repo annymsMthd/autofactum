@@ -1,4 +1,4 @@
-use autofactum_domain::{BlueprintVersionId, RunId};
+use autofactum_domain::{BlueprintVersionId, RunId, RunStatus};
 use autofactum_storage::{NewBlueprintVersion, NewRun, PgRunRepository, StoreError};
 use serde_json::json;
 use sqlx::{PgPool, Row};
@@ -360,7 +360,83 @@ async fn operational_uniqueness_is_factory_scoped_for_disabled_fixtures(pool: Pg
         .execute(&pool)
         .await
         .unwrap();
+
+        sqlx::query(
+            "INSERT INTO automation_settings
+                (singleton, target_repository, workflow_repository, workflow_path,
+                 workflow_ref, factory_id)
+             VALUES(true, 'shared/repository', 'shared/workflow', 'factory.yaml', 'main', $1)",
+        )
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO model_provider_connections
+                (provider, base_url, selected_model, secret_sha256, factory_id)
+             VALUES('fixture', 'https://fixture.invalid', 'fixture-model', $1, $2)",
+        )
+        .bind([22_u8; 32].as_slice())
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO discord_connections
+                (id, application_id, public_key, bot_token_sha256, factory_id)
+             VALUES('shared-discord', '123', $1, $2, $3)",
+        )
+        .bind([23_u8; 32].as_slice())
+        .bind([24_u8; 32].as_slice())
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     }
+
+    sqlx::query(
+        "UPDATE automation_settings SET target_repository = 'hidden/repository'
+         WHERE factory_id = $1",
+    )
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE model_provider_connections SET base_url = 'https://hidden.invalid'
+         WHERE factory_id = $1",
+    )
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repository = PgRunRepository::new(pool.clone());
+    let settings = repository
+        .load_automation_settings()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settings.target_repository, "shared/repository");
+    let provider = repository
+        .load_model_provider_connection("fixture")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(provider.base_url, "https://fixture.invalid");
+    repository
+        .delete_model_provider_connection("fixture")
+        .await
+        .unwrap();
+    let hidden_provider_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM model_provider_connections WHERE factory_id = $1")
+            .bind(disabled_factory)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(hidden_provider_count, 1);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -465,4 +541,59 @@ async fn default_bound_repository_hides_disabled_factory_roots(pool: PgPool) {
             .await,
         Err(StoreError::Database(sqlx::Error::RowNotFound))
     ));
+
+    sqlx::query(
+        "INSERT INTO node_executions(run_id, node_id, status, factory_id)
+         VALUES($1, 'hidden-node', 'pending', $2)",
+    )
+    .bind(hidden_run)
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO run_events(run_id, sequence, kind, payload, factory_id)
+         VALUES($1, 1, 'hidden.created', '{}'::jsonb, $2)",
+    )
+    .bind(hidden_run)
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let hidden_run_id = RunId::from_uuid(hidden_run);
+    assert!(
+        repository
+            .load_node_executions(hidden_run_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repository
+            .load_events(hidden_run_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        repository
+            .transition_run(
+                hidden_run_id,
+                1,
+                RunStatus::Pending,
+                RunStatus::Running,
+                "hidden.started",
+                &json!({}),
+            )
+            .await,
+        Err(StoreError::RunNotFound(_))
+    ));
+    let hidden_status: String =
+        sqlx::query_scalar("SELECT status FROM workflow_runs WHERE id = $1")
+            .bind(hidden_run)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(hidden_status, "pending");
 }

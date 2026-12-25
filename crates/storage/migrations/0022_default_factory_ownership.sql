@@ -483,6 +483,19 @@ ALTER TABLE workflow_runs
         REFERENCES factories(id) ON DELETE RESTRICT,
     ADD CONSTRAINT af_key_34 UNIQUE (factory_id, id);
 
+-- Replace installation-global keys for records whose identity is now Factory-scoped.
+-- The composite af_key constraints above remain as the referenced candidate keys.
+ALTER TABLE automation_settings DROP CONSTRAINT automation_settings_pkey;
+ALTER TABLE github_app_connections DROP CONSTRAINT github_app_connections_pkey;
+ALTER TABLE github_app_setup_states DROP CONSTRAINT github_app_setup_states_pkey;
+ALTER TABLE github_merge_app_candidates DROP CONSTRAINT github_merge_app_candidates_pkey;
+ALTER TABLE github_merge_app_connections DROP CONSTRAINT github_merge_app_connections_pkey;
+ALTER TABLE github_merge_app_setup_states DROP CONSTRAINT github_merge_app_setup_states_pkey;
+ALTER TABLE model_provider_connections DROP CONSTRAINT model_provider_connections_pkey;
+ALTER TABLE discord_connection_destinations
+    DROP CONSTRAINT discord_connection_destinations_connection_id_fkey;
+ALTER TABLE discord_connections DROP CONSTRAINT discord_connections_pkey;
+
 ALTER TABLE approval_attestations
     ADD CONSTRAINT af_path_01 FOREIGN KEY (factory_id, run_id, node_id)
         REFERENCES human_approval_gates(factory_id, run_id, node_id) ON DELETE RESTRICT;

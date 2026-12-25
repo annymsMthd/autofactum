@@ -482,13 +482,15 @@ impl PgRunRepository {
         &self,
         gate: &NewPullRequestApprovalGate,
     ) -> Result<RunRecord, StoreError> {
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
         let inserted = sqlx::query(
             "INSERT INTO pull_request_approval_gates
                 (run_id, node_id, repository, pull_request_number, pull_request_url,
-                 expected_head_sha, required_approvals, require_status_checks, allow_draft)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (run_id, node_id) DO NOTHING
+                 expected_head_sha, required_approvals, require_status_checks, allow_draft,
+                 factory_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (factory_id, run_id, node_id) DO NOTHING
              RETURNING run_id",
         )
         .bind(gate.run_id.into_uuid())
@@ -500,6 +502,7 @@ impl PgRunRepository {
         .bind(gate.required_approvals)
         .bind(gate.require_status_checks)
         .bind(gate.allow_draft)
+        .bind(factory_id.into_uuid())
         .fetch_optional(&mut *transaction)
         .await?;
 
@@ -510,10 +513,11 @@ impl PgRunRepository {
 
         let node_transition = sqlx::query(
             "UPDATE node_executions
-             SET status = 'waiting_for_pull_request_approval', output = $3,
-                 output_schema_sha256 = $4, updated_at = now()
-             WHERE run_id = $1 AND node_id = $2 AND status = 'running'",
+             SET status = 'waiting_for_pull_request_approval', output = $4,
+                 output_schema_sha256 = $5, updated_at = now()
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3 AND status = 'running'",
         )
+        .bind(factory_id.into_uuid())
         .bind(gate.run_id.into_uuid())
         .bind(&gate.node_id)
         .bind(&gate.output)
@@ -528,8 +532,9 @@ impl PgRunRepository {
             "UPDATE workflow_runs
              SET status = 'waiting_for_pull_request_approval', revision = revision + 1,
                  updated_at = now()
-             WHERE id = $1 AND status = 'running'",
+             WHERE factory_id = $1 AND id = $2 AND status = 'running'",
         )
+        .bind(factory_id.into_uuid())
         .bind(gate.run_id.into_uuid())
         .execute(&mut *transaction)
         .await?;
@@ -537,9 +542,10 @@ impl PgRunRepository {
             return Err(StoreError::PullRequestApprovalGateConflict);
         }
 
-        let sequence = allocate_event_sequence(&mut transaction, gate.run_id).await?;
+        let sequence = allocate_event_sequence(&mut transaction, factory_id, gate.run_id).await?;
         insert_event(
             &mut transaction,
+            factory_id,
             gate.run_id,
             sequence,
             "pull_request_approval.requested",
@@ -565,11 +571,13 @@ impl PgRunRepository {
         node_id: &str,
         observation: &Value,
     ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
             "UPDATE pull_request_approval_gates
-             SET last_observation = $3, updated_at = now()
-             WHERE run_id = $1 AND node_id = $2 AND status = 'waiting'",
+             SET last_observation = $4, updated_at = now()
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3 AND status = 'waiting'",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(observation)
@@ -584,14 +592,16 @@ impl PgRunRepository {
         node_id: &str,
         observation: &Value,
     ) -> Result<RunRecord, StoreError> {
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
         let gate = sqlx::query(
             "UPDATE pull_request_approval_gates
-             SET status = 'satisfied', last_observation = $3, satisfied_at = now(),
+             SET status = 'satisfied', last_observation = $4, satisfied_at = now(),
                  updated_at = now()
-             WHERE run_id = $1 AND node_id = $2 AND status = 'waiting'
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3 AND status = 'waiting'
              RETURNING pull_request_url, expected_head_sha",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(observation)
@@ -606,10 +616,11 @@ impl PgRunRepository {
         let node = sqlx::query(
             "UPDATE node_executions
              SET status = 'succeeded', updated_at = now()
-             WHERE run_id = $1 AND node_id = $2
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3
                AND status = 'waiting_for_pull_request_approval'
              RETURNING output, output_schema_sha256, runtime_sha256",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .fetch_one(&mut *transaction)
@@ -618,8 +629,10 @@ impl PgRunRepository {
         let run_transition = sqlx::query(
             "UPDATE workflow_runs
              SET status = 'running', revision = revision + 1, updated_at = now()
-             WHERE id = $1 AND status = 'waiting_for_pull_request_approval'",
+             WHERE factory_id = $1 AND id = $2
+               AND status = 'waiting_for_pull_request_approval'",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .execute(&mut *transaction)
         .await?;
@@ -627,9 +640,10 @@ impl PgRunRepository {
             return Err(StoreError::PullRequestApprovalGateConflict);
         }
 
-        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        let sequence = allocate_event_sequence(&mut transaction, factory_id, run_id).await?;
         insert_event(
             &mut transaction,
+            factory_id,
             run_id,
             sequence,
             "pull_request_approval.satisfied",
@@ -640,9 +654,10 @@ impl PgRunRepository {
         let output: Value = node.try_get("output")?;
         let output_schema_sha256: Option<Vec<u8>> = node.try_get("output_schema_sha256")?;
         let runtime_sha256: Option<Vec<u8>> = node.try_get("runtime_sha256")?;
-        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        let sequence = allocate_event_sequence(&mut transaction, factory_id, run_id).await?;
         insert_event(
             &mut transaction,
+            factory_id,
             run_id,
             sequence,
             "node.succeeded",
@@ -1019,6 +1034,7 @@ impl PgRunRepository {
             return Err(StoreError::InvalidTransition { from, to });
         }
 
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE workflow_runs
@@ -1026,11 +1042,12 @@ impl PgRunRepository {
                  revision = revision + 1,
                  next_event_sequence = next_event_sequence + 1,
                  updated_at = now()
-             WHERE id = $2 AND revision = $3 AND status = $4
+             WHERE factory_id = $2 AND id = $3 AND revision = $4 AND status = $5
              RETURNING id, blueprint_version_id, status, input, input_sha256, revision,
                        next_event_sequence - 1 AS event_sequence",
         )
         .bind(to.as_str())
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(expected_revision)
         .bind(from.as_str())
@@ -1038,10 +1055,12 @@ impl PgRunRepository {
         .await?;
 
         let Some(updated) = updated else {
-            let actual = sqlx::query("SELECT revision FROM workflow_runs WHERE id = $1")
-                .bind(run_id.into_uuid())
-                .fetch_optional(&mut *transaction)
-                .await?;
+            let actual =
+                sqlx::query("SELECT revision FROM workflow_runs WHERE factory_id = $1 AND id = $2")
+                    .bind(factory_id.into_uuid())
+                    .bind(run_id.into_uuid())
+                    .fetch_optional(&mut *transaction)
+                    .await?;
 
             return match actual {
                 Some(row) => Err(StoreError::StaleRevision {
@@ -1055,13 +1074,14 @@ impl PgRunRepository {
         let event_sequence: i64 = updated.try_get("event_sequence")?;
         let record = decode_run(updated)?;
         sqlx::query(
-            "INSERT INTO run_events (run_id, sequence, kind, payload)
-             VALUES ($1, $2, $3, $4)",
+            "INSERT INTO run_events (run_id, sequence, kind, payload, factory_id)
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(run_id.into_uuid())
         .bind(event_sequence)
         .bind(event_kind)
         .bind(event_payload)
+        .bind(factory_id.into_uuid())
         .execute(&mut *transaction)
         .await?;
 
@@ -1074,15 +1094,19 @@ impl PgRunRepository {
         run_id: RunId,
         node_ids: &[String],
     ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
         for node_id in node_ids {
             sqlx::query(
-                "INSERT INTO node_executions (run_id, node_id)
-                 VALUES ($1, $2)
-                 ON CONFLICT (run_id, node_id) DO NOTHING",
+                "INSERT INTO node_executions (run_id, node_id, factory_id)
+                 SELECT $1, $2, $3
+                 WHERE EXISTS (SELECT 1 FROM workflow_runs
+                               WHERE factory_id = $3 AND id = $1)
+                 ON CONFLICT (factory_id, run_id, node_id) DO NOTHING",
             )
             .bind(run_id.into_uuid())
             .bind(node_id)
+            .bind(factory_id.into_uuid())
             .execute(&mut *transaction)
             .await?;
         }
@@ -1094,12 +1118,14 @@ impl PgRunRepository {
         &self,
         run_id: RunId,
     ) -> Result<Vec<NodeExecutionRecord>, StoreError> {
+        let factory_id = self.factory_id().await?;
         let rows = sqlx::query(
             "SELECT run_id, node_id, status, attempt, output, output_schema_sha256, runtime_sha256
              FROM node_executions
-             WHERE run_id = $1
+             WHERE factory_id = $1 AND run_id = $2
              ORDER BY node_id",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .fetch_all(&self.pool)
         .await?;
@@ -1130,20 +1156,23 @@ impl PgRunRepository {
         node_id: &str,
         allow_running: bool,
     ) -> Result<NodeExecutionRecord, StoreError> {
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE node_executions
              SET status = 'running', attempt = attempt + 1, updated_at = now()
-             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3 AND status = 'pending'
              RETURNING run_id, node_id, status, attempt, output, output_schema_sha256, runtime_sha256",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .fetch_optional(&mut *transaction)
         .await?;
 
         let Some(updated) = updated else {
-            let existing = load_node_in_transaction(&mut transaction, run_id, node_id).await?;
+            let existing =
+                load_node_in_transaction(&mut transaction, factory_id, run_id, node_id).await?;
             if allow_running && existing.status == NodeExecutionStatus::Running {
                 transaction.commit().await?;
                 return Ok(existing);
@@ -1155,9 +1184,10 @@ impl PgRunRepository {
         };
 
         let record = decode_node(updated)?;
-        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        let sequence = allocate_event_sequence(&mut transaction, factory_id, run_id).await?;
         insert_event(
             &mut transaction,
+            factory_id,
             run_id,
             sequence,
             "node.started",
@@ -1248,12 +1278,14 @@ impl PgRunRepository {
         node_id: &str,
         intake: &[u8; 32],
     ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
-            "INSERT INTO candidate_test_intakes (run_id, node_id, intake_sha256)
-             SELECT run_id, node_id, $3 FROM node_executions
-             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'
-             ON CONFLICT DO NOTHING",
+            "INSERT INTO candidate_test_intakes (run_id, node_id, intake_sha256, factory_id)
+             SELECT run_id, node_id, $4, factory_id FROM node_executions
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3 AND status = 'pending'
+             ON CONFLICT (factory_id, run_id, node_id) DO NOTHING",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(intake.as_slice())
@@ -1269,9 +1301,12 @@ impl PgRunRepository {
         node_id: &str,
         intake: &[u8; 32],
     ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         let stored: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT intake_sha256 FROM candidate_test_intakes WHERE run_id = $1 AND node_id = $2",
+            "SELECT intake_sha256 FROM candidate_test_intakes
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .fetch_optional(&self.pool)
@@ -1287,9 +1322,12 @@ impl PgRunRepository {
         run_id: RunId,
         node_id: &str,
     ) -> Result<Option<Value>, StoreError> {
+        let factory_id = self.factory_id().await?;
         Ok(sqlx::query_scalar(
-            "SELECT receipt FROM candidate_test_receipts WHERE run_id = $1 AND node_id = $2",
+            "SELECT receipt FROM candidate_test_receipts
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .fetch_optional(&self.pool)
@@ -1307,14 +1345,16 @@ impl PgRunRepository {
         candidate_receipt: Option<&Value>,
         publication: Option<&CandidateEvidencePublication>,
     ) -> Result<NodeExecutionRecord, StoreError> {
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE node_executions
-             SET status = 'succeeded', output = $3, output_schema_sha256 = $4,
-                 runtime_sha256 = $5, updated_at = now()
-             WHERE run_id = $1 AND node_id = $2 AND status = 'running'
+             SET status = 'succeeded', output = $4, output_schema_sha256 = $5,
+                 runtime_sha256 = $6, updated_at = now()
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3 AND status = 'running'
              RETURNING run_id, node_id, status, attempt, output, output_schema_sha256, runtime_sha256",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(output)
@@ -1324,7 +1364,8 @@ impl PgRunRepository {
         .await?;
 
         let Some(updated) = updated else {
-            let existing = load_node_in_transaction(&mut transaction, run_id, node_id).await?;
+            let existing =
+                load_node_in_transaction(&mut transaction, factory_id, run_id, node_id).await?;
             if candidate_receipt.is_none()
                 && publication.is_none()
                 && existing.status == NodeExecutionStatus::Succeeded
@@ -1339,10 +1380,11 @@ impl PgRunRepository {
         };
 
         if let Some(receipt) = candidate_receipt {
-            sqlx::query("INSERT INTO candidate_test_receipts (run_id, node_id, receipt) VALUES ($1, $2, $3)")
+            sqlx::query("INSERT INTO candidate_test_receipts (run_id, node_id, receipt, factory_id) VALUES ($1, $2, $3, $4)")
                 .bind(run_id.into_uuid())
                 .bind(node_id)
                 .bind(receipt)
+                .bind(factory_id.into_uuid())
                 .execute(&mut *transaction)
                 .await?;
         }
@@ -1350,8 +1392,8 @@ impl PgRunRepository {
         if let Some(publication) = publication {
             sqlx::query(
                 "INSERT INTO candidate_evidence_publications
-                 (run_id, node_id, repository, pull_request_number, head_sha, action_sha256, record_sha256)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                 (run_id, node_id, repository, pull_request_number, head_sha, action_sha256, record_sha256, factory_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             )
             .bind(run_id.into_uuid())
             .bind(node_id)
@@ -1360,14 +1402,16 @@ impl PgRunRepository {
             .bind(&publication.head_sha)
             .bind(publication.action_sha256.as_slice())
             .bind(publication.record_sha256.as_slice())
+            .bind(factory_id.into_uuid())
             .execute(&mut *transaction)
             .await?;
         }
 
         let record = decode_node(updated)?;
-        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        let sequence = allocate_event_sequence(&mut transaction, factory_id, run_id).await?;
         insert_event(
             &mut transaction,
+            factory_id,
             run_id,
             sequence,
             "node.succeeded",
@@ -1389,25 +1433,30 @@ impl PgRunRepository {
         node_id: &str,
         error: &str,
     ) -> Result<RunRecord, StoreError> {
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
             "UPDATE node_executions SET status = 'failed', updated_at = now()
-             WHERE run_id = $1 AND node_id = $2 AND status IN ('pending', 'running')",
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3
+               AND status IN ('pending', 'running')",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .execute(&mut *transaction)
         .await?;
         sqlx::query(
             "UPDATE workflow_runs SET status = 'failed', revision = revision + 1, updated_at = now()
-             WHERE id = $1 AND status IN ('pending', 'running')",
+             WHERE factory_id = $1 AND id = $2 AND status IN ('pending', 'running')",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .execute(&mut *transaction)
         .await?;
-        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        let sequence = allocate_event_sequence(&mut transaction, factory_id, run_id).await?;
         insert_event(
             &mut transaction,
+            factory_id,
             run_id,
             sequence,
             "node.failed",
@@ -1425,13 +1474,15 @@ impl PgRunRepository {
         policy: &str,
         action_sha256: &[u8; 32],
     ) -> Result<RunRecord, StoreError> {
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
 
         sqlx::query(
             "UPDATE node_executions
              SET status = 'awaiting_approval', updated_at = now()
-             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'",
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3 AND status = 'pending'",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .execute(&mut *transaction)
@@ -1440,28 +1491,31 @@ impl PgRunRepository {
         sqlx::query(
             "UPDATE workflow_runs
              SET status = 'awaiting_approval', revision = revision + 1, updated_at = now()
-             WHERE id = $1 AND status = 'running'",
+             WHERE factory_id = $1 AND id = $2 AND status = 'running'",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .execute(&mut *transaction)
         .await?;
 
         sqlx::query(
             "INSERT INTO approval_requests
-                (id, run_id, node_id, policy, action_sha256, expires_at)
-             VALUES ($1, $2, $3, $4, $5, now() + interval '24 hours')",
+                (id, run_id, node_id, policy, action_sha256, expires_at, factory_id)
+             VALUES ($1, $2, $3, $4, $5, now() + interval '24 hours', $6)",
         )
         .bind(Uuid::now_v7())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(policy)
         .bind(action_sha256.as_slice())
+        .bind(factory_id.into_uuid())
         .execute(&mut *transaction)
         .await?;
 
-        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        let sequence = allocate_event_sequence(&mut transaction, factory_id, run_id).await?;
         insert_event(
             &mut transaction,
+            factory_id,
             run_id,
             sequence,
             "approval.requested",
@@ -1485,15 +1539,19 @@ impl PgRunRepository {
         node_id: &str,
         policy: &str,
     ) -> Result<[u8; 32], StoreError> {
+        let factory_id = self.factory_id().await?;
         let digest: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT a.action_sha256 FROM approval_requests a
-             JOIN node_executions n USING (run_id, node_id)
-             JOIN workflow_runs r ON r.id = a.run_id
-             WHERE a.run_id = $1 AND a.node_id = $2 AND a.policy = $3
+             JOIN node_executions n
+               ON (n.factory_id, n.run_id, n.node_id) = (a.factory_id, a.run_id, a.node_id)
+             JOIN workflow_runs r
+               ON (r.factory_id, r.id) = (a.factory_id, a.run_id)
+             WHERE a.factory_id = $1 AND a.run_id = $2 AND a.node_id = $3 AND a.policy = $4
                AND a.status = 'approved' AND a.decided_at <= a.expires_at
                AND length(trim(a.decided_by)) > 0
                AND n.status = 'running' AND r.status = 'running'",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(policy)
@@ -1511,15 +1569,19 @@ impl PgRunRepository {
         node: &str,
         digest: &[u8; 32],
     ) -> Result<Option<Uuid>, StoreError> {
+        let factory_id = self.factory_id().await?;
         Ok(sqlx::query_scalar(
             "SELECT a.id FROM approval_requests a
-             JOIN node_executions n USING (run_id, node_id)
-             JOIN workflow_runs r ON r.id = a.run_id
-             WHERE a.run_id = $1 AND a.node_id = $2 AND a.action_sha256 = $3
+             JOIN node_executions n
+               ON (n.factory_id, n.run_id, n.node_id) = (a.factory_id, a.run_id, a.node_id)
+             JOIN workflow_runs r
+               ON (r.factory_id, r.id) = (a.factory_id, a.run_id)
+             WHERE a.factory_id = $1 AND a.run_id = $2 AND a.node_id = $3 AND a.action_sha256 = $4
                AND a.policy = 'manual' AND a.status = 'pending'
                AND a.expires_at > clock_timestamp()
                AND r.status = 'awaiting_approval' AND n.status = 'awaiting_approval'",
         )
+        .bind(factory_id.into_uuid())
         .bind(run.into_uuid())
         .bind(node)
         .bind(digest.as_slice())
@@ -1564,21 +1626,25 @@ impl PgRunRepository {
         decided_by: &str,
         request: Option<Uuid>,
     ) -> Result<RunRecord, StoreError> {
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
 
         let approval = sqlx::query(
             "UPDATE approval_requests
-             SET status = 'approved', decided_at = now(), decided_by = $4
-             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'
-               AND action_sha256 = $3
-               AND ($5::uuid IS NULL OR (
-                   id = $5 AND policy = 'manual' AND expires_at > clock_timestamp()
+             SET status = 'approved', decided_at = now(), decided_by = $5
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3 AND status = 'pending'
+               AND action_sha256 = $4
+               AND ($6::uuid IS NULL OR (
+                   id = $6 AND policy = 'manual' AND expires_at > clock_timestamp()
                    AND EXISTS (SELECT 1 FROM node_executions
-                               WHERE run_id = $1 AND node_id = $2 AND status = 'awaiting_approval')
+                               WHERE factory_id = $1 AND run_id = $2 AND node_id = $3
+                                 AND status = 'awaiting_approval')
                    AND EXISTS (SELECT 1 FROM workflow_runs
-                               WHERE id = $1 AND status = 'awaiting_approval')))
+                               WHERE factory_id = $1 AND id = $2
+                                 AND status = 'awaiting_approval')))
              RETURNING id",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(expected_action_sha256.as_slice())
@@ -1593,8 +1659,10 @@ impl PgRunRepository {
         sqlx::query(
             "UPDATE node_executions
              SET status = 'running', attempt = attempt + 1, updated_at = now()
-             WHERE run_id = $1 AND node_id = $2 AND status = 'awaiting_approval'",
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3
+               AND status = 'awaiting_approval'",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .execute(&mut *transaction)
@@ -1603,15 +1671,17 @@ impl PgRunRepository {
         sqlx::query(
             "UPDATE workflow_runs
              SET status = 'running', revision = revision + 1, updated_at = now()
-             WHERE id = $1 AND status = 'awaiting_approval'",
+             WHERE factory_id = $1 AND id = $2 AND status = 'awaiting_approval'",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .execute(&mut *transaction)
         .await?;
 
-        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        let sequence = allocate_event_sequence(&mut transaction, factory_id, run_id).await?;
         insert_event(
             &mut transaction,
+            factory_id,
             run_id,
             sequence,
             "approval.approved",
@@ -1619,9 +1689,11 @@ impl PgRunRepository {
         )
         .await?;
 
-        let started_sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        let started_sequence =
+            allocate_event_sequence(&mut transaction, factory_id, run_id).await?;
         insert_event(
             &mut transaction,
+            factory_id,
             run_id,
             started_sequence,
             "node.started",
@@ -1652,21 +1724,25 @@ impl PgRunRepository {
         decided_by: &str,
         request: Option<Uuid>,
     ) -> Result<RunRecord, StoreError> {
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
 
         let approval = sqlx::query(
             "UPDATE approval_requests
-             SET status = 'rejected', decided_at = now(), decided_by = $4
-             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'
-               AND action_sha256 = $3
-               AND ($5::uuid IS NULL OR (
-                   id = $5 AND policy = 'manual' AND expires_at > clock_timestamp()
+             SET status = 'rejected', decided_at = now(), decided_by = $5
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3 AND status = 'pending'
+               AND action_sha256 = $4
+               AND ($6::uuid IS NULL OR (
+                   id = $6 AND policy = 'manual' AND expires_at > clock_timestamp()
                    AND EXISTS (SELECT 1 FROM node_executions
-                               WHERE run_id = $1 AND node_id = $2 AND status = 'awaiting_approval')
+                               WHERE factory_id = $1 AND run_id = $2 AND node_id = $3
+                                 AND status = 'awaiting_approval')
                    AND EXISTS (SELECT 1 FROM workflow_runs
-                               WHERE id = $1 AND status = 'awaiting_approval')))
+                               WHERE factory_id = $1 AND id = $2
+                                 AND status = 'awaiting_approval')))
              RETURNING id",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(expected_action_sha256.as_slice())
@@ -1681,8 +1757,10 @@ impl PgRunRepository {
         sqlx::query(
             "UPDATE node_executions
              SET status = 'failed', updated_at = now()
-             WHERE run_id = $1 AND node_id = $2 AND status = 'awaiting_approval'",
+             WHERE factory_id = $1 AND run_id = $2 AND node_id = $3
+               AND status = 'awaiting_approval'",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .bind(node_id)
         .execute(&mut *transaction)
@@ -1691,15 +1769,17 @@ impl PgRunRepository {
         sqlx::query(
             "UPDATE workflow_runs
              SET status = 'failed', revision = revision + 1, updated_at = now()
-             WHERE id = $1 AND status = 'awaiting_approval'",
+             WHERE factory_id = $1 AND id = $2 AND status = 'awaiting_approval'",
         )
+        .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
         .execute(&mut *transaction)
         .await?;
 
-        let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
+        let sequence = allocate_event_sequence(&mut transaction, factory_id, run_id).await?;
         insert_event(
             &mut transaction,
+            factory_id,
             run_id,
             sequence,
             "approval.rejected",
@@ -2004,13 +2084,14 @@ impl PgRunRepository {
         &self,
         settings: &AutomationSettingsRecord,
     ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
             "INSERT INTO automation_settings
                 (singleton, target_repository, workflow_repository, workflow_path, workflow_ref,
                  approval_connection_id, approval_guild_id, approval_channel_id,
-                 approval_thread_id)
-             VALUES (true, $1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (singleton) DO UPDATE SET
+                 approval_thread_id, factory_id)
+             VALUES (true, $1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (factory_id, singleton) DO UPDATE SET
                 target_repository = EXCLUDED.target_repository,
                 workflow_repository = EXCLUDED.workflow_repository,
                 workflow_path = EXCLUDED.workflow_path,
@@ -2049,6 +2130,7 @@ impl PgRunRepository {
                 .as_ref()
                 .and_then(|scope| scope.thread_id.as_deref()),
         )
+        .bind(factory_id.into_uuid())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2057,12 +2139,14 @@ impl PgRunRepository {
     pub async fn load_automation_settings(
         &self,
     ) -> Result<Option<AutomationSettingsRecord>, StoreError> {
+        let factory_id = self.factory_id().await?;
         let row = sqlx::query(
             "SELECT target_repository, workflow_repository, workflow_path, workflow_ref,
                     approval_connection_id, approval_guild_id, approval_channel_id,
                     approval_thread_id
-             FROM automation_settings WHERE singleton = true",
+             FROM automation_settings WHERE factory_id = $1 AND singleton = true",
         )
+        .bind(factory_id.into_uuid())
         .fetch_optional(&self.pool)
         .await?;
         row.map(|row| {
@@ -2092,20 +2176,24 @@ impl PgRunRepository {
         &self,
         scope: &DiscordApprovalScopeRecord,
     ) -> Result<bool, StoreError> {
+        let factory_id = self.factory_id().await?;
         let thread_id = scope.thread_id.as_deref().unwrap_or("");
         let ready: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1
                 FROM discord_connection_lifecycle lifecycle
                 JOIN discord_connection_destinations destination
-                  ON destination.connection_id = lifecycle.connection_id
-                WHERE lifecycle.connection_id = $1
+                  ON (destination.factory_id, destination.connection_id) =
+                     (lifecycle.factory_id, lifecycle.connection_id)
+                WHERE lifecycle.factory_id = $1
+                  AND lifecycle.connection_id = $2
                   AND lifecycle.status = 'ready'
-                  AND destination.guild_id = $2
-                  AND destination.channel_id = $3
-                  AND destination.thread_id = $4
+                  AND destination.guild_id = $3
+                  AND destination.channel_id = $4
+                  AND destination.thread_id = $5
             )",
         )
+        .bind(factory_id.into_uuid())
         .bind(&scope.connection)
         .bind(&scope.guild_id)
         .bind(&scope.channel_id)
@@ -2122,11 +2210,12 @@ impl PgRunRepository {
         selected_model: &str,
         secret_sha256: &[u8; 32],
     ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
             "INSERT INTO model_provider_connections
-                (provider, base_url, selected_model, secret_sha256)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (provider) DO UPDATE SET
+                (provider, base_url, selected_model, secret_sha256, factory_id)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (factory_id, provider) DO UPDATE SET
                 base_url = EXCLUDED.base_url,
                 selected_model = EXCLUDED.selected_model,
                 secret_sha256 = EXCLUDED.secret_sha256,
@@ -2136,6 +2225,7 @@ impl PgRunRepository {
         .bind(base_url)
         .bind(selected_model)
         .bind(secret_sha256.as_slice())
+        .bind(factory_id.into_uuid())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2145,10 +2235,12 @@ impl PgRunRepository {
         &self,
         provider: &str,
     ) -> Result<Option<ModelProviderConnectionRecord>, StoreError> {
+        let factory_id = self.factory_id().await?;
         let row = sqlx::query(
             "SELECT provider, base_url, selected_model, secret_sha256
-             FROM model_provider_connections WHERE provider = $1",
+             FROM model_provider_connections WHERE factory_id = $1 AND provider = $2",
         )
+        .bind(factory_id.into_uuid())
         .bind(provider)
         .fetch_optional(&self.pool)
         .await?;
@@ -2165,10 +2257,14 @@ impl PgRunRepository {
     }
 
     pub async fn delete_model_provider_connection(&self, provider: &str) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM model_provider_connections WHERE provider = $1")
-            .bind(provider)
-            .execute(&self.pool)
-            .await?;
+        let factory_id = self.factory_id().await?;
+        sqlx::query(
+            "DELETE FROM model_provider_connections WHERE factory_id = $1 AND provider = $2",
+        )
+        .bind(factory_id.into_uuid())
+        .bind(provider)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }
@@ -2236,14 +2332,16 @@ pub async fn connect_and_migrate(database_url: &str) -> Result<PgPool, sqlx::Err
 
 async fn load_node_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
+    factory_id: FactoryId,
     run_id: RunId,
     node_id: &str,
 ) -> Result<NodeExecutionRecord, StoreError> {
     let row = sqlx::query(
         "SELECT run_id, node_id, status, attempt, output, output_schema_sha256, runtime_sha256
          FROM node_executions
-         WHERE run_id = $1 AND node_id = $2",
+         WHERE factory_id = $1 AND run_id = $2 AND node_id = $3",
     )
+    .bind(factory_id.into_uuid())
     .bind(run_id.into_uuid())
     .bind(node_id)
     .fetch_optional(&mut **transaction)
@@ -2257,14 +2355,16 @@ async fn load_node_in_transaction(
 
 async fn allocate_event_sequence(
     transaction: &mut Transaction<'_, Postgres>,
+    factory_id: FactoryId,
     run_id: RunId,
 ) -> Result<i64, StoreError> {
     let row = sqlx::query(
         "UPDATE workflow_runs
          SET next_event_sequence = next_event_sequence + 1
-         WHERE id = $1
+         WHERE factory_id = $1 AND id = $2
          RETURNING next_event_sequence - 1 AS sequence",
     )
+    .bind(factory_id.into_uuid())
     .bind(run_id.into_uuid())
     .fetch_optional(&mut **transaction)
     .await?
@@ -2275,19 +2375,21 @@ async fn allocate_event_sequence(
 
 async fn insert_event(
     transaction: &mut Transaction<'_, Postgres>,
+    factory_id: FactoryId,
     run_id: RunId,
     sequence: i64,
     kind: &str,
     payload: &Value,
 ) -> Result<(), StoreError> {
     sqlx::query(
-        "INSERT INTO run_events (run_id, sequence, kind, payload)
-         VALUES ($1, $2, $3, $4)",
+        "INSERT INTO run_events (run_id, sequence, kind, payload, factory_id)
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(run_id.into_uuid())
     .bind(sequence)
     .bind(kind)
     .bind(payload)
+    .bind(factory_id.into_uuid())
     .execute(&mut **transaction)
     .await?;
     Ok(())
