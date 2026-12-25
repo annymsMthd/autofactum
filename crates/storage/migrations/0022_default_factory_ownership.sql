@@ -329,6 +329,14 @@ UPDATE workflow_runs
 SET factory_id = autofactum_default_factory_id()
 WHERE factory_id IS NULL;
 
+-- Accepted staged Discord columns must retain the same old-writer default as
+-- columns created by this migration. Values are validated below before any
+-- registry normalization can hide a foreign owner.
+ALTER TABLE discord_connection_lifecycle
+    ALTER COLUMN factory_id SET DEFAULT autofactum_default_factory_id();
+ALTER TABLE discord_connections
+    ALTER COLUMN factory_id SET DEFAULT autofactum_default_factory_id();
+
 -- A copied database can expose a partially staged ownership column from an
 -- interrupted/manual rehearsal. Never normalize two owners for one durable
 -- Discord connection: stop before the registry upsert can hide the conflict.
@@ -361,6 +369,7 @@ BEGIN
             FROM connection_sources
            GROUP BY connection_id
           HAVING count(DISTINCT factory_id) <> 1
+              OR bool_or(factory_id IS DISTINCT FROM autofactum_default_factory_id())
       ) conflicts;
 
     IF conflicting_connections <> 0 THEN

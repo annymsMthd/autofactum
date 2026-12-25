@@ -1676,9 +1676,9 @@ spec:
         sqlx::query(
             "INSERT INTO discord_reaction_watches
                 (id,connection_id,guild_id,channel_id,thread_id,provider_message_id,
-                 status,gate_run_id,gate_node_id,delivery_id,created_at,factory_id)
+                 status,gate_run_id,gate_node_id,delivery_id,created_at,updated_at,factory_id)
              VALUES($1,'legacy:bot','456','789','','900','active',$2,'approve',$3,
-                    now()-interval '1 day',$4)",
+                    now()-interval '1 day',now()-interval '1 day',$4)",
         )
         .bind(quarantined_watch)
         .bind(quarantined_run.into_uuid())
@@ -1698,15 +1698,6 @@ spec:
         .await
         .unwrap();
 
-        let healthy_message: String = sqlx::query_scalar(
-            "SELECT provider_message_id FROM provider_deliveries
-             WHERE factory_id=$1 AND id=$2",
-        )
-        .bind(factory_id)
-        .bind(healthy_delivery)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
         let quarantined_interaction = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO provider_interactions
@@ -1722,21 +1713,20 @@ spec:
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO provider_interactions
-                (id,provider,connection_id,provider_interaction_id,provider_message_id,
-                 guild_id,channel_id,thread_id,provider_subject,kind,emoji,
-                 human_identity_id,trusted,factory_id)
-             VALUES($1,'discord','production','healthy-reaction',$2,'456','789',NULL,
-                    '123','reaction','✅',$3,true,$4)",
+        assert_eq!(
+            reactions.poll_once().await.unwrap(),
+            ReactionPollOutcome::Advanced
+        );
+        let quarantined_watch_untouched: bool = sqlx::query_scalar(
+            "SELECT last_outcome IS NULL AND updated_at < now() - interval '12 hours'
+             FROM discord_reaction_watches WHERE factory_id=$1 AND id=$2",
         )
-        .bind(Uuid::now_v7())
-        .bind(&healthy_message)
-        .bind(human)
         .bind(factory_id)
-        .execute(&pool)
+        .bind(quarantined_watch)
+        .fetch_one(&pool)
         .await
         .unwrap();
+        assert!(quarantined_watch_untouched);
 
         assert!(worker.consume_one_decision().await.unwrap());
         let states: Vec<(Uuid, String, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(

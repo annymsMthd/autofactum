@@ -296,6 +296,52 @@ async fn conflicting_connection_owners_abort_ownership_migration_atomically(pool
 }
 
 #[sqlx::test(migrations = false)]
+async fn staged_foreign_connection_owner_and_missing_defaults_abort_atomically(pool: PgPool) {
+    pre_ownership_migrator().run(&pool).await.unwrap();
+    let foreign_owner = Uuid::now_v7();
+    sqlx::query("ALTER TABLE discord_connection_lifecycle ADD COLUMN factory_id uuid")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE discord_connections ADD COLUMN factory_id uuid")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO discord_connection_lifecycle(connection_id,status,factory_id)
+         VALUES('staged-foreign-owner','disconnected',$1)",
+    )
+    .bind(foreign_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let error = ALL_MIGRATIONS.run(&pool).await.unwrap_err().to_string();
+    assert!(error.contains("Discord connection ownership is inconsistent"));
+    assert_version_not_advanced(&pool).await;
+    let defaults: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT column_default
+           FROM information_schema.columns
+          WHERE table_schema='public'
+            AND table_name IN ('discord_connection_lifecycle','discord_connections')
+            AND column_name='factory_id'
+          ORDER BY table_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(defaults, vec![None, None]);
+    let owner: Uuid = sqlx::query_scalar(
+        "SELECT factory_id FROM discord_connection_lifecycle
+         WHERE connection_id='staged-foreign-owner'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(owner, foreign_owner);
+}
+
+#[sqlx::test(migrations = false)]
 async fn inconsistent_parent_path_aborts_ownership_migration_atomically(pool: PgPool) {
     pre_ownership_migrator().run(&pool).await.unwrap();
     sqlx::query("ALTER TABLE node_executions DROP CONSTRAINT node_executions_run_id_fkey")
@@ -324,7 +370,7 @@ async fn inconsistent_parent_path_aborts_ownership_migration_atomically(pool: Pg
 }
 
 #[sqlx::test(migrations = false)]
-async fn legacy_bot_connections_are_quarantined_without_losing_history(pool: PgPool) {
+async fn credential_backed_legacy_bot_is_invalid_and_quarantined(pool: PgPool) {
     pre_ownership_migrator().run(&pool).await.unwrap();
     sqlx::query(
         "INSERT INTO discord_connections(id,application_id,public_key,bot_token_sha256)
@@ -332,16 +378,6 @@ async fn legacy_bot_connections_are_quarantined_without_losing_history(pool: PgP
     )
     .bind([9_u8; 32].as_slice())
     .bind([10_u8; 32].as_slice())
-    .execute(&pool)
-    .await
-    .unwrap();
-    let watch_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO discord_reaction_watches
-            (id,connection_id,guild_id,channel_id,provider_message_id,status)
-         VALUES($1,'legacy:history','456','789','1001','active')",
-    )
-    .bind(watch_id)
     .execute(&pool)
     .await
     .unwrap();
@@ -359,9 +395,27 @@ async fn legacy_bot_connections_are_quarantined_without_losing_history(pool: PgP
         credential,
         ("invalid".into(), Some("legacy_identifier_format".into()))
     );
+}
+
+#[sqlx::test(migrations = false)]
+async fn history_only_legacy_bot_is_disconnected_quarantined_and_retained(pool: PgPool) {
+    pre_ownership_migrator().run(&pool).await.unwrap();
+    let watch_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO discord_reaction_watches
+            (id,connection_id,guild_id,channel_id,provider_message_id,status)
+         VALUES($1,'legacy:bot','456','789','1001','active')",
+    )
+    .bind(watch_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    ALL_MIGRATIONS.run(&pool).await.unwrap();
+
     let history: (String, Option<String>) = sqlx::query_as(
         "SELECT status,quarantine_reason FROM discord_connection_lifecycle
-         WHERE connection_id='legacy:history'",
+         WHERE connection_id='legacy:bot'",
     )
     .fetch_one(&pool)
     .await
