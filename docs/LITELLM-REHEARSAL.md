@@ -240,3 +240,15 @@ extensions still return prompt_details_unknown_field. No field value,
 raw path, arbitrary key or body is logged. All nine fields remain rejected.
 The PostgreSQL fixture checks the stored reason and redaction with a
 synthetic nested cached_tokens_details object.
+
+### Cache lifetime accounting after 25e3855
+
+The isolated trial identified cache_creation_token_details as the first
+rejected prompt field, not its value. Offline converter checks with
+ttl_30m_tokens and ttl_12h_tokens at zero produced an object containing
+ephemeral_30m_input_tokens and ephemeral_12h_input_tokens. Both are
+required integer zero when the object is present. The proxy dump omits
+ephemeral_5m_input_tokens and ephemeral_1h_input_tokens; FastAPI can keep
+them as null. Only those null placeholders are permitted. Cache aliases
+remain paired and zero when present. Malformed objects still report the
+fixed rejection code. This is offline evidence only.

@@ -330,6 +330,13 @@ fn classify_completion_error(
     let duplicate = detail.starts_with("duplicate field `");
     let finish_null = detail.starts_with("invalid type: null,");
     let mut path = error.path().iter();
+    // Keep the same fixed diagnostic for malformed or extended cache details.
+    if matches!(error.path().iter().take(3).collect::<Vec<_>>().as_slice(),
+        [Map { key: a }, Map { key: b }, Map { key: c }]
+        if a == "usage" && b == "prompt_tokens_details" && c == "cache_creation_token_details")
+    {
+        return PromptCacheCreationTokenDetails;
+    }
     if unknown {
         // Isolate the unknown leaf. Match only fixed schema names; never
         // format a peer-controlled key, index, or path into a diagnostic.
@@ -349,7 +356,6 @@ fn classify_completion_error(
             ["usage", "prompt_tokens_details"] => match path.next() {
                 // Diagnostic only: these fields remain forbidden. Never echo arbitrary keys.
                 Some(Map { key }) => match key.as_str() {
-                    "cache_creation_token_details" => PromptCacheCreationTokenDetails,
                     "character_count" => PromptCharacterCount,
                     "query_count" => PromptQueryCount,
                     "video_length_seconds" => PromptVideoLengthSeconds,
@@ -585,7 +591,33 @@ struct Usage {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CacheLifetimes {
+    #[serde(rename = "ephemeral_30m_input_tokens")]
+    _short: ZeroActivity,
+    #[serde(rename = "ephemeral_12h_input_tokens")]
+    _long: ZeroActivity,
+    // FastAPI may retain null placeholders that the proxy dump omits.
+    #[serde(rename = "ephemeral_5m_input_tokens")]
+    _five_minutes: Option<()>,
+    #[serde(rename = "ephemeral_1h_input_tokens")]
+    _one_hour: Option<()>,
+}
+
+fn present_lifetimes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Object<CacheLifetimes>>, D::Error> {
+    Object::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PromptTokenDetails {
+    #[serde(
+        default,
+        rename = "cache_creation_token_details",
+        deserialize_with = "present_lifetimes"
+    )]
+    _lifetimes: Option<Object<CacheLifetimes>>,
     #[serde(default, deserialize_with = "present_zero")]
     cache_write_tokens: Option<ZeroActivity>,
     #[serde(default, deserialize_with = "present_zero")]
@@ -720,6 +752,79 @@ mod tests {
     fn completion(content: &str) -> Value {
         json!({"object":"chat.completion","choices":[{"index":0,"finish_reason":"stop",
             "message":{"role":"assistant","content":content,"tool_calls":null}}]})
+    }
+
+    #[test]
+    fn litellm_cache_lifetimes_require_complete_inactive_object() {
+        let check = |details: Value| {
+            let mut body = completion("fixture");
+            body["usage"] = json!({"prompt_tokens_details":details});
+            validate_completion(&serde_json::to_vec(&body).unwrap(), KEY)
+        };
+        let pair = json!({"ephemeral_30m_input_tokens":0,"ephemeral_12h_input_tokens":0});
+        let mut full = pair.clone();
+        full["ephemeral_5m_input_tokens"] = Value::Null;
+        full["ephemeral_1h_input_tokens"] = Value::Null;
+        for valid in [pair.clone(), full] {
+            let mut details = json!({"cached_tokens":3,"cache_creation_token_details":valid});
+            assert_eq!(check(details.clone()), Ok("fixture".into()));
+            details["cache_write_tokens"] = json!(0);
+            assert!(check(details.clone()).is_err());
+            details["cache_creation_tokens"] = json!(0);
+            assert_eq!(check(details), Ok("fixture".into()));
+        }
+        let reject = |bad: Value| {
+            assert_eq!(
+                check(json!({"cache_creation_token_details":bad})),
+                Err(CompletionRejection::PromptCacheCreationTokenDetails)
+            )
+        };
+        for bad in [
+            Value::Null,
+            json!({}),
+            json!([0, 0]),
+            json!("0"),
+            json!({"ephemeral_30m_input_tokens":0}),
+            json!({"ephemeral_12h_input_tokens":0}),
+        ] {
+            reject(bad);
+        }
+        for key in [
+            "ephemeral_30m_input_tokens",
+            "ephemeral_12h_input_tokens",
+            "ephemeral_5m_input_tokens",
+            "ephemeral_1h_input_tokens",
+            "private peer field",
+        ] {
+            for value in [
+                json!(1),
+                json!(-1),
+                json!(0.0),
+                json!("0"),
+                json!(false),
+                json!({"tool_calls":KEY}),
+                json!([]),
+                if matches!(
+                    key,
+                    "ephemeral_30m_input_tokens" | "ephemeral_12h_input_tokens"
+                ) {
+                    Value::Null
+                } else {
+                    json!(0)
+                },
+            ] {
+                let mut bad = pair.clone();
+                bad[key] = value;
+                reject(bad);
+            }
+        }
+        let mut body = completion("fixture");
+        body["usage"] = json!({"prompt_tokens_details":{"cache_creation_token_details":pair}});
+        let duplicate = body.to_string().replace(
+            r#""ephemeral_30m_input_tokens":0"#,
+            r#""ephemeral_30m_input_tokens":0,"ephemeral_30m_input_tokens":0"#,
+        );
+        assert!(validate_completion(duplicate.as_bytes(), KEY).is_err());
     }
 
     #[test]
