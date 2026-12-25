@@ -41,6 +41,46 @@ AS $$
      WHERE is_default AND enabled
 $$;
 
+-- Immutable history is backfilled only after proving the expected trigger
+-- definitions and enabled state. The table locks keep this narrow exception
+-- inside the migration transaction; approval deletes remain guarded by their
+-- separate trigger throughout.
+LOCK TABLE approval_attestations, production_line_versions IN ACCESS EXCLUSIVE MODE;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_trigger
+         WHERE tgrelid = 'approval_attestations'::regclass
+           AND tgname = 'approval_attestations_immutable_update'
+           AND tgenabled = 'O'
+           AND pg_get_triggerdef(oid) LIKE 'CREATE TRIGGER approval_attestations_immutable_update BEFORE UPDATE%'
+    ) OR NOT EXISTS (
+        SELECT 1
+          FROM pg_trigger
+         WHERE tgrelid = 'approval_attestations'::regclass
+           AND tgname = 'approval_attestations_immutable_delete'
+           AND tgenabled = 'O'
+           AND pg_get_triggerdef(oid) LIKE 'CREATE TRIGGER approval_attestations_immutable_delete BEFORE DELETE%'
+    ) OR NOT EXISTS (
+        SELECT 1
+          FROM pg_trigger
+         WHERE tgrelid = 'production_line_versions'::regclass
+           AND tgname = 'production_line_versions_immutable'
+           AND tgenabled = 'O'
+           AND pg_get_triggerdef(oid) LIKE 'CREATE TRIGGER production_line_versions_immutable BEFORE DELETE OR UPDATE%'
+    ) THEN
+        RAISE EXCEPTION 'immutable history trigger state is inconsistent';
+    END IF;
+END;
+$$;
+
+ALTER TABLE approval_attestations
+    DISABLE TRIGGER approval_attestations_immutable_update;
+ALTER TABLE production_line_versions
+    DISABLE TRIGGER production_line_versions_immutable;
+
 ALTER TABLE approval_attestations
     ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
 
@@ -282,6 +322,31 @@ WHERE factory_id IS NULL;
 UPDATE workflow_runs
 SET factory_id = autofactum_default_factory_id()
 WHERE factory_id IS NULL;
+
+ALTER TABLE approval_attestations
+    ENABLE TRIGGER approval_attestations_immutable_update;
+ALTER TABLE production_line_versions
+    ENABLE TRIGGER production_line_versions_immutable;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+         WHERE tgrelid = 'approval_attestations'::regclass
+           AND tgname = 'approval_attestations_immutable_update' AND tgenabled = 'O'
+    ) OR NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+         WHERE tgrelid = 'approval_attestations'::regclass
+           AND tgname = 'approval_attestations_immutable_delete' AND tgenabled = 'O'
+    ) OR NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+         WHERE tgrelid = 'production_line_versions'::regclass
+           AND tgname = 'production_line_versions_immutable' AND tgenabled = 'O'
+    ) THEN
+        RAISE EXCEPTION 'immutable history trigger restoration failed';
+    END IF;
+END;
+$$;
 
 -- Rebuild the durable Discord connection registry from every historical source.
 -- Valid credential-backed rows remain operable; malformed or history-only rows

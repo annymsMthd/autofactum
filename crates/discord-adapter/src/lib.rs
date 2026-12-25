@@ -519,9 +519,74 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;
-        let path = self.secret_path(connection_id);
-        if path.exists() {
-            std::fs::remove_file(path).map_err(|_| DiscordError::SecretStorage)?;
+        remove_secret_idempotently(&self.secret_path(connection_id))?;
+        Ok(())
+    }
+
+    /// Removes canonical secrets left by a process that stopped after a
+    /// disconnect committed. Every file is inspected while holding the same
+    /// session advisory lock used by configure, rotate, and disconnect.
+    pub async fn reconcile_disconnected_secrets(&self) -> Result<(), DiscordError> {
+        let factory_id = self.factory_id().await?;
+        let entries = match std::fs::read_dir(&self.secret_directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(DiscordError::SecretStorage),
+        };
+
+        let mut connection_ids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|_| DiscordError::SecretStorage)?;
+            if !entry
+                .file_type()
+                .map_err(|_| DiscordError::SecretStorage)?
+                .is_file()
+            {
+                continue;
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| DiscordError::SecretStorage)?;
+            let Some(connection_id) = name
+                .strip_prefix("discord-")
+                .and_then(|name| name.strip_suffix("-bot-token"))
+            else {
+                continue;
+            };
+            validate_connection_id(connection_id)?;
+            connection_ids.push(connection_id.to_owned());
+        }
+        connection_ids.sort();
+
+        for connection_id in connection_ids {
+            let mut database = self.lock_connection(factory_id, &connection_id).await?;
+            let row = sqlx::query(
+                "SELECT lifecycle.status, lifecycle.quarantine_reason,
+                        (credentials.id IS NOT NULL) AS has_credentials
+                 FROM discord_connection_lifecycle AS lifecycle
+                 LEFT JOIN discord_connections AS credentials
+                   ON credentials.factory_id = lifecycle.factory_id
+                  AND credentials.id = lifecycle.connection_id
+                 WHERE lifecycle.factory_id = $1 AND lifecycle.connection_id = $2",
+            )
+            .bind(factory_id)
+            .bind(&connection_id)
+            .fetch_optional(&mut *database)
+            .await?;
+
+            match row {
+                Some(row) if row.try_get::<bool, _>("has_credentials")? => {}
+                Some(row)
+                    if row.try_get::<String, _>("status")? == "disconnected"
+                        && row
+                            .try_get::<Option<String>, _>("quarantine_reason")?
+                            .is_none() =>
+                {
+                    remove_secret_idempotently(&self.secret_path(&connection_id))?;
+                }
+                _ => return Err(DiscordError::AmbiguousSecretState),
+            }
         }
         Ok(())
     }
@@ -617,6 +682,8 @@ pub enum DiscordError {
     SecretStorage,
     #[error("enabled default Factory scope is unavailable")]
     FactoryScopeUnavailable,
+    #[error("Discord secret state is ambiguous")]
+    AmbiguousSecretState,
     #[error("Discord persistence failed")]
     Database(#[from] sqlx::Error),
 }
@@ -710,6 +777,14 @@ fn restore_secret(path: &Path, previous: Option<&[u8]>) -> Result<(), DiscordErr
         std::fs::remove_file(path).map_err(|_| DiscordError::SecretStorage)
     } else {
         Ok(())
+    }
+}
+
+fn remove_secret_idempotently(path: &Path) -> Result<(), DiscordError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(DiscordError::SecretStorage),
     }
 }
 
@@ -1040,6 +1115,241 @@ mod tests {
             std::fs::read_to_string(secret_path).unwrap(),
             "valid-after-lock"
         );
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn startup_cleanup_preserves_precommit_state_and_removes_postcommit_secret(pool: PgPool) {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiscordConnectionService::new(
+            pool.clone(),
+            MockControl {
+                destinations: Arc::new(Mutex::new(Vec::new())),
+            },
+            directory.path().join("secrets"),
+        );
+        service
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: "valid-before-crash".into(),
+                    destinations: vec![destination(None)],
+                },
+            )
+            .await
+            .unwrap();
+        let factory_id: uuid::Uuid = sqlx::query_scalar("SELECT autofactum_default_factory_id()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let secret_path = directory
+            .path()
+            .join("secrets/discord-production-bot-token");
+
+        // A process stop before commit leaves both the database and canonical
+        // secret in the ready state.
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM discord_connections WHERE factory_id = $1 AND id = $2")
+            .bind(factory_id)
+            .bind("production")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE discord_connection_lifecycle SET status = 'disconnected'
+             WHERE factory_id = $1 AND connection_id = $2",
+        )
+        .bind(factory_id)
+        .bind("production")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        transaction.rollback().await.unwrap();
+        service.reconcile_disconnected_secrets().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&secret_path).unwrap(),
+            "valid-before-crash"
+        );
+        assert_eq!(
+            service.settings("production").await.unwrap().status,
+            ConnectionStatus::Ready
+        );
+
+        // A process stop after commit leaves an unusable file which startup
+        // cleanup removes idempotently.
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query(
+            "DELETE FROM discord_connection_destinations
+             WHERE factory_id = $1 AND connection_id = $2",
+        )
+        .bind(factory_id)
+        .bind("production")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM discord_connections WHERE factory_id = $1 AND id = $2")
+            .bind(factory_id)
+            .bind("production")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE discord_connection_lifecycle SET status = 'disconnected'
+             WHERE factory_id = $1 AND connection_id = $2",
+        )
+        .bind(factory_id)
+        .bind("production")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+        assert!(secret_path.exists());
+        assert_eq!(
+            service.settings("production").await.unwrap().status,
+            ConnectionStatus::NotConfigured
+        );
+        service.reconcile_disconnected_secrets().await.unwrap();
+        service.reconcile_disconnected_secrets().await.unwrap();
+        assert!(!secret_path.exists());
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn startup_cleanup_fails_closed_on_ambiguous_secret(pool: PgPool) {
+        let directory = tempfile::tempdir().unwrap();
+        let secret_directory = directory.path().join("secrets");
+        std::fs::create_dir_all(&secret_directory).unwrap();
+        let secret_path = secret_directory.join("discord-orphan-bot-token");
+        std::fs::write(&secret_path, "must-not-delete").unwrap();
+        let service = DiscordConnectionService::new(
+            pool,
+            MockControl {
+                destinations: Arc::new(Mutex::new(Vec::new())),
+            },
+            secret_directory,
+        );
+
+        assert!(matches!(
+            service.reconcile_disconnected_secrets().await,
+            Err(DiscordError::AmbiguousSecretState)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(secret_path).unwrap(),
+            "must-not-delete"
+        );
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn reconnect_waits_behind_startup_cleanup_and_new_secret_survives(pool: PgPool) {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiscordConnectionService::new(
+            pool.clone(),
+            MockControl {
+                destinations: Arc::new(Mutex::new(Vec::new())),
+            },
+            directory.path().join("secrets"),
+        );
+        service
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: "valid-old-secret".into(),
+                    destinations: vec![destination(None)],
+                },
+            )
+            .await
+            .unwrap();
+        let factory_id: uuid::Uuid = sqlx::query_scalar("SELECT autofactum_default_factory_id()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query(
+            "DELETE FROM discord_connection_destinations
+             WHERE factory_id = $1 AND connection_id = $2",
+        )
+        .bind(factory_id)
+        .bind("production")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM discord_connections WHERE factory_id = $1 AND id = $2")
+            .bind(factory_id)
+            .bind("production")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE discord_connection_lifecycle SET status = 'disconnected'
+             WHERE factory_id = $1 AND connection_id = $2",
+        )
+        .bind(factory_id)
+        .bind("production")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        let mut blocker = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1::text || ':' || $2, 0))")
+            .bind(factory_id)
+            .bind("production")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let cleaning_service = service.clone();
+        let cleaning =
+            tokio::spawn(async move { cleaning_service.reconcile_disconnected_secrets().await });
+        wait_for_advisory_waiters(&pool, 1).await;
+
+        let reconnecting_service = service.clone();
+        let reconnecting = tokio::spawn(async move {
+            reconnecting_service
+                .configure(
+                    "production",
+                    ConfigureDiscordConnection {
+                        bot_token: "valid-new-secret".into(),
+                        destinations: vec![destination(Some("333"))],
+                    },
+                )
+                .await
+        });
+        wait_for_advisory_waiters(&pool, 2).await;
+        drop(blocker);
+
+        cleaning.await.unwrap().unwrap();
+        reconnecting.await.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(
+                directory
+                    .path()
+                    .join("secrets/discord-production-bot-token")
+            )
+            .unwrap(),
+            "valid-new-secret"
+        );
+        assert_eq!(
+            service.settings("production").await.unwrap().status,
+            ConnectionStatus::Ready
+        );
+    }
+
+    async fn wait_for_advisory_waiters(pool: &PgPool, expected: i64) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks
+                     WHERE locktype = 'advisory' AND NOT granted",
+                )
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if waiting >= expected {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

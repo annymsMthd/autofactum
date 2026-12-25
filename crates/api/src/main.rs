@@ -55,6 +55,8 @@ async fn main() -> anyhow::Result<()> {
         );
         let database = autofactum_storage::connect_and_verify_schema(&database_url).await?;
         let state = ApiState::new(database)
+            .reconcile_startup()
+            .await?
             .with_docker_review_rehearsal(std::path::Path::new("/evidence"))
             .await?;
         let candidate_root = std::env::var("REHEARSAL_CANDIDATE_ROOT")?.into();
@@ -78,7 +80,7 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("database schema verification failed")?;
 
-        let state = ApiState::new(database);
+        let state = ApiState::new(database).reconcile_startup().await?;
         #[cfg(unix)]
         let state =
             if let Some(root) = std::env::var_os("AUTOFACUM_CANDIDATE_EVIDENCE_DOWNLOAD_ROOT") {

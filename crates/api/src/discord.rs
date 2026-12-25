@@ -79,6 +79,11 @@ impl DiscordApiState {
         };
         Ok(json!({"status": status, "connections": connections}))
     }
+
+    pub async fn reconcile_startup(&self) -> Result<(), DiscordApiError> {
+        self.service.reconcile_disconnected_secrets().await?;
+        Ok(())
+    }
 }
 
 pub fn router(state: DiscordApiState) -> Router {
@@ -435,6 +440,7 @@ impl IntoResponse for DiscordApiError {
             Self::Discord(
                 DiscordError::InvalidStoredCredential
                 | DiscordError::FactoryScopeUnavailable
+                | DiscordError::AmbiguousSecretState
                 | DiscordError::InvalidResponse
                 | DiscordError::Http
                 | DiscordError::SecretStorage

@@ -111,6 +111,11 @@ impl ApiState {
         }
     }
 
+    pub async fn reconcile_startup(self) -> anyhow::Result<Self> {
+        self.discord.reconcile_startup().await?;
+        Ok(self)
+    }
+
     #[cfg(unix)]
     pub fn with_candidate_evidence_downloads(
         mut self,
