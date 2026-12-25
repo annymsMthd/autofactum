@@ -1042,6 +1042,13 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
+            "INSERT INTO discord_connection_lifecycle(connection_id, status)
+             VALUES ('production', 'ready')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
             "INSERT INTO provider_identity_links
              (provider, provider_subject, human_identity_id, connection_id, guild_id,
               lifecycle_state, verification_provenance, verified_at)

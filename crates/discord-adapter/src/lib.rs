@@ -8,7 +8,7 @@ use std::{
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::{Acquire, PgPool, Postgres, Row, pool::PoolConnection};
 use thiserror::Error;
 
 const DISCORD_API_ORIGIN: &str = "https://discord.com/api/v10";
@@ -324,12 +324,21 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         }
 
         let fingerprint: [u8; 32] = Sha256::digest(credential.expose().as_bytes()).into();
+        let factory_id = self.factory_id().await?;
+        let mut database = self.lock_connection(factory_id, connection_id).await?;
         let secret_path = self.secret_path(connection_id);
         let previous = std::fs::read(&secret_path).ok();
         write_secret_atomically(&secret_path, credential.expose().as_bytes())?;
 
         let result = self
-            .persist_configuration(connection_id, &application, &fingerprint, &destinations)
+            .persist_configuration(
+                &mut database,
+                factory_id,
+                connection_id,
+                &application,
+                &fingerprint,
+                &destinations,
+            )
             .await;
         if let Err(error) = result {
             restore_secret(&secret_path, previous.as_deref())?;
@@ -340,13 +349,14 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
 
     async fn persist_configuration(
         &self,
+        database: &mut PoolConnection<Postgres>,
+        factory_id: uuid::Uuid,
         connection_id: &str,
         application: &VerifiedDiscordApplication,
         fingerprint: &[u8; 32],
         destinations: &BTreeSet<MessageDestination>,
     ) -> Result<(), DiscordError> {
-        let factory_id = self.factory_id().await?;
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = database.begin().await?;
         sqlx::query(
             "INSERT INTO discord_connection_lifecycle
                 (connection_id, status, quarantine_reason, factory_id)
@@ -482,7 +492,8 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
     pub async fn disconnect(&self, connection_id: &str) -> Result<(), DiscordError> {
         validate_connection_id(connection_id)?;
         let factory_id = self.factory_id().await?;
-        let mut transaction = self.pool.begin().await?;
+        let mut database = self.lock_connection(factory_id, connection_id).await?;
+        let mut transaction = database.begin().await?;
         sqlx::query(
             "DELETE FROM discord_connection_destinations
              WHERE factory_id = $1 AND connection_id = $2",
@@ -540,6 +551,24 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
                 })
             })
             .collect()
+    }
+
+    async fn lock_connection(
+        &self,
+        factory_id: uuid::Uuid,
+        connection_id: &str,
+    ) -> Result<PoolConnection<Postgres>, DiscordError> {
+        let mut database = self.pool.acquire().await?;
+        sqlx::query(
+            "SELECT pg_advisory_lock(
+                hashtextextended($1::text || ':' || $2, 0)
+             )",
+        )
+        .bind(factory_id)
+        .bind(connection_id)
+        .execute(&mut *database)
+        .await?;
+        Ok(database)
     }
 
     async fn factory_id(&self) -> Result<uuid::Uuid, DiscordError> {
@@ -946,6 +975,71 @@ mod tests {
             }
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn rotation_waits_for_the_shared_session_lock(pool: PgPool) {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiscordConnectionService::new(
+            pool.clone(),
+            MockControl {
+                destinations: Arc::new(Mutex::new(Vec::new())),
+            },
+            directory.path().join("secrets"),
+        );
+        service
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: "valid-before-lock".into(),
+                    destinations: vec![destination(None)],
+                },
+            )
+            .await
+            .unwrap();
+        let factory_id: uuid::Uuid = sqlx::query_scalar("SELECT autofactum_default_factory_id()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let mut blocker = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1::text || ':' || $2, 0))")
+            .bind(factory_id)
+            .bind("production")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+
+        let rotating = service.clone();
+        let mut task = tokio::spawn(async move {
+            rotating
+                .configure(
+                    "production",
+                    ConfigureDiscordConnection {
+                        bot_token: "valid-after-lock".into(),
+                        destinations: vec![destination(Some("333"))],
+                    },
+                )
+                .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut task)
+                .await
+                .is_err()
+        );
+        let secret_path = directory
+            .path()
+            .join("secrets/discord-production-bot-token");
+        assert_eq!(
+            std::fs::read_to_string(&secret_path).unwrap(),
+            "valid-before-lock"
+        );
+
+        drop(blocker);
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(secret_path).unwrap(),
+            "valid-after-lock"
+        );
     }
 
     #[test]

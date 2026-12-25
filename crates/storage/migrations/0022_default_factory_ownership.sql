@@ -283,6 +283,54 @@ UPDATE workflow_runs
 SET factory_id = autofactum_default_factory_id()
 WHERE factory_id IS NULL;
 
+-- Rebuild the durable Discord connection registry from every historical source.
+-- Valid credential-backed rows remain operable; malformed or history-only rows
+-- are preserved without granting them operational readiness.
+WITH connection_sources(connection_id, credential_backed) AS (
+    SELECT id, true FROM discord_connections
+    UNION ALL SELECT approval_connection_id, false FROM automation_settings
+        WHERE approval_connection_id IS NOT NULL
+    UNION ALL SELECT source_connection_id, false FROM approval_attestations
+        WHERE source_connection_id IS NOT NULL
+    UNION ALL SELECT connection_id, false FROM discord_connection_destinations
+    UNION ALL SELECT connection_id, false FROM discord_reaction_watches
+    UNION ALL SELECT discord_connection_id, false FROM human_approval_gates
+        WHERE discord_connection_id IS NOT NULL
+    UNION ALL SELECT connection_id, false FROM provider_deliveries
+    UNION ALL SELECT connection_id, false FROM provider_identity_links
+        WHERE connection_id IS NOT NULL
+    UNION ALL SELECT connection_id, false FROM provider_identity_verifications
+    UNION ALL SELECT connection_id, false FROM provider_interactions
+), classified AS (
+    SELECT connection_id,
+           bool_or(credential_backed) AS credential_backed,
+           connection_id ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' AS valid_format
+    FROM connection_sources
+    GROUP BY connection_id
+)
+INSERT INTO discord_connection_lifecycle
+    (connection_id, status, quarantine_reason, factory_id)
+SELECT connection_id,
+       CASE WHEN credential_backed AND valid_format THEN 'ready'
+            WHEN credential_backed THEN 'invalid'
+            ELSE 'disconnected' END,
+       CASE WHEN valid_format THEN NULL ELSE 'legacy_identifier_format' END,
+       autofactum_default_factory_id()
+FROM classified
+ON CONFLICT (connection_id) DO UPDATE SET
+    status = CASE
+        WHEN EXCLUDED.quarantine_reason IS NOT NULL
+         AND discord_connection_lifecycle.status IN ('ready', 'rotating')
+        THEN 'invalid'
+        ELSE discord_connection_lifecycle.status
+    END,
+    quarantine_reason = COALESCE(
+        EXCLUDED.quarantine_reason,
+        discord_connection_lifecycle.quarantine_reason
+    ),
+    factory_id = EXCLUDED.factory_id,
+    updated_at = now();
+
 ALTER TABLE approval_attestations
     ALTER COLUMN factory_id SET NOT NULL,
     ADD CONSTRAINT af_owner_01 FOREIGN KEY (factory_id)
@@ -594,6 +642,32 @@ ALTER TABLE run_events
 ALTER TABLE workflow_runs
     ADD CONSTRAINT af_path_25 FOREIGN KEY (factory_id, blueprint_version_id)
         REFERENCES blueprint_versions(factory_id, id) ON DELETE RESTRICT;
+
+
+ALTER TABLE approval_attestations
+    ADD CONSTRAINT af_path_26 FOREIGN KEY (factory_id, source_connection_id)
+        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
+ALTER TABLE automation_settings
+    ADD CONSTRAINT af_path_27 FOREIGN KEY (factory_id, approval_connection_id)
+        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
+ALTER TABLE discord_reaction_watches
+    ADD CONSTRAINT af_path_28 FOREIGN KEY (factory_id, connection_id)
+        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
+ALTER TABLE human_approval_gates
+    ADD CONSTRAINT af_path_29 FOREIGN KEY (factory_id, discord_connection_id)
+        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
+ALTER TABLE provider_deliveries
+    ADD CONSTRAINT af_path_30 FOREIGN KEY (factory_id, connection_id)
+        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
+ALTER TABLE provider_identity_links
+    ADD CONSTRAINT af_path_31 FOREIGN KEY (factory_id, connection_id)
+        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
+ALTER TABLE provider_identity_verifications
+    ADD CONSTRAINT af_path_32 FOREIGN KEY (factory_id, connection_id)
+        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
+ALTER TABLE provider_interactions
+    ADD CONSTRAINT af_path_33 FOREIGN KEY (factory_id, connection_id)
+        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
 -- Uniqueness that identifies operational records is scoped to a Factory.
 ALTER TABLE approval_attestations
     DROP CONSTRAINT approval_attestations_source_adapter_provider_interaction_i_key,
