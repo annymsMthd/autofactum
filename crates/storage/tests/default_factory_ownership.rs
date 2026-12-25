@@ -33,6 +33,15 @@ async fn clean_install_has_one_immutable_default_factory(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
+    let duplicate_default = sqlx::query(
+        "INSERT INTO factories(id, slug, display_name, is_default, enabled)
+         VALUES($1, 'duplicate-default', 'Duplicate Default', true, false)",
+    )
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await;
+    assert!(duplicate_default.is_err());
+
     let routed: i64 =
         sqlx::query_scalar("SELECT count(*) FROM factories WHERE is_default AND enabled")
             .fetch_one(&pool)
@@ -300,6 +309,26 @@ async fn cross_factory_root_and_descendant_writes_are_rejected(pool: PgPool) {
     .execute(&pool)
     .await;
     assert!(cross_event.is_err());
+
+    sqlx::query(
+        "INSERT INTO discord_connection_lifecycle(connection_id,status,factory_id)
+         VALUES('shared-connection','ready',$1)",
+    )
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let conflicting_connection = sqlx::query(
+        "INSERT INTO discord_connections
+            (id,application_id,public_key,bot_token_sha256,factory_id)
+         VALUES('shared-connection','42',$1,$2,$3)",
+    )
+    .bind([15_u8; 32].as_slice())
+    .bind([16_u8; 32].as_slice())
+    .bind(default_factory)
+    .execute(&pool)
+    .await;
+    assert!(conflicting_connection.is_err());
 }
 
 #[sqlx::test(migrations = "./migrations")]
