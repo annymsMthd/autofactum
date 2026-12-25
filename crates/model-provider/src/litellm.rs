@@ -623,11 +623,106 @@ struct AccessPrograms {
     _cyber: String,
 }
 
+// The ChatGPT bridge attributes one request and one reply. These counts
+// are not artifact content. Reject extra records, tool IDs and cache writes.
+fn present_attribution<'de, D: de::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Object<Attribution>>, D::Error> {
+    Object::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attribution {
+    #[serde(rename = "items", deserialize_with = "message_pair")]
+    _items: (),
+    #[serde(rename = "request_fields")]
+    _request: Object<RequestFields>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestFields {
+    #[serde(rename = "instructions")]
+    _instructions: Object<Counts<ZeroActivity>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Counts<T> {
+    #[serde(rename = "input_tokens")]
+    _input: u64,
+    #[serde(rename = "cached_tokens")]
+    _cached: u64,
+    #[serde(rename = "cache_write_tokens")]
+    _write: ZeroActivity,
+    #[serde(rename = "output_tokens")]
+    _output: T,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageCounts {
+    #[serde(rename = "input_tokens")]
+    _input: u64,
+    #[serde(rename = "cached_tokens")]
+    _cached: u64,
+    #[serde(rename = "cache_write_tokens")]
+    _write: ZeroActivity,
+    output_tokens: u64,
+    content: [Object<Counts<u64>>; 1],
+}
+
+fn message_pair<'de, D: de::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    struct Pair;
+    impl<'de> de::Visitor<'de> for Pair {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("two distinct attributed messages")
+        }
+        fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            let mut first = None;
+            let mut replies = 0;
+            for _ in 0..2 {
+                let id = map
+                    .next_key::<String>()?
+                    .ok_or_else(|| de::Error::custom("missing message"))?;
+                if first.as_ref() == Some(&id)
+                    || !id.strip_prefix("msg_").is_some_and(|suffix| {
+                        suffix.len() == 50
+                            && suffix
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    })
+                {
+                    return Err(de::Error::custom("invalid message attribution"));
+                }
+                first = Some(id);
+                let Object(item) = map.next_value::<Object<MessageCounts>>()?;
+                if item.output_tokens != 0 || item.content[0].0._output != 0 {
+                    replies += 1;
+                }
+            }
+            if replies > 1 || map.next_key::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("extra attributed output"));
+            }
+            Ok(())
+        }
+    }
+    d.deserialize_map(Pair)
+}
+
 // Allow only standard token accounting. Text/cached/reasoning token counts
 // are metadata; non-text or prediction activity is disallowed.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Usage {
+    #[serde(
+        default,
+        rename = "attribution",
+        deserialize_with = "present_attribution"
+    )]
+    _attribution: Option<Object<Attribution>>,
     #[serde(rename = "prompt_tokens")]
     _prompt: Option<u64>,
     #[serde(rename = "completion_tokens")]
@@ -876,6 +971,62 @@ mod tests {
             r#""ephemeral_30m_input_tokens":0,"ephemeral_30m_input_tokens":0"#,
         );
         assert!(validate_completion(duplicate.as_bytes(), KEY).is_err());
+    }
+
+    #[test]
+    fn litellm_attribution_is_a_strict_message_pair() {
+        let a = format!("msg_{}", "a".repeat(50));
+        let b = format!("msg_{}", "b".repeat(50));
+        let counts =
+            json!({"input_tokens":4,"cached_tokens":0,"cache_write_tokens":0,"output_tokens":0});
+        let mut item = counts.clone();
+        item["content"] = json!([counts]);
+        let mut valid =
+            json!({"items":{(&a):item,(&b):item},"request_fields":{"instructions":counts}});
+        valid["items"][&b]["output_tokens"] = json!(2);
+        valid["items"][&b]["content"][0]["output_tokens"] = json!(2);
+        let wire = |v: &Value| {
+            let mut body = completion("fixture");
+            body["usage"] = json!({"attribution":v});
+            body.to_string()
+        };
+        let check = |v: &Value| validate_completion(wire(v).as_bytes(), KEY);
+        assert_eq!(check(&valid), Ok("fixture".into()));
+        for bad in [Value::Null, json!([]), json!({})] {
+            assert!(check(&bad).is_err());
+        }
+        for path in [
+            "/cache_write_tokens",
+            "/content/0/cache_write_tokens",
+            "/output_tokens",
+            "/content/0/output_tokens",
+        ] {
+            let mut bad = valid.clone();
+            *bad["items"][&a].pointer_mut(path).unwrap() = json!(1);
+            assert!(check(&bad).is_err());
+        }
+        for bad_item in [
+            json!([]),
+            json!([counts, counts]),
+            json!([{"tool_calls":KEY}]),
+            json!([[0, 0, 0, 0]]),
+        ] {
+            let mut bad = valid.clone();
+            bad["items"][&a]["content"] = bad_item;
+            assert!(check(&bad).is_err());
+        }
+        for id in [&a[..], "fc_123", "msg_abc"] {
+            assert!(validate_completion(wire(&valid).replace(&b, id).as_bytes(), KEY).is_err());
+        }
+        let mut bad = valid.clone();
+        bad["request_fields"]["instructions"]["output_tokens"] = json!(1);
+        assert!(check(&bad).is_err());
+        let mut bad = valid.clone();
+        bad["items"]["extra"] = item;
+        assert!(check(&bad).is_err());
+        let mut bad = valid.clone();
+        bad["items"][&a]["tool_calls"] = json!(KEY);
+        assert!(check(&bad).is_err());
     }
 
     #[test]
