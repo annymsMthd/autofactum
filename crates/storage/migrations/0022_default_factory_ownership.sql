@@ -2,7 +2,7 @@
 -- The stable default permits previous application images to keep inserting rows
 -- while migration 0018 is retained during rollback.
 
-CREATE TABLE factories (
+CREATE TABLE IF NOT EXISTS factories (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     slug text NOT NULL UNIQUE CHECK (slug <> ''),
     display_name text NOT NULL CHECK (display_name <> ''),
@@ -11,11 +11,6 @@ CREATE TABLE factories (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
-
-CREATE UNIQUE INDEX factories_one_default_idx
-    ON factories (is_default) WHERE is_default;
-CREATE UNIQUE INDEX factories_one_enabled_idx
-    ON factories (enabled) WHERE enabled;
 
 INSERT INTO factories (slug, display_name, is_default, enabled)
 VALUES ('default', 'Default Factory', true, true)
@@ -30,6 +25,11 @@ BEGIN
     END IF;
 END;
 $$;
+
+CREATE UNIQUE INDEX factories_one_default_idx
+    ON factories (is_default) WHERE is_default;
+CREATE UNIQUE INDEX factories_one_enabled_idx
+    ON factories (enabled) WHERE enabled;
 
 CREATE FUNCTION autofactum_default_factory_id()
 RETURNS uuid
@@ -116,13 +116,13 @@ ALTER TABLE discord_connection_destinations
 
 ALTER TABLE discord_connection_lifecycle
     DROP CONSTRAINT discord_connection_lifecycle_connection_id_check,
-    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id(),
+    ADD COLUMN IF NOT EXISTS factory_id uuid DEFAULT autofactum_default_factory_id(),
     ADD COLUMN quarantine_reason text CHECK (
         quarantine_reason IS NULL OR quarantine_reason = 'legacy_identifier_format'
     );
 
 ALTER TABLE discord_connections
-    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+    ADD COLUMN IF NOT EXISTS factory_id uuid DEFAULT autofactum_default_factory_id();
 
 ALTER TABLE discord_reaction_watches
     ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
@@ -328,6 +328,48 @@ WHERE factory_id IS NULL;
 UPDATE workflow_runs
 SET factory_id = autofactum_default_factory_id()
 WHERE factory_id IS NULL;
+
+-- A copied database can expose a partially staged ownership column from an
+-- interrupted/manual rehearsal. Never normalize two owners for one durable
+-- Discord connection: stop before the registry upsert can hide the conflict.
+DO $$
+DECLARE
+    conflicting_connections bigint;
+BEGIN
+    WITH connection_sources(connection_id, factory_id) AS (
+        SELECT connection_id, factory_id FROM discord_connection_lifecycle
+        UNION ALL SELECT id, factory_id FROM discord_connections
+        UNION ALL SELECT approval_connection_id, factory_id FROM automation_settings
+            WHERE approval_connection_id IS NOT NULL
+        UNION ALL SELECT source_connection_id, factory_id FROM approval_attestations
+            WHERE source_connection_id IS NOT NULL AND source_adapter = 'discord'
+        UNION ALL SELECT connection_id, factory_id FROM discord_connection_destinations
+        UNION ALL SELECT connection_id, factory_id FROM discord_reaction_watches
+        UNION ALL SELECT discord_connection_id, factory_id FROM human_approval_gates
+            WHERE discord_connection_id IS NOT NULL
+        UNION ALL SELECT connection_id, factory_id FROM provider_deliveries
+            WHERE provider = 'discord'
+        UNION ALL SELECT connection_id, factory_id FROM provider_identity_links
+            WHERE connection_id IS NOT NULL AND provider = 'discord'
+        UNION ALL SELECT connection_id, factory_id FROM provider_identity_verifications
+        UNION ALL SELECT connection_id, factory_id FROM provider_interactions
+            WHERE provider = 'discord'
+    )
+    SELECT count(*) INTO conflicting_connections
+      FROM (
+          SELECT connection_id
+            FROM connection_sources
+           GROUP BY connection_id
+          HAVING count(DISTINCT factory_id) <> 1
+      ) conflicts;
+
+    IF conflicting_connections <> 0 THEN
+        RAISE EXCEPTION
+            'Discord connection ownership is inconsistent (% connection IDs)',
+            conflicting_connections;
+    END IF;
+END;
+$$;
 
 ALTER TABLE approval_attestations
     ENABLE TRIGGER approval_attestations_immutable_update;

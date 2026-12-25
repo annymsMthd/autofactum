@@ -1553,6 +1553,231 @@ spec:
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]
+    async fn quarantined_backlog_does_not_block_healthy_delivery_watch_or_decision(pool: PgPool) {
+        let repository = PgRunRepository::new(pool.clone());
+        let healthy_run = create_running_gate_run(&repository, &bundle()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let discord = TestDiscord {
+            sends: sends.clone(),
+            decision_emoji: APPROVE,
+        };
+        DiscordConnectionService::new(pool.clone(), discord.clone(), directory.path().into())
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: "generated-at-runtime".into(),
+                    destinations: vec![MessageDestination {
+                        guild_id: "456".into(),
+                        channel_id: "789".into(),
+                        thread_id: None,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        let reactions =
+            DiscordReactionService::new(pool.clone(), discord.clone(), directory.path().into());
+        let human = reactions.create_human("Operator").await.unwrap();
+        reactions
+            .link(human, "production", "456", "123")
+            .await
+            .unwrap();
+        let worker = HumanApprovalWorker::new(
+            repository.clone(),
+            pool.clone(),
+            discord,
+            directory.path().into(),
+            TestGithub::bot_author(),
+            TestCredentials,
+        );
+        assert!(worker.create_one_gate().await.unwrap());
+
+        let factory_id = repository.factory_id().await.unwrap().into_uuid();
+        sqlx::query(
+            "INSERT INTO discord_connection_lifecycle
+                (connection_id,status,quarantine_reason,factory_id)
+             VALUES('legacy:bot','invalid','legacy_identifier_format',$1)",
+        )
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let quarantined_run = create_running_gate_run(&repository, &bundle()).await;
+        sqlx::query(
+            "INSERT INTO human_approval_gates
+                (run_id,node_id,contract_version,policy_version,subject,subject_sha256,
+                 action_sha256,repository,pull_request_number,expected_head_sha,
+                 discord_connection_id,discord_guild_id,discord_channel_id,
+                 discord_thread_id,status,created_at,factory_id)
+             SELECT $1,node_id,contract_version,policy_version,subject,subject_sha256,
+                    action_sha256,repository,pull_request_number,expected_head_sha,
+                    'legacy:bot',discord_guild_id,discord_channel_id,discord_thread_id,
+                    'waiting',created_at - interval '1 day',factory_id
+               FROM human_approval_gates
+              WHERE factory_id=$2 AND run_id=$3 AND node_id='approve'",
+        )
+        .bind(quarantined_run.into_uuid())
+        .bind(factory_id)
+        .bind(healthy_run.into_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(worker.deliver_one_request().await.unwrap());
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        let healthy_delivery: Uuid = sqlx::query_scalar(
+            "SELECT delivery_id FROM human_approval_gates
+             WHERE factory_id=$1 AND run_id=$2 AND node_id='approve'",
+        )
+        .bind(factory_id)
+        .bind(healthy_run.into_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let quarantined_delivery = Uuid::now_v7();
+        sqlx::query(
+            r#"INSERT INTO provider_deliveries
+                (id,run_id,node_id,provider,connection_id,idempotency_key,destination,
+                 request_sha256,provider_message_id,status,created_at,factory_id)
+             VALUES($1,$2,'approve','discord','legacy:bot','quarantined-delivery',
+                    '{"guild_id":"456","channel_id":"789","thread_id":null}',
+                    $3,'900','succeeded',now()-interval '1 day',$4)"#,
+        )
+        .bind(quarantined_delivery)
+        .bind(quarantined_run.into_uuid())
+        .bind([31_u8; 32].as_slice())
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE human_approval_gates SET delivery_id=$1
+             WHERE factory_id=$2 AND run_id=$3 AND node_id='approve'",
+        )
+        .bind(quarantined_delivery)
+        .bind(factory_id)
+        .bind(quarantined_run.into_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(worker.ensure_one_watch().await.unwrap());
+        let healthy_watch: Uuid = sqlx::query_scalar(
+            "SELECT reaction_watch_id FROM human_approval_gates
+             WHERE factory_id=$1 AND run_id=$2 AND node_id='approve'",
+        )
+        .bind(factory_id)
+        .bind(healthy_run.into_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let quarantined_watch = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO discord_reaction_watches
+                (id,connection_id,guild_id,channel_id,thread_id,provider_message_id,
+                 status,gate_run_id,gate_node_id,delivery_id,created_at,factory_id)
+             VALUES($1,'legacy:bot','456','789','','900','active',$2,'approve',$3,
+                    now()-interval '1 day',$4)",
+        )
+        .bind(quarantined_watch)
+        .bind(quarantined_run.into_uuid())
+        .bind(quarantined_delivery)
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE human_approval_gates SET reaction_watch_id=$1
+             WHERE factory_id=$2 AND run_id=$3 AND node_id='approve'",
+        )
+        .bind(quarantined_watch)
+        .bind(factory_id)
+        .bind(quarantined_run.into_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let healthy_message: String = sqlx::query_scalar(
+            "SELECT provider_message_id FROM provider_deliveries
+             WHERE factory_id=$1 AND id=$2",
+        )
+        .bind(factory_id)
+        .bind(healthy_delivery)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let quarantined_interaction = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO provider_interactions
+                (id,provider,connection_id,provider_interaction_id,provider_message_id,
+                 guild_id,channel_id,thread_id,provider_subject,kind,received_at,
+                 emoji,human_identity_id,trusted,factory_id)
+             VALUES($1,'discord','legacy:bot','quarantined-reaction','900','456','789',
+                    NULL,'123','reaction',now()-interval '1 day','✅',$2,true,$3)",
+        )
+        .bind(quarantined_interaction)
+        .bind(human)
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO provider_interactions
+                (id,provider,connection_id,provider_interaction_id,provider_message_id,
+                 guild_id,channel_id,thread_id,provider_subject,kind,emoji,
+                 human_identity_id,trusted,factory_id)
+             VALUES($1,'discord','production','healthy-reaction',$2,'456','789',NULL,
+                    '123','reaction','✅',$3,true,$4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(&healthy_message)
+        .bind(human)
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(worker.consume_one_decision().await.unwrap());
+        let states: Vec<(Uuid, String, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT run_id,status,delivery_id,reaction_watch_id
+               FROM human_approval_gates
+              WHERE factory_id=$1 AND run_id IN ($2,$3)
+              ORDER BY run_id",
+        )
+        .bind(factory_id)
+        .bind(healthy_run.into_uuid())
+        .bind(quarantined_run.into_uuid())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let healthy = states
+            .iter()
+            .find(|state| state.0 == healthy_run.into_uuid())
+            .unwrap();
+        assert_eq!(healthy.1, "satisfied");
+        assert_eq!(healthy.2, Some(healthy_delivery));
+        assert_eq!(healthy.3, Some(healthy_watch));
+        let quarantined = states
+            .iter()
+            .find(|state| state.0 == quarantined_run.into_uuid())
+            .unwrap();
+        assert_eq!(quarantined.1, "waiting");
+        assert_eq!(quarantined.2, Some(quarantined_delivery));
+        assert_eq!(quarantined.3, Some(quarantined_watch));
+        let consumed: bool = sqlx::query_scalar(
+            "SELECT consumed_at IS NOT NULL FROM provider_interactions
+             WHERE factory_id=$1 AND id=$2",
+        )
+        .bind(factory_id)
+        .bind(quarantined_interaction)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!consumed);
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
     async fn trusted_discord_gate_resumes_once_across_restart(pool: PgPool) {
         let repository = PgRunRepository::new(pool.clone());
         let bundle = bundle();
