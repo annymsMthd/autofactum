@@ -448,7 +448,7 @@ async fn cross_factory_root_and_descendant_writes_are_rejected(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn discord_lifecycle_parent_mutation_is_rejected_and_serialized(pool: PgPool) {
+async fn discord_lifecycle_registry_keys_are_immutable_across_stale_snapshots(pool: PgPool) {
     let factory_id: Uuid = sqlx::query_scalar("SELECT autofactum_default_factory_id()")
         .fetch_one(&pool)
         .await
@@ -503,7 +503,7 @@ async fn discord_lifecycle_parent_mutation_is_rejected_and_serialized(pool: PgPo
 
     sqlx::query(
         "INSERT INTO discord_connection_lifecycle(connection_id, status, factory_id)
-         VALUES('concurrent-parent', 'ready', $1)",
+         VALUES('stale-parent', 'ready', $1)",
     )
     .bind(factory_id)
     .execute(&pool)
@@ -516,37 +516,41 @@ async fn discord_lifecycle_parent_mutation_is_rejected_and_serialized(pool: PgPo
         .await
         .unwrap();
 
-    let mut child_transaction = pool.begin().await.unwrap();
+    let mut stale_snapshot = pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *stale_snapshot)
+        .await
+        .unwrap();
+    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM provider_identity_links")
+        .fetch_one(&mut *stale_snapshot)
+        .await
+        .unwrap();
+
     sqlx::query(
         "INSERT INTO provider_identity_links
             (provider, provider_subject, human_identity_id, connection_id,
              lifecycle_state, factory_id)
-         VALUES('discord', 'concurrent-parent-subject', $1, 'concurrent-parent',
+         VALUES('discord', 'stale-parent-subject', $1, 'stale-parent',
                 'verification_required', $2)",
     )
     .bind(concurrent_identity)
     .bind(factory_id)
-    .execute(&mut *child_transaction)
+    .execute(&pool)
     .await
     .unwrap();
 
-    let delete_pool = pool.clone();
-    let delete = tokio::spawn(async move {
+    assert!(
         sqlx::query(
             "DELETE FROM discord_connection_lifecycle
-             WHERE factory_id=$1 AND connection_id='concurrent-parent'",
+             WHERE factory_id=$1 AND connection_id='stale-parent'",
         )
         .bind(factory_id)
-        .execute(&delete_pool)
+        .execute(&mut *stale_snapshot)
         .await
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(
-        !delete.is_finished(),
-        "parent delete must wait for the child key-share lock"
+        .is_err(),
+        "registry-key immutability must not depend on a transaction snapshot"
     );
-    child_transaction.commit().await.unwrap();
-    assert!(delete.await.unwrap().is_err());
+    stale_snapshot.rollback().await.unwrap();
 }
 
 #[sqlx::test(migrations = "./migrations")]

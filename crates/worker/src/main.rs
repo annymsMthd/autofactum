@@ -53,9 +53,15 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("worker database startup failed")?,
         // Never migrate an unverified database in the isolated path.
-        WorkerMode::IsolatedPrOnly => sqlx::PgPool::connect(&database_url)
-            .await
-            .map_err(|_| anyhow::anyhow!("isolated PR-only worker database connection failed"))?,
+        WorkerMode::IsolatedPrOnly => {
+            let pool = sqlx::PgPool::connect(&database_url).await.map_err(|_| {
+                anyhow::anyhow!("isolated PR-only worker database connection failed")
+            })?;
+            autofactum_storage::verify_schema(&pool)
+                .await
+                .context("isolated PR-only worker schema verification failed")?;
+            pool
+        }
     };
     mode.check_database(&pool).await?;
     let factory_id = autofactum_storage::resolve_enabled_default_factory(&pool)

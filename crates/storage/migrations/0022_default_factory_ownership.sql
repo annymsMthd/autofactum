@@ -772,35 +772,17 @@ RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
-    IF EXISTS (
-        SELECT 1 FROM approval_attestations
-         WHERE source_adapter = 'discord'
-           AND factory_id = OLD.factory_id
-           AND source_connection_id = OLD.connection_id
-        UNION ALL
-        SELECT 1 FROM provider_deliveries
-         WHERE provider = 'discord'
-           AND factory_id = OLD.factory_id
-           AND connection_id = OLD.connection_id
-        UNION ALL
-        SELECT 1 FROM provider_identity_links
-         WHERE provider = 'discord'
-           AND factory_id = OLD.factory_id
-           AND connection_id = OLD.connection_id
-        UNION ALL
-        SELECT 1 FROM provider_interactions
-         WHERE provider = 'discord'
-           AND factory_id = OLD.factory_id
-           AND connection_id = OLD.connection_id
-    ) THEN
-        RAISE foreign_key_violation
-            USING MESSAGE = format(
-                'Discord lifecycle %s is still referenced in Factory %s',
-                OLD.connection_id,
-                OLD.factory_id
-            );
-    END IF;
-    RETURN NULL;
+    -- The lifecycle row is the durable registry key for every Discord child.
+    -- PostgreSQL trigger snapshots cannot safely emulate a foreign key when a
+    -- repeatable-read transaction deletes the parent after a concurrent child
+    -- commits. Registry keys are therefore immutable; disconnect preserves the
+    -- row as a tombstone.
+    RAISE foreign_key_violation
+        USING MESSAGE = format(
+            'Discord lifecycle registry key %s in Factory %s is immutable',
+            OLD.connection_id,
+            OLD.factory_id
+        );
 END;
 $$;
 

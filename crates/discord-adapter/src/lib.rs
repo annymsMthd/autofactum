@@ -529,7 +529,11 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
             .execute(&mut *transaction)
             .await?;
             transaction.commit().await?;
-            remove_secret_idempotently(&self.secret_path(connection_id))
+            remove_secret_idempotently(&self.secret_path(connection_id))?;
+            remove_secret_idempotently(&self.staged_secret_path(connection_id))?;
+            remove_secret_idempotently(
+                &self.staged_secret_path(connection_id).with_extension("tmp"),
+            )
         }
         .await;
         let close = database.close().await.map_err(DiscordError::Database);
@@ -564,6 +568,7 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
                 .map_err(|_| DiscordError::SecretStorage)?;
             let Some(connection_id) = name.strip_prefix("discord-").and_then(|name| {
                 name.strip_suffix("-bot-token.staged")
+                    .or_else(|| name.strip_suffix("-bot-token.tmp"))
                     .or_else(|| name.strip_suffix("-bot-token"))
             }) else {
                 continue;
@@ -577,6 +582,9 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         for connection_id in connection_ids {
             let mut database = self.lock_connection(factory_id, &connection_id).await?;
             let result = async {
+                let staged_path = self.staged_secret_path(&connection_id);
+                let temporary_path = staged_path.with_extension("tmp");
+                remove_secret_idempotently(&temporary_path)?;
                 let row = sqlx::query(
                     "SELECT lifecycle.status, lifecycle.quarantine_reason,
                             (credentials.id IS NOT NULL) AS has_credentials,
@@ -603,7 +611,14 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
                                 .try_get::<Option<String>, _>("quarantine_reason")?
                                 .is_none() =>
                     {
-                        remove_secret_idempotently(&self.secret_path(&connection_id))
+                        remove_secret_idempotently(&self.secret_path(&connection_id))?;
+                        remove_secret_idempotently(&staged_path)
+                    }
+                    None if !self.secret_path(&connection_id).exists()
+                        && !staged_path.exists()
+                        && !temporary_path.exists() =>
+                    {
+                        Ok(())
                     }
                     _ => Err(DiscordError::AmbiguousSecretState),
                 }
@@ -1372,6 +1387,59 @@ mod tests {
             std::fs::read_to_string(canonical).unwrap(),
             "valid-committed-stage"
         );
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn startup_removes_abandoned_first_setup_stage_and_temporary_file(pool: PgPool) {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiscordConnectionService::new(
+            pool,
+            MockControl {
+                destinations: Arc::new(Mutex::new(Vec::new())),
+            },
+            directory.path().join("secrets"),
+        );
+        let staged = service.staged_secret_path("abandoned");
+        let temporary = staged.with_extension("tmp");
+        write_secret_atomically(&staged, b"valid-abandoned-stage").unwrap();
+        std::fs::write(&temporary, b"partial-secret").unwrap();
+
+        service.reconcile_disconnected_secrets().await.unwrap();
+        assert!(!staged.exists());
+        assert!(!temporary.exists());
+        service.reconcile_disconnected_secrets().await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn disconnect_removes_canonical_staged_and_temporary_secrets(pool: PgPool) {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiscordConnectionService::new(
+            pool,
+            MockControl {
+                destinations: Arc::new(Mutex::new(Vec::new())),
+            },
+            directory.path().join("secrets"),
+        );
+        service
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: "valid-before-disconnect".into(),
+                    destinations: vec![destination(None)],
+                },
+            )
+            .await
+            .unwrap();
+        let canonical = service.secret_path("production");
+        let staged = service.staged_secret_path("production");
+        let temporary = staged.with_extension("tmp");
+        std::fs::write(&staged, b"staged-secret").unwrap();
+        std::fs::write(&temporary, b"partial-secret").unwrap();
+
+        service.disconnect("production").await.unwrap();
+        assert!(!canonical.exists());
+        assert!(!staged.exists());
+        assert!(!temporary.exists());
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]

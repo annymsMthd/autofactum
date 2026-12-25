@@ -25,7 +25,7 @@ ungranted = secrets.token_hex(32)
 foreign_factory = secrets.token_hex(32)
 tokens = (reviewer, wrong_repo, expired, ungranted, foreign_factory)
 run_path = f"/v1/runs/{run}"
-foreign_run = str(uuid.uuid4())
+foreign_run = run
 catalog = run_path + "/review-evidence"
 image = catalog + f"/80/{head}/review.png"
 legacy = catalog + "/review.png"
@@ -105,62 +105,76 @@ foreign_blueprint = str(uuid.uuid4())
 assert sql(f"""
 WITH foreign_factory AS (
     INSERT INTO factories(slug, display_name, is_default, enabled)
-    VALUES('disabled-https-{foreign_run}', 'Disabled HTTPS Fixture', false, false)
+    VALUES('disabled-https-{foreign_blueprint}', 'Disabled HTTPS Fixture', false, false)
     RETURNING id
 ), blueprint AS (
     INSERT INTO blueprint_versions
         (id, name, version, definition, content_sha256, factory_id)
-    SELECT '{foreign_blueprint}', 'disabled-https-{foreign_run}', 'one',
+    SELECT '{foreign_blueprint}', 'disabled-https-{foreign_blueprint}', 'one',
            '{{}}'::jsonb, decode('{'41' * 32}', 'hex'), id
       FROM foreign_factory
     RETURNING factory_id
 ), foreign_workflow AS (
     INSERT INTO workflow_runs
         (id, blueprint_version_id, status, input, input_sha256, factory_id)
-    SELECT '{foreign_run}', '{foreign_blueprint}', 'succeeded',
-           '{{"repository":"fixture/repo"}}'::jsonb,
-           decode('{'42' * 32}', 'hex'), factory_id
-      FROM blueprint
+    SELECT source.id, '{foreign_blueprint}', source.status,
+           source.input, source.input_sha256, blueprint.factory_id
+      FROM workflow_runs source CROSS JOIN blueprint
+     WHERE source.id = '{foreign_run}'
+       AND source.factory_id = autofactum_default_factory_id()
     RETURNING factory_id
 ), node AS (
-    INSERT INTO node_executions(run_id, node_id, status, output, factory_id)
-    SELECT '{foreign_run}', 'pr', 'succeeded',
-           '{{"number":80,"headSha":"{head}"}}'::jsonb, factory_id
-      FROM foreign_workflow
+    INSERT INTO node_executions
+        (run_id, node_id, status, output, error, started_at, finished_at, factory_id)
+    SELECT source.run_id, source.node_id, source.status, source.output, source.error,
+           source.started_at, source.finished_at, foreign_workflow.factory_id
+      FROM node_executions source CROSS JOIN foreign_workflow
+     WHERE source.run_id = '{foreign_run}' AND source.node_id = 'pr'
+       AND source.factory_id = autofactum_default_factory_id()
 ), approval AS (
     INSERT INTO approval_requests
         (id, run_id, node_id, policy, action_sha256, status, decided_at,
          decided_by, expires_at, factory_id)
-    SELECT gen_random_uuid(), '{foreign_run}', 'pr', 'manual',
-           decode('{'44' * 32}', 'hex'), 'approved', now(),
-           'disabled-reviewer', now() + interval '1 hour', factory_id
-      FROM foreign_workflow
+    SELECT gen_random_uuid(), source.run_id, source.node_id, source.policy,
+           source.action_sha256, source.status, source.decided_at,
+           source.decided_by, source.expires_at, foreign_workflow.factory_id
+      FROM approval_requests source CROSS JOIN foreign_workflow
+     WHERE source.run_id = '{foreign_run}' AND source.node_id = 'pr'
+       AND source.factory_id = autofactum_default_factory_id()
 ), publication AS (
     INSERT INTO candidate_evidence_publications
         (run_id, node_id, repository, pull_request_number, head_sha,
          action_sha256, record_sha256, factory_id)
-    SELECT '{foreign_run}', 'pr', 'fixture/repo', 80, '{head}',
-           decode('{'44' * 32}', 'hex'), decode('{'45' * 32}', 'hex'), factory_id
-      FROM foreign_workflow
+    SELECT source.run_id, source.node_id, source.repository,
+           source.pull_request_number, source.head_sha, source.action_sha256,
+           source.record_sha256, foreign_workflow.factory_id
+      FROM candidate_evidence_publications source CROSS JOIN foreign_workflow
+     WHERE source.run_id = '{foreign_run}' AND source.node_id = 'pr'
+       AND source.factory_id = autofactum_default_factory_id()
 ), grant_row AS (
     INSERT INTO candidate_evidence_read_grants
         (token_sha256, run_id, repository, expires_at, factory_id)
-    SELECT decode('{hashed(foreign_factory)}', 'hex'), '{foreign_run}',
-           'fixture/repo', now() + interval '1 hour', factory_id
-      FROM foreign_workflow
+    SELECT decode('{hashed(foreign_factory)}', 'hex'), source.run_id,
+           source.repository, now() + interval '1 hour', foreign_workflow.factory_id
+      FROM candidate_evidence_publications source CROSS JOIN foreign_workflow
+     WHERE source.run_id = '{foreign_run}' AND source.node_id = 'pr'
+       AND source.factory_id = autofactum_default_factory_id()
 ), settings AS (
     INSERT INTO automation_settings
         (singleton, target_repository, workflow_repository, workflow_path,
          workflow_ref, factory_id)
-    SELECT true, 'fixture/repo', 'fixture/repo', 'fixture', 'main', factory_id
-      FROM foreign_workflow
+    SELECT source.singleton, source.target_repository, source.workflow_repository,
+           source.workflow_path, source.workflow_ref, foreign_workflow.factory_id
+      FROM automation_settings source CROSS JOIN foreign_workflow
+     WHERE source.factory_id = autofactum_default_factory_id()
 )
 INSERT INTO github_app_connections
     (singleton, app_id, app_slug, installation_id, repositories,
      pem_sha256, factory_id)
-SELECT true, 41, 'disabled-app', 42, '["fixture/repo"]'::jsonb,
-       decode('{'43' * 32}', 'hex'), factory_id
-  FROM foreign_workflow
+SELECT source.singleton, source.app_id, source.app_slug, source.installation_id,
+       source.repositories, source.pem_sha256, foreign_workflow.factory_id
+  FROM github_app_connections source CROSS JOIN foreign_workflow
+ WHERE source.factory_id = autofactum_default_factory_id()
 RETURNING 1;
 """) == "1"
 foreign_catalog = f"/v1/runs/{foreign_run}/review-evidence"
