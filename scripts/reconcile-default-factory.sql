@@ -85,6 +85,7 @@ DECLARE
     default_id uuid;
     expected_path_names text[];
     actual_path_names text[];
+    path_definition_digest text;
 BEGIN
     SELECT id INTO STRICT default_id
       FROM factories
@@ -158,6 +159,19 @@ BEGIN
     IF violations <> 29 THEN
         RAISE EXCEPTION 'Factory path foreign-key definitions are inconsistent: expected 29, found %',
             violations;
+    END IF;
+
+    SELECT md5(string_agg(
+               conname || ':' || pg_get_constraintdef(oid, true),
+               E'\n' ORDER BY conname
+           ))
+      INTO path_definition_digest
+      FROM pg_constraint
+     WHERE connamespace = 'public'::regnamespace
+       AND conname LIKE 'af_path_%'
+       AND contype = 'f';
+    IF path_definition_digest <> '33810e963c65626a35cde12d91c4b355' THEN
+        RAISE EXCEPTION 'Factory path foreign-key definition digest is inconsistent';
     END IF;
 
     SELECT autofactum_factory_path_orphan_count() INTO violations;

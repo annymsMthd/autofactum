@@ -1,7 +1,7 @@
 use std::{future::Future, path::Path as FsPath, pin::Pin};
 
 use autofactum_github_adapter::ExactGithubPublisher;
-use autofactum_storage::{CandidateEvidencePublication, resolve_enabled_default_factory};
+use autofactum_storage::CandidateEvidencePublication;
 use autofactum_worker::artifact_staging::{
     EvidenceAccess, ReviewEvidenceStore, artifact_pr_head_branch,
 };
@@ -79,8 +79,12 @@ impl EvidenceAccess for AuthorizedRun {
     }
 }
 
-async fn authorized_run(pool: &PgPool, run: RunId, token: &[u8; 32]) -> Option<AuthorizedRun> {
-    let factory_id = resolve_enabled_default_factory(pool).await.ok()?;
+async fn authorized_run(
+    pool: &PgPool,
+    factory_id: Uuid,
+    run: RunId,
+    token: &[u8; 32],
+) -> Option<AuthorizedRun> {
     let row = sqlx::query(
         "SELECT p.*, g.installation_id, g.app_id, g.pem_sha256, r.revision
          FROM candidate_evidence_publications p
@@ -112,7 +116,7 @@ async fn authorized_run(pool: &PgPool, run: RunId, token: &[u8; 32]) -> Option<A
            AND a.action_sha256 = p.action_sha256 AND a.decided_at <= a.expires_at
            AND g.installation_id IS NOT NULL",
     )
-    .bind(factory_id.into_uuid())
+    .bind(factory_id)
     .bind(run.into_uuid())
     .bind(token.as_slice())
     .fetch_optional(pool)
@@ -174,7 +178,8 @@ async fn fetch(
     let downloads = state.evidence.as_ref()?;
     let token = credential(headers)?;
     let run = parse_run_id(run).ok()?;
-    let access = authorized_run(&state.pool, run, &token).await?;
+    let factory_id = state.repository.factory_id().await.ok()?.into_uuid();
+    let access = authorized_run(&state.pool, factory_id, run, &token).await?;
     let number = u64::try_from(access.number).ok()?;
     if let RequestKind::Image {
         exact: Some((expected_number, ref expected_head)),
@@ -233,7 +238,7 @@ async fn fetch(
     .ok()??;
     // Revocation, Run transitions, and installation/receipt changes during
     // network and disk reads must not silently release metadata or bytes.
-    (authorized_run(&state.pool, run, &token).await? == access).then_some(response)
+    (authorized_run(&state.pool, factory_id, run, &token).await? == access).then_some(response)
 }
 
 pub(super) async fn catalog(
@@ -658,9 +663,14 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            authorized_run(&pool, disabled_run, &token.into())
-                .await
-                .is_none()
+            authorized_run(
+                &pool,
+                state.repository.factory_id().await.unwrap().into_uuid(),
+                disabled_run,
+                &token.into(),
+            )
+            .await
+            .is_none()
         );
         for credentials in [vec![], vec!["Bearer fake"], vec![&valid, &valid]] {
             denied(request(run, "/review.png", credentials).await.unwrap()).await;
