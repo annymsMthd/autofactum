@@ -78,6 +78,10 @@ The system SHALL reject a write when any referenced Factory-owned records do not
 - **WHEN** a process stops before or after the disconnect database commit
 - **THEN** an uncommitted connection retains its canonical secret, while a committed disconnected connection cannot use the secret and API startup deletes any leftover before readiness; ambiguous state fails closed
 
+#### Scenario: Reconnect cannot race secret cleanup
+- **WHEN** setup or rotation races disconnect cleanup or startup reconciliation for the same Factory connection
+- **THEN** one cross-process connection lock serializes the entire database and filesystem mutation so cleanup cannot delete a newly committed secret
+
 #### Scenario: Bound service refuses a foreign complete chain
 - **WHEN** a disabled Factory has a complete internally consistent Run, evidence grant, settings, and integration chain
 - **THEN** an API bound to the enabled default Factory refuses access to that chain even when repository and token values overlap
