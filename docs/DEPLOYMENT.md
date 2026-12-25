@@ -24,11 +24,18 @@ published to the host.
    docker compose build
    docker compose up -d postgres state-init --wait
    docker compose run --rm --no-deps \
-     --entrypoint /usr/local/bin/autofactum-migrate api
+     --entrypoint /usr/local/bin/autofactum-migrate api --plan
    ```
 
-   Read the printed database name and pending migration list before treating
-   the command as authorized. Then start the application and verify readiness:
+   Read the printed database name and pending migration list. Only after the
+   separately authorized maintenance window, apply that exact target:
+
+   ```bash
+   docker compose run --rm --no-deps \
+     --entrypoint /usr/local/bin/autofactum-migrate api --apply
+   ```
+
+   Then start the application and verify readiness:
 
    ```bash
    docker compose up -d --wait

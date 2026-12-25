@@ -328,10 +328,9 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         let mut database = self.lock_connection(factory_id, connection_id).await?;
         let secret_path = self.secret_path(connection_id);
         let previous = std::fs::read(&secret_path).ok();
-        write_secret_atomically(&secret_path, credential.expose().as_bytes())?;
-
-        let result = self
-            .persist_configuration(
+        let result = async {
+            write_secret_atomically(&secret_path, credential.expose().as_bytes())?;
+            self.persist_configuration(
                 &mut database,
                 factory_id,
                 connection_id,
@@ -339,11 +338,18 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
                 &fingerprint,
                 &destinations,
             )
-            .await;
-        if let Err(error) = result {
-            restore_secret(&secret_path, previous.as_deref())?;
-            return Err(error);
+            .await
         }
+        .await;
+        let restore = if result.is_err() {
+            restore_secret(&secret_path, previous.as_deref())
+        } else {
+            Ok(())
+        };
+        let close = database.close().await.map_err(DiscordError::Database);
+        result?;
+        restore?;
+        close?;
         self.settings(connection_id).await
     }
 
@@ -493,34 +499,39 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         validate_connection_id(connection_id)?;
         let factory_id = self.factory_id().await?;
         let mut database = self.lock_connection(factory_id, connection_id).await?;
-        let mut transaction = database.begin().await?;
-        sqlx::query(
-            "DELETE FROM discord_connection_destinations
-             WHERE factory_id = $1 AND connection_id = $2",
-        )
-        .bind(factory_id)
-        .bind(connection_id)
-        .execute(&mut *transaction)
-        .await?;
-        sqlx::query("DELETE FROM discord_connections WHERE factory_id = $1 AND id = $2")
+        let result = async {
+            let mut transaction = database.begin().await?;
+            sqlx::query(
+                "DELETE FROM discord_connection_destinations
+                 WHERE factory_id = $1 AND connection_id = $2",
+            )
             .bind(factory_id)
             .bind(connection_id)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query(
-            "INSERT INTO discord_connection_lifecycle
-                (connection_id, status, quarantine_reason, factory_id)
-             VALUES ($1, 'disconnected', NULL, $2)
-             ON CONFLICT (factory_id, connection_id) DO UPDATE SET
-                status = 'disconnected', quarantine_reason = NULL, updated_at = now()",
-        )
-        .bind(connection_id)
-        .bind(factory_id)
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        remove_secret_idempotently(&self.secret_path(connection_id))?;
-        Ok(())
+            sqlx::query("DELETE FROM discord_connections WHERE factory_id = $1 AND id = $2")
+                .bind(factory_id)
+                .bind(connection_id)
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query(
+                "INSERT INTO discord_connection_lifecycle
+                    (connection_id, status, quarantine_reason, factory_id)
+                 VALUES ($1, 'disconnected', NULL, $2)
+                 ON CONFLICT (factory_id, connection_id) DO UPDATE SET
+                    status = 'disconnected', quarantine_reason = NULL, updated_at = now()",
+            )
+            .bind(connection_id)
+            .bind(factory_id)
+            .execute(&mut *transaction)
+            .await?;
+            transaction.commit().await?;
+            remove_secret_idempotently(&self.secret_path(connection_id))
+        }
+        .await;
+        let close = database.close().await.map_err(DiscordError::Database);
+        result?;
+        close
     }
 
     /// Removes canonical secrets left by a process that stopped after a
@@ -554,39 +565,47 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
             else {
                 continue;
             };
-            validate_connection_id(connection_id)?;
+            if connection_id.is_empty() {
+                return Err(DiscordError::AmbiguousSecretState);
+            }
             connection_ids.push(connection_id.to_owned());
         }
         connection_ids.sort();
 
         for connection_id in connection_ids {
             let mut database = self.lock_connection(factory_id, &connection_id).await?;
-            let row = sqlx::query(
-                "SELECT lifecycle.status, lifecycle.quarantine_reason,
-                        (credentials.id IS NOT NULL) AS has_credentials
-                 FROM discord_connection_lifecycle AS lifecycle
-                 LEFT JOIN discord_connections AS credentials
-                   ON credentials.factory_id = lifecycle.factory_id
-                  AND credentials.id = lifecycle.connection_id
-                 WHERE lifecycle.factory_id = $1 AND lifecycle.connection_id = $2",
-            )
-            .bind(factory_id)
-            .bind(&connection_id)
-            .fetch_optional(&mut *database)
-            .await?;
+            let result = async {
+                let row = sqlx::query(
+                    "SELECT lifecycle.status, lifecycle.quarantine_reason,
+                            (credentials.id IS NOT NULL) AS has_credentials
+                     FROM discord_connection_lifecycle AS lifecycle
+                     LEFT JOIN discord_connections AS credentials
+                       ON credentials.factory_id = lifecycle.factory_id
+                      AND credentials.id = lifecycle.connection_id
+                     WHERE lifecycle.factory_id = $1 AND lifecycle.connection_id = $2",
+                )
+                .bind(factory_id)
+                .bind(&connection_id)
+                .fetch_optional(&mut *database)
+                .await?;
 
-            match row {
-                Some(row) if row.try_get::<bool, _>("has_credentials")? => {}
-                Some(row)
-                    if row.try_get::<String, _>("status")? == "disconnected"
-                        && row
-                            .try_get::<Option<String>, _>("quarantine_reason")?
-                            .is_none() =>
-                {
-                    remove_secret_idempotently(&self.secret_path(&connection_id))?;
+                match row {
+                    Some(row) if row.try_get::<bool, _>("has_credentials")? => Ok(()),
+                    Some(row)
+                        if row.try_get::<String, _>("status")? == "disconnected"
+                            && row
+                                .try_get::<Option<String>, _>("quarantine_reason")?
+                                .is_none() =>
+                    {
+                        remove_secret_idempotently(&self.secret_path(&connection_id))
+                    }
+                    _ => Err(DiscordError::AmbiguousSecretState),
                 }
-                _ => return Err(DiscordError::AmbiguousSecretState),
             }
+            .await;
+            let close = database.close().await.map_err(DiscordError::Database);
+            result?;
+            close?;
         }
         Ok(())
     }

@@ -55,21 +55,27 @@ BEGIN
          WHERE tgrelid = 'approval_attestations'::regclass
            AND tgname = 'approval_attestations_immutable_update'
            AND tgenabled = 'O'
-           AND pg_get_triggerdef(oid) LIKE 'CREATE TRIGGER approval_attestations_immutable_update BEFORE UPDATE%'
+           AND tgfoid = 'reject_approval_attestation_mutation'::regproc
+           AND pg_get_triggerdef(oid) ~
+               '^CREATE TRIGGER approval_attestations_immutable_update BEFORE UPDATE ON (public\.)?approval_attestations FOR EACH ROW EXECUTE FUNCTION reject_approval_attestation_mutation\(\)$'
     ) OR NOT EXISTS (
         SELECT 1
           FROM pg_trigger
          WHERE tgrelid = 'approval_attestations'::regclass
            AND tgname = 'approval_attestations_immutable_delete'
            AND tgenabled = 'O'
-           AND pg_get_triggerdef(oid) LIKE 'CREATE TRIGGER approval_attestations_immutable_delete BEFORE DELETE%'
+           AND tgfoid = 'reject_approval_attestation_mutation'::regproc
+           AND pg_get_triggerdef(oid) ~
+               '^CREATE TRIGGER approval_attestations_immutable_delete BEFORE DELETE ON (public\.)?approval_attestations FOR EACH ROW EXECUTE FUNCTION reject_approval_attestation_mutation\(\)$'
     ) OR NOT EXISTS (
         SELECT 1
           FROM pg_trigger
          WHERE tgrelid = 'production_line_versions'::regclass
            AND tgname = 'production_line_versions_immutable'
            AND tgenabled = 'O'
-           AND pg_get_triggerdef(oid) LIKE 'CREATE TRIGGER production_line_versions_immutable BEFORE DELETE OR UPDATE%'
+           AND tgfoid = 'reject_production_line_version_mutation'::regproc
+           AND pg_get_triggerdef(oid) ~
+               '^CREATE TRIGGER production_line_versions_immutable BEFORE (UPDATE OR DELETE|DELETE OR UPDATE) ON (public\.)?production_line_versions FOR EACH ROW EXECUTE FUNCTION reject_production_line_version_mutation\(\)$'
     ) THEN
         RAISE EXCEPTION 'immutable history trigger state is inconsistent';
     END IF;

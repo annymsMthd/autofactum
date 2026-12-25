@@ -261,10 +261,14 @@ where
                     policy_version, repository, pull_request_number, expected_head_sha,
                     discord_connection_id, discord_guild_id, discord_channel_id,
                     discord_thread_id
-             FROM human_approval_gates
-             WHERE factory_id = $1 AND status = 'waiting' AND delivery_id IS NULL
-               AND discord_connection_id IS NOT NULL
-             ORDER BY created_at, run_id, node_id LIMIT 1",
+             FROM human_approval_gates g
+             JOIN discord_connection_lifecycle c
+               ON (c.factory_id, c.connection_id) =
+                  (g.factory_id, g.discord_connection_id)
+             WHERE g.factory_id = $1 AND g.status = 'waiting'
+               AND g.delivery_id IS NULL AND g.discord_connection_id IS NOT NULL
+               AND c.status = 'ready' AND c.quarantine_reason IS NULL
+             ORDER BY g.created_at, g.run_id, g.node_id LIMIT 1",
         )
         .bind(factory_id)
         .fetch_optional(&self.pool)
@@ -484,9 +488,13 @@ where
              FROM human_approval_gates g
              JOIN provider_deliveries d
                ON (d.factory_id, d.id) = (g.factory_id, g.delivery_id)
+             JOIN discord_connection_lifecycle c
+               ON (c.factory_id, c.connection_id) =
+                  (g.factory_id, g.discord_connection_id)
              WHERE g.factory_id = $1
                AND g.status = 'waiting' AND g.reaction_watch_id IS NULL
                AND d.status = 'succeeded' AND d.provider_message_id IS NOT NULL
+               AND c.status = 'ready' AND c.quarantine_reason IS NULL
              ORDER BY g.created_at, g.run_id, g.node_id LIMIT 1",
         )
         .bind(factory_id)
@@ -576,11 +584,17 @@ where
                ON g.factory_id = w.factory_id
               AND g.run_id = w.gate_run_id AND g.node_id = w.gate_node_id
               AND g.reaction_watch_id = w.id
-             JOIN provider_deliveries d ON d.id = g.delivery_id
-             WHERE i.provider = 'discord' AND i.kind = 'reaction'
+             JOIN provider_deliveries d
+               ON (d.factory_id, d.id) = (g.factory_id, g.delivery_id)
+             JOIN discord_connection_lifecycle c
+               ON (c.factory_id, c.connection_id) =
+                  (g.factory_id, g.discord_connection_id)
+             WHERE i.factory_id = $1
+               AND i.provider = 'discord' AND i.kind = 'reaction'
                AND i.trusted = true AND i.consumed_at IS NULL
                AND i.emoji IN ('✅', '❌') AND g.status = 'waiting'
                AND w.status = 'active'
+               AND c.status = 'ready' AND c.quarantine_reason IS NULL
              ORDER BY i.received_at, i.id
              LIMIT 1
              FOR UPDATE OF i, g, w",

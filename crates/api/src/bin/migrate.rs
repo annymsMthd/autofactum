@@ -24,7 +24,13 @@ async fn main() -> anyhow::Result<()> {
         .filter(|version| !applied.contains(version))
         .collect();
 
+    let mode = std::env::args().nth(1);
     eprintln!("migration target database={database} pending={pending:?}");
+    match mode.as_deref() {
+        Some("--plan") => return Ok(()),
+        Some("--apply") => {}
+        _ => anyhow::bail!("choose exactly one explicit mode: --plan or --apply"),
+    }
     MIGRATOR.run(&pool).await.context("apply migrations")?;
     eprintln!("migration complete database={database}");
     Ok(())

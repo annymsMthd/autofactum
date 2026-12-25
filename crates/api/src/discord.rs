@@ -46,8 +46,6 @@ impl DiscordApiState {
         let rows = sqlx::query(
             "SELECT connection_id FROM discord_connection_lifecycle
              WHERE factory_id = $1 AND quarantine_reason IS NULL
-             UNION SELECT id AS connection_id FROM discord_connections
-             WHERE factory_id = $1
              ORDER BY connection_id",
         )
         .bind(factory_id)
