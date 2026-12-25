@@ -152,22 +152,49 @@ async fn github(State(remote): State<Arc<Mutex<Remote>>>, request: Request) -> R
 
 #[sqlx::test(migrations = "../storage/migrations")]
 async fn artifact_scheduler_exact_publication_approval_revocation_and_restart(pool: PgPool) {
-    exact_publication(pool, false, None).await;
+    exact_publication(pool, false, None, None).await;
 }
 
 #[sqlx::test(migrations = "../storage/migrations")]
 async fn artifact_scheduler_private_evidence_approval_and_restart(pool: PgPool) {
-    exact_publication(pool, true, None).await;
+    exact_publication(pool, true, None, None).await;
 }
 
 #[sqlx::test(migrations = "../storage/migrations")]
 #[ignore = "requires the compiled worker and pinned local Docker/Node/cache fixtures"]
 async fn artifact_scheduler_docker_capture_to_private_review_and_exact_pr(pool: PgPool) {
     let trial = Trial::capture(pool.clone()).await;
-    exact_publication(pool, true, Some(&trial)).await;
+    exact_publication(pool, true, Some(&trial), None).await;
 }
 
-async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&Trial>) {
+#[derive(Clone, Copy)]
+enum Revocation {
+    GrantAfterCommit,
+    ApprovalAfterBranch,
+    EvidenceAfterBranch,
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn artifact_scheduler_revoked_grant_stops_before_branch(pool: PgPool) {
+    exact_publication(pool, false, None, Some(Revocation::GrantAfterCommit)).await;
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn artifact_scheduler_changed_approval_stops_before_pr(pool: PgPool) {
+    exact_publication(pool, false, None, Some(Revocation::ApprovalAfterBranch)).await;
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn artifact_scheduler_revoked_evidence_stops_before_pr(pool: PgPool) {
+    exact_publication(pool, true, None, Some(Revocation::EvidenceAfterBranch)).await;
+}
+
+async fn exact_publication(
+    pool: PgPool,
+    with_evidence: bool,
+    capture: Option<&Trial>,
+    revocation: Option<Revocation>,
+) {
     let (changed_path, changed_content) = if capture.is_some() {
         (
             "frontend/src/docker-preflight-fixture.ts",
@@ -331,7 +358,43 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let router = Router::new().fallback(github).with_state(remote.clone());
+    let handler = {
+        let pool = pool.clone();
+        let grant = path.clone();
+        let evidence = input_path.clone();
+        move |state: State<Arc<Mutex<Remote>>>, request: Request| {
+            let (pool, grant, evidence) = (pool.clone(), grant.clone(), evidence.clone());
+            async move {
+                let boundary = request.method() == Method::POST
+                    && request.uri().path().ends_with(match revocation {
+                        Some(Revocation::GrantAfterCommit) => "/git/commits",
+                        _ => "/git/refs",
+                    });
+                let response = github(state, request).await;
+                // Change authority after the fixture accepted the write but
+                // before the adapter sees the acknowledgement.
+                if boundary {
+                    match revocation {
+                        Some(Revocation::GrantAfterCommit) => fs::remove_file(grant).unwrap(),
+                        Some(Revocation::ApprovalAfterBranch) => {
+                            sqlx::query(
+                                "UPDATE approval_requests SET action_sha256 = $1 WHERE run_id = $2",
+                            )
+                            .bind(vec![42_u8; 32])
+                            .bind(id.into_uuid())
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                        }
+                        Some(Revocation::EvidenceAfterBranch) => fs::remove_file(evidence).unwrap(),
+                        None => {}
+                    }
+                }
+                response
+            }
+        }
+    };
+    let router = Router::new().fallback(handler).with_state(remote.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let new_harness = || {
         let harness = Harness {
@@ -649,6 +712,43 @@ async fn exact_publication(pool: PgPool, with_evidence: bool, capture: Option<&T
         advance(new_harness()).await,
         Err(HarnessError::Candidate(HandoffError::Unresolved))
     ));
+    if let Some(revocation) = revocation {
+        let expected: &[_] = match revocation {
+            Revocation::GrantAfterCommit => &["/git/blobs", "/git/trees", "/git/commits"],
+            _ => &["/git/blobs", "/git/trees", "/git/commits", "/git/refs"],
+        };
+        let reads = {
+            let remote = remote.lock().unwrap();
+            assert_eq!(remote.writes, expected);
+            assert_eq!(remote.published_ref, expected.len() == 4);
+            assert!(remote.pull.is_none());
+            remote.reads
+        };
+        match revocation {
+            Revocation::GrantAfterCommit => restore(),
+            Revocation::ApprovalAfterBranch => {
+                update(pending.action_sha256).await.unwrap();
+            }
+            Revocation::EvidenceAfterBranch => install(&linked_body),
+        }
+        // Even restoring authority cannot turn an existing intent into a
+        // new write. Restart observes absent or branch-only state read-only.
+        assert!(matches!(
+            advance(new_harness()).await,
+            Err(HarnessError::Candidate(error))
+                if error == if expected.len() == 3 { HandoffError::Unresolved } else { HandoffError::RemoteDrift }
+        ));
+        let nodes = db.load_node_executions(id).await.unwrap();
+        let pr = nodes.iter().find(|node| node.node_id == "pr").unwrap();
+        assert_eq!(pr.status, NodeExecutionStatus::Running);
+        assert!(pr.output.is_none());
+        let remote = remote.lock().unwrap();
+        assert!(remote.reads > reads);
+        assert_eq!(remote.writes, expected);
+        assert!(remote.pull.is_none());
+        server.abort();
+        return;
+    }
     // Partial readback is not permission to send again, even on a new worker.
     let accepted = remote.lock().unwrap().pull.take().unwrap();
     if let Some(trial) = capture {
@@ -835,6 +935,10 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool, real_litellm: bool
     let database = pool.connect_options();
     let database_name = PgConnectOptions::get_database(&database).unwrap();
     let mut fixture = Fixture::setup(pool.clone(), None).await;
+    if deployed {
+        // The ordinary Docker review path does not use a script runner token.
+        fs::remove_file(fixture.root.path().join("candidate-token")).unwrap();
+    }
     let source = &fixture.grant.local_repository;
     let archive = Command::new("git")
         .args([
@@ -1009,8 +1113,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool, real_litellm: bool
             tokio::spawn(async move { axum::serve(socket, app).await.unwrap() })
         });
     let token = if let Some((path, _)) = &deployment {
-        let secrets = fixture.root.path().join("secrets");
-        fs::DirBuilder::new().mode(0o700).create(&secrets).unwrap();
+        let secrets = path.join("worker-secrets");
         fs::copy(
             path.join("app-key/github-app.pem"),
             secrets.join("github-app.pem"),
@@ -1288,6 +1391,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool, real_litellm: bool
             "ingress".into(),
             database_name.into(),
             id.into_uuid().to_string(),
+            root.display().to_string(),
         ])
         .await;
         let (addr, mtls_addr) = ports.trim().split_once('\n').unwrap();
@@ -1295,7 +1399,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool, real_litellm: bool
             let mut builder = reqwest::Client::builder()
                 .tls_built_in_root_certs(false)
                 .no_proxy()
-                .timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(90))
                 .add_root_certificate(
                     reqwest::Certificate::from_pem(&fs::read(path.join("ca.crt")).unwrap())
                         .unwrap(),
@@ -1689,7 +1793,9 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool, real_litellm: bool
         assert_eq!(approval.node_id, "pr");
         let route = format!("/v1/runs/{}/approvals/pr", id.into_uuid());
         let target = format!("{mtls}{route}");
-        let payload = json!({"decision":"approve", "action_sha256":hex(approval.action_sha256)});
+        let action_digest = hex(approval.action_sha256);
+        let review_url = format!("{target}/review/{action_digest}");
+        let mut payload = json!({"decision":"approve", "action_sha256":action_digest, "inspection_id":Uuid::nil()});
         let mut spoofed = payload.clone();
         spoofed["decided_by"] = json!("spoofed-admin");
         let reviewer = client(Some("reviewer"));
@@ -1714,6 +1820,88 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool, real_litellm: bool
                 (_, result) => panic!("unexpected certificate result: {result:?}"),
             }
         }
+        for identity in [None, Some("rogue"), Some("ungranted")] {
+            let result = client(identity).get(&review_url).send().await;
+            if let Ok(response) = result {
+                assert!(matches!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+                ));
+            }
+        }
+        for url in [
+            format!("{base}{route}/review/{action_digest}"),
+            format!("{review_url}?ignored=1"),
+            review_url.replace("/approvals/pr/", "/approvals/test/"),
+            review_url.replace(
+                &id.into_uuid().to_string(),
+                "00000000-0000-4000-8000-000000000087",
+            ),
+        ] {
+            assert_eq!(
+                reviewer.get(url).send().await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            reviewer
+                .get(&review_url)
+                .header("x-canary-principal", "canary-reviewer")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let inspect = || async {
+            let response = reviewer.get(&review_url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+            let review: Value = response.json().await.unwrap();
+            assert_eq!(review["runId"], json!(id.into_uuid()));
+            assert_eq!(review["nodeId"], "pr");
+            assert_eq!(review["actionSha256"], action_digest);
+            assert_eq!(review["repository"], REPOSITORY);
+            assert_eq!(review["baseSha"], fixture.grant.inspected_base);
+            assert_eq!(review["treeSha"], docker_grant["candidate"]["tree_sha"]);
+            assert_eq!(review["test"]["profile"], docker_grant["profile"]);
+            assert_eq!(review["test"]["result"], "passed");
+            let diff = review["diff"].as_str().unwrap();
+            // Compare the complete edit against the pinned source and the
+            // validated producer output, never a marker in context lines.
+            let replacement = if real_litellm {
+                producer_output["changes"][0]["edits"][0]["replacement"]
+                    .as_str()
+                    .unwrap()
+            } else {
+                "Docker Deployment Rehearsal"
+            };
+            let before = original
+                .as_ref()
+                .unwrap()
+                .lines()
+                .find(|line| line.contains(OLD))
+                .unwrap();
+            let after = before.replacen(OLD, replacement, 1);
+            let expected = [
+                format!("--- a/{changed_path}"),
+                format!("+++ b/{changed_path}"),
+                format!("-{before}"),
+                format!("+{after}"),
+            ];
+            assert!(
+                diff.lines()
+                    .filter(|line| line.starts_with(['+', '-']))
+                    .eq(expected.iter().map(String::as_str)),
+                "private diff did not match the exact single-file edit"
+            );
+            let png = STANDARD
+                .decode(review["png"]["contentBase64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(png, fs::read(slot.path().join("review.png")).unwrap());
+            assert_eq!(review["png"]["sha256"], hex(Sha256::digest(&png).into()));
+            review["inspectionId"].clone()
+        };
         for (name, value) in [
             ("x-canary-principal", "canary-reviewer"),
             ("x-canary-principal", "spoofed-admin"),
@@ -1773,9 +1961,44 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool, real_litellm: bool
             database_name.into(),
             id.into_uuid().to_string(),
             spoofed.to_string(),
+            hex(approval.action_sha256),
         ])
         .await;
         let decide = |body: Value| reviewer.post(&target).json(&body).send();
+        for decision in ["approve", "reject"] {
+            let mut uninspected = payload.clone();
+            uninspected["decision"] = json!(decision);
+            assert_eq!(
+                decide(uninspected).await.unwrap().status(),
+                StatusCode::CONFLICT
+            );
+        }
+        payload["inspection_id"] = inspect().await;
+        let slot_grant = slot.path().join("grant.json");
+        fs::remove_file(&slot_grant).unwrap();
+        assert_eq!(
+            reviewer.get(&review_url).send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let mut revoked_rejection = payload.clone();
+        revoked_rejection["decision"] = json!("reject");
+        assert_eq!(
+            decide(revoked_rejection).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        write(&slot_grant, &proposed);
+        assert_eq!(
+            decide(payload.clone()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        payload["inspection_id"] = inspect().await;
+        fs::remove_file(&grant_path).unwrap();
+        assert_eq!(
+            decide(payload.clone()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        write(&grant_path, &grant_bytes);
+        payload["inspection_id"] = inspect().await;
         let mut stale = payload.clone();
         stale["action_sha256"] = json!(hex([0; 32]));
         assert_eq!(decide(stale).await.unwrap().status(), StatusCode::CONFLICT);
@@ -2063,6 +2286,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool, real_litellm: bool
                 &hex(approval.action_sha256),
                 &image_sha,
                 HEAD,
+                root.to_str().unwrap(),
             ])
             .output()
             .await

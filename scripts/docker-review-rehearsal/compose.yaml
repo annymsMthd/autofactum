@@ -33,14 +33,20 @@ services:
       context: "${REHEARSAL_ROOT:?}/images"
       dockerfile: "${REHEARSAL_DOCKERFILE:?}"
       target: api
+      args:
+        WORKER_RUNTIME: "${REHEARSAL_WORKER_RUNTIME:?}"
       network: none
     environment:
       <<: *database
       REHEARSAL_RUN: "${REHEARSAL_RUN:-}"
+      REHEARSAL_CANDIDATE_ROOT: "${REHEARSAL_CANDIDATE_ROOT:-}"
+      REHEARSAL_EVIDENCE_ROOT: "${REHEARSAL_ROOT:?}/evidence"
       NO_PROXY: 127.0.0.1
     volumes:
       - "${REHEARSAL_ROOT:?}/api-root:/evidence:ro"
       - "${REHEARSAL_ROOT:?}/evidence/published:/evidence/published:ro"
+      - "${REHEARSAL_ROOT:?}/private:${REHEARSAL_ROOT:?}/private:ro"
+      - "${REHEARSAL_ROOT:?}/evidence:${REHEARSAL_ROOT:?}/evidence:ro"
 
       - "${REHEARSAL_ROOT:?}/decision:/decision"
       - "${REHEARSAL_ROOT:?}/app-key:/rehearsal-key:ro"
@@ -102,6 +108,7 @@ services:
     volumes:
       - "${REHEARSAL_ROOT:?}/peers:/rehearsal-peers:ro"
       - "${REHEARSAL_ROOT:?}/private:${REHEARSAL_ROOT:?}/private"
+      - "${REHEARSAL_ROOT:?}/worker-secrets:${REHEARSAL_CANDIDATE_ROOT:-/worker-placeholder}/secrets:ro"
       - "${REHEARSAL_ROOT:?}/evidence:${REHEARSAL_ROOT:?}/evidence"
 
 volumes:

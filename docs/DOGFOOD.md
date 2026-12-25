@@ -1357,11 +1357,44 @@ credentials.
 
 #### Disposable Docker deployment rehearsal (#87)
 
+The disabled-by-default Docker rehearsal exposes the pending review only on
+the certificate listener, for the selected Run's manual `pr` node. Use the
+disposable reviewer certificate and trust only the disposable CA. On the
+ordinary read listener, find the pending action digest in `/v1/approvals`;
+Run status remains visible there, but protected producer/test output and
+diagnostics are not returned.
+
+1. On the certificate listener, make an exact
+   `GET /v1/runs/RUN/approvals/pr/review/ACTION_SHA256` (no query string).
+   Review the complete `diff` as plain text, compare `baseSha` and `treeSha`,
+   check the passing test profile and receipt, and decode
+   `png.contentBase64` to view the original scanned PNG. Compare its digest
+   to `png.sha256`. Treat all candidate content as untrusted data.
+2. On the same certificate listener, POST to `/v1/runs/RUN/approvals/pr`
+   with `Content-Type: application/json` and
+   `{"decision":"approve","action_sha256":"ACTION_SHA256","inspection_id":"INSPECTION_ID"}`.
+   Use `reject` instead of `approve` to reject the same inspected action.
+   Never send an actor in the request. Only the certificate principal can
+   decide. HTTP 204 records the decision; the worker alone can continue.
+3. The inspection ID is single-use, expires after five minutes, and is
+   invalidated by a newer inspection or API restart. The API rechecks the
+   exact pending approval row, Run and slot grants, test proof, tree and PNG
+   before deciding. If the POST is denied or its result is uncertain, check
+   the Run before inspecting again. Do not retry an old receipt. The
+   receipt proves this payload was issued to the certificate principal,
+   not that a human read it.
+
+The HTTPS response is private/no-store; do not log it, forward it to another
+service, or store it in a shared workspace. The API reads disposable
+candidate and evidence data through read-only mounts. The worker credential
+mount is separate and unavailable to the review API. This fixture does not
+install production ingress, a reviewer enrollment/revocation workflow, or a
+review UI for the pre-publication payload.
+
 From a trusted Linux amd64 Docker/cgroup-v2 operator checkout, preload the
-pinned Build/Browser, Nginx and PostgreSQL images, the local
-`debian:bookworm-slim` API base, and a trusted Debian Bookworm worker base
-with `git`, `tesseract-ocr` and `tesseract-ocr-eng` already installed.
-Tag the worker base `autofactum-docker-review-runtime:local` or set
+pinned Build/Browser, Nginx and PostgreSQL images and a trusted Debian
+Bookworm API/worker base with `git`, `tesseract-ocr` and
+`tesseract-ocr-eng` already installed. Tag this base `autofactum-docker-review-runtime:local` or set
 `AUTOFACTUM_REHEARSAL_WORKER_RUNTIME` to its local image reference.
 Preparing those inputs is separate; the rehearsal builds with networking
 disabled and does not pull service images. Then run:
@@ -1427,8 +1460,10 @@ rejects body-supplied actors, and uses the real pending-digest transaction;
 only the continuous worker advances the Run. The fixture verifies that
 anonymous, untrusted and ungranted certificates, spoofed actors, wrong
 routes, direct TCP POST and stale digest attempts leave the exact manual
-approval pending, with no decision event or simulated PR write. Exact approval
-records one decision as the certificate principal; replay is denied.
+approval pending, with no decision event or simulated PR write. The certificate principal must first retrieve the private exact diff,
+tree, passing profile/receipt and PNG. Both decisions revalidate current
+proof and grants; the fixture exercises revoked-grant denials and an exact
+approval that records one decision. Replay is denied.
 
 The mock accepts one exact PR but returns a broken acknowledgement and
 withholds readback. The test stops the worker before private publication,

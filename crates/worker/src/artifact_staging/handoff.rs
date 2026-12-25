@@ -139,6 +139,12 @@ impl ArtifactPullRequest {
         &self.test == test
     }
 
+    pub(crate) fn matches_docker_proof(&self, receipt: &[u8; 32], screenshot: &[u8; 32]) -> bool {
+        self.test.docker_review.as_ref().is_some_and(|binding| {
+            &binding.receipt_sha256 == receipt && &binding.screenshot_sha256 == screenshot
+        })
+    }
+
     pub fn modes(&self) -> &BTreeMap<String, String> {
         &self.modes
     }
