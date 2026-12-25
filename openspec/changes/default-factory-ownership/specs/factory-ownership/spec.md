@@ -21,6 +21,10 @@ The system SHALL classify every application table as directly Factory-owned, ind
 - **WHEN** a connection credential is deleted while its lifecycle tombstone or standalone provider watch remains without a Run or gate parent
 - **THEN** the history retains direct Factory ownership through the durable connection registry and remains valid without inventing a live credential parent
 
+#### Scenario: Interrupted legacy connection setup is reconciled
+- **WHEN** legacy credential or allowlist rows exist without a lifecycle row because setup stopped between commits
+- **THEN** migration creates the missing durable registry parent in the same default Factory without losing configuration or history
+
 ### Requirement: Legacy data belongs to one deterministic default Factory
 The migration SHALL create or reuse one stable default Factory and assign every legacy Factory-owned record to it without changing existing record identifiers, references, ordering, or execution history.
 
@@ -61,6 +65,10 @@ The system SHALL reject a write when any referenced Factory-owned records do not
 #### Scenario: Consistent default-Factory operation
 - **WHEN** existing single-Factory API and worker paths create and advance records after migration
 - **THEN** they preserve the default Factory owner and existing externally observable behavior
+
+#### Scenario: Bound service refuses a foreign complete chain
+- **WHEN** a disabled Factory has a complete internally consistent Run, evidence grant, settings, and integration chain
+- **THEN** an API bound to the enabled default Factory refuses access to that chain even when repository and token values overlap
 
 ### Requirement: Ownership migration is recoverable and evidenced
 The migration procedure SHALL run on a database copy, record before-and-after reconciliation evidence, fail closed on inconsistencies, and provide a verified restoration path before live migration is considered.

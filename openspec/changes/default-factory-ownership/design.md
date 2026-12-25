@@ -39,6 +39,8 @@ The ownership inventory is:
 
 `_sqlx_migrations` is migration-engine metadata and is reported separately, not treated as application data. `discord_connection_lifecycle` is the durable Factory-scoped registry for a connection ID because its disconnected tombstone intentionally survives deletion of `discord_connections` credential metadata. The credential row references the lifecycle row, not the reverse. `discord_reaction_watches` is direct because a watch may be created before any Run or gate exists; its non-null connection ID references the durable lifecycle registry, while optional gate and delivery references must match its Factory when present. Historical provider interactions, links, verifications, and attestations that retain a connection ID use the same durable registry. Provider identity relationships remain Factory-scoped; the person record remains installation-wide.
 
+Before adding those references, migration builds the registry from the union of lifecycle rows and every persisted connection-ID source. A missing lifecycle row with live credential metadata is inserted as `ready`; a history-only ID is inserted as `disconnected`. Existing lifecycle state wins. The verifier reports source counts and rejects one connection ID mapped to conflicting Factory owners. This preserves valid setup interrupted after credential/allowlist commit and history retained after disconnect.
+
 The inventory is encoded in a version-controlled verifier rather than only this design table. The verifier compares its manifest with the live schema and fails if a future application table is unclassified.
 
 Alternative: assign `human_identities` to one Factory. Rejected because the same person can later be a member of multiple Factories without the identity record itself conferring access.
@@ -49,6 +51,8 @@ All Factory-owned operational tables receive a non-null `factory_id` after backf
 `approval_attestations` and `production_line_versions` already reject all row updates through immutability triggers. The migration locks both tables, disables only the named user update trigger (retaining delete protection where separately defined), backfills `factory_id`, adds constraints, and re-enables the trigger within the same transaction. It asserts the expected trigger definitions before touching them and their enabled state afterward. A failure rolls the entire transaction back. Populated fixtures prove content/stable-key hashes are unchanged and that ordinary updates and deletes still fail after migration.
 
 Existing global singleton and uniqueness constraints become Factory-scoped, for example `(factory_id, singleton)`, `(factory_id, provider)`, and Factory-scoped provider idempotency keys. Existing external IDs remain unchanged. The migration does not rewrite primary identifiers, JSON payloads, timestamps, event sequence numbers, attempts, or receipts.
+
+After migration, connection configuration creates or locks the lifecycle parent, credential metadata, and destination allowlist in one database transaction, ending in `ready`. Secret-file staging is reconciled around that transaction and cannot expose a ready row without the file. Disconnect deletes credential metadata (preserving the existing cascade that removes destinations) and marks lifecycle `disconnected` in one database transaction; watches and other history continue to reference lifecycle. Tests inject failure between each step and prove no parentless database state or leaked destination survives.
 
 Alternative: put `factory_id` only on roots and rely on joins. Rejected because bridge tables with multiple parents could connect different owners, direct writes would not fail uniformly, and the next isolation milestone would require expensive ambiguous joins. Alternative: application-only checks. Rejected because workers and repair tools can bypass them.
 
@@ -79,9 +83,9 @@ The implementation must test PostgreSQL's actual dependency order. It must not d
 Alternative: multiple deploys with dual-write nullable columns. Deferred until scale requires it; the current database is small and issue acceptance requires a controlled copy rehearsal, while a partial nullable state would permit ambiguous writes.
 
 ### 7. Preserve direct-SQL evidence grant compatibility
-The candidate evidence ACL is operator-provisioned with direct SQL rather than through `PgRunRepository`. Update the documented grant/revoke statement and HTTPS rehearsal to include the Factory resolved from the target Run. The download authorization query joins publication, grant, Run, node, approval, Automation settings, and GitHub connection on the same `factory_id`; it never chooses an installation-wide singleton.
+The candidate evidence ACL is operator-provisioned with direct SQL rather than through `PgRunRepository`. Update the documented grant/revoke statement and HTTPS rehearsal to include the Factory resolved from the target Run. The download authorization function accepts the API repository's resolved `FactoryId` and filters the requested Run and every joined publication, grant, node, approval, Automation setting, and GitHub connection by that exact value; same-Factory joins alone are not sufficient. It never chooses an installation-wide singleton.
 
-Compatibility tests provision and revoke a default-Factory grant exactly as operators do today, then prove download succeeds only with matching default-Factory settings and GitHub connection. A disabled fixture Factory with the same repository and token hash must not satisfy or confuse the join.
+Compatibility tests provision and revoke a default-Factory grant exactly as operators do today, then prove download succeeds only with matching default-Factory settings and GitHub connection. A disabled fixture Factory with the same repository and token hash must not satisfy or confuse the default-Factory join. A second negative test requests the disabled Factory's own internally complete Run and authorization chain through the default-bound API and requires denial.
 
 ### 8. Verify with a manifest and cryptographic reconciliation
 A copy-only verifier captures before and after:
@@ -115,12 +119,12 @@ A destructive down migration is rejected because it could silently discard Facto
 
 ## Migration Plan
 1. Build a synthetic populated pre-ownership fixture covering every table and ownership path; capture the baseline manifest and digests.
-2. Back up a disposable populated database and verify the backup can be listed and restored.
+2. Back up a disposable populated database and verify the backup can be listed and restored. Include interrupted legacy Discord setup (credentials/allowlist without lifecycle), a retained watch after disconnect, and an internally complete disabled-Factory evidence chain in fixtures.
 3. Start candidate API and standard worker against the pending pre-ownership schema; verify both refuse without changing schema or migration version.
 4. Invoke the dedicated migrator against the disposable copy, apply all migrations in one transaction, and run reconciliation.
 5. Repeat on an empty database and rerun setup/reconciliation without data changes.
 6. Attempt ownerless, invalid-orphan, and cross-Factory writes through repositories and direct SQL; require atomic rejection while preserving valid disconnected tombstones and watches retained after credential deletion. Verify immutable approval attestations and line versions reject updates/deletes after backfill.
-7. Provision and revoke evidence grants through the documented direct-SQL path; verify Factory-matched download joins and disabled-Factory denial.
+7. Provision and revoke evidence grants through the documented direct-SQL path; verify explicit API-bound Factory filtering, overlapping values denial, and denial of the disabled Factory's own otherwise-complete chain.
 8. Start the candidate API and workers bound to the default Factory and run existing storage, approval, provider, and recovery smoke tests.
 9. Restore the pre-migration backup into a new database, compare the baseline, and run the prior application version's smoke tests.
 10. Retain sanitized hashes, timings, Factory Run linkage, unsupported-step notes, and cleanup proof for independent review. Do not apply to the live database or enable another Factory.
