@@ -32,19 +32,21 @@ The ownership inventory is:
 | Class | Tables | Owning path |
 | --- | --- | --- |
 | Installation-wide | `factories`, `human_identities` | installation root; identity alone grants no Factory access |
-| Factory roots | `blueprint_versions`, `workflow_runs`, `production_lines`, `automation_settings`, `github_app_connections`, `github_app_setup_states`, `github_merge_app_connections`, `github_merge_app_setup_states`, `github_merge_app_candidates`, `model_provider_connections`, `discord_connections`, `discord_connection_lifecycle`, `discord_reaction_watches`, `provider_identity_links`, `provider_identity_verifications`, `provider_interactions`, `human_approval_ineligible_identities` | direct `factory_id`; lifecycle tombstones and standalone watches remain valid without live parents |
+| Factory roots | `blueprint_versions`, `workflow_runs`, `production_lines`, `automation_settings`, `github_app_connections`, `github_app_setup_states`, `github_merge_app_connections`, `github_merge_app_setup_states`, `github_merge_app_candidates`, `model_provider_connections`, `discord_connection_lifecycle`, `discord_reaction_watches`, `provider_identity_links`, `provider_identity_verifications`, `provider_interactions`, `human_approval_ineligible_identities` | direct `factory_id`; lifecycle is the durable connection registry and standalone watches remain valid without Run or gate parents |
 | Line descendants | `production_line_drafts`, `production_line_versions` | `production_lines` |
-| Discord descendants | `discord_connection_destinations` | `discord_connections` |
+| Discord descendants | `discord_connections`, `discord_connection_destinations` | durable `discord_connection_lifecycle`; credential metadata and allowlist may be removed while lifecycle/history survives |
 | Run descendants | `run_events`, `approval_requests`, `node_executions`, `external_work_items`, `provider_operations`, `pull_request_approval_gates`, `human_approval_gates`, `provider_deliveries`, `approval_attestations`, `github_merge_executions`, `candidate_test_intakes`, `candidate_test_receipts`, `candidate_evidence_publications`, `candidate_evidence_read_grants` | `workflow_runs`, sometimes with an additional connection or node parent |
 
-`_sqlx_migrations` is migration-engine metadata and is reported separately, not treated as application data. `discord_connection_lifecycle` is a direct Factory root because its disconnected tombstone intentionally survives credential deletion. `discord_reaction_watches` is also direct: a watch may be created before any Run or gate exists, while optional gate, delivery, and connection references must match its Factory when present. Provider identity relationships remain Factory-scoped because their verification and interaction provenance depends on a Factory-owned connection; the person record remains installation-wide.
+`_sqlx_migrations` is migration-engine metadata and is reported separately, not treated as application data. `discord_connection_lifecycle` is the durable Factory-scoped registry for a connection ID because its disconnected tombstone intentionally survives deletion of `discord_connections` credential metadata. The credential row references the lifecycle row, not the reverse. `discord_reaction_watches` is direct because a watch may be created before any Run or gate exists; its non-null connection ID references the durable lifecycle registry, while optional gate and delivery references must match its Factory when present. Historical provider interactions, links, verifications, and attestations that retain a connection ID use the same durable registry. Provider identity relationships remain Factory-scoped; the person record remains installation-wide.
 
 The inventory is encoded in a version-controlled verifier rather than only this design table. The verifier compares its manifest with the live schema and fails if a future application table is unclassified.
 
 Alternative: assign `human_identities` to one Factory. Rejected because the same person can later be a member of multiple Factories without the identity record itself conferring access.
 
 ### 3. Materialize Factory keys where they enforce joins, even for semantic descendants
-All Factory-owned operational tables receive a non-null `factory_id` after backfill. Semantic descendants still derive ownership from their parent, but the materialized key enables indexed filtering and composite foreign keys. Parent tables expose unique `(factory_id, key...)` constraints. Child references include `factory_id`, so PostgreSQL rejects a child or bridge row whose Run, node, connection, line, approval, or evidence parent belongs to another Factory. Detached lifecycle tombstones and standalone reaction watches use their own direct key; optional parent references become composite only when populated.
+All Factory-owned operational tables receive a non-null `factory_id` after backfill. Semantic descendants still derive ownership from their parent, but the materialized key enables indexed filtering and composite foreign keys. Parent tables expose unique `(factory_id, key...)` constraints. Child references include `factory_id`, so PostgreSQL rejects a child or bridge row whose Run, node, connection, line, approval, or evidence parent belongs to another Factory. Lifecycle rows and standalone reaction watches use their own direct key; credential metadata and historical connection references point to lifecycle, and optional Run/gate/delivery parents become composite only when populated.
+
+`approval_attestations` and `production_line_versions` already reject all row updates through immutability triggers. The migration locks both tables, disables only the named user update trigger (retaining delete protection where separately defined), backfills `factory_id`, adds constraints, and re-enables the trigger within the same transaction. It asserts the expected trigger definitions before touching them and their enabled state afterward. A failure rolls the entire transaction back. Populated fixtures prove content/stable-key hashes are unchanged and that ordinary updates and deletes still fail after migration.
 
 Existing global singleton and uniqueness constraints become Factory-scoped, for example `(factory_id, singleton)`, `(factory_id, provider)`, and Factory-scoped provider idempotency keys. Existing external IDs remain unchanged. The migration does not rewrite primary identifiers, JSON payloads, timestamps, event sequence numbers, attempts, or receipts.
 
@@ -68,9 +70,9 @@ The ownership migration:
 2. Adds nullable Factory columns and new composite candidate keys.
 3. Locks affected tables against concurrent writes for the short copy rehearsal.
 4. Backfills roots and descendants to the default Factory.
-5. Runs pre-constraint assertions for orphans, duplicate defaults, mismatched parent paths, and unchanged counts.
-6. Adds composite foreign keys, Factory-scoped uniqueness, indexes, and `NOT NULL`.
-7. Records only the normal SQLx migration version; reconciliation evidence is external and sanitized.
+5. Runs pre-constraint assertions for invalid orphans, duplicate defaults, mismatched parent paths, expected immutable-trigger definitions, and unchanged counts.
+6. Performs the narrowly scoped immutable-table backfill described above, then adds composite foreign keys, Factory-scoped uniqueness, indexes, and `NOT NULL`.
+7. Re-enables and verifies immutable triggers before commit and records only the normal SQLx migration version; reconciliation evidence is external and sanitized.
 
 The implementation must test PostgreSQL's actual dependency order. It must not disable foreign keys or use deferred cleanup after application traffic resumes.
 
@@ -104,6 +106,8 @@ A destructive down migration is rejected because it could silently discard Facto
 - **[Large constraint change can lock tables]** → Rehearse on a populated copy, measure lock duration and require an idle maintenance window before separately authorized live use.
 - **[A missed table creates an ownership hole]** → Compare a checked-in manifest with `information_schema` and fail strict tests on unclassified tables.
 - **[Redundant Factory keys can drift]** → Enforce composite foreign keys in PostgreSQL and test direct SQL bypasses.
+- **[Backfill can weaken immutable history]** → Disable only named update triggers under a transaction lock, verify definitions/state, compare content hashes, and prove update/delete rejection after commit.
+- **[Deleted Discord credentials can orphan history]** → Use lifecycle tombstones as the durable Factory-scoped connection registry and test retained watches plus foreign-Factory rejection.
 - **[Factory-scoped uniqueness changes conflict semantics]** → Preserve behavior inside the default Factory and add explicit same-Factory conflict tests.
 - **[Old binaries cannot insert required keys]** → Treat database restore and old-binary smoke as the only supported application rollback.
 - **[Installation-wide identity could be mistaken for access]** → Keep authorization out of identity records and state explicitly that identity grants no Factory membership.
@@ -115,7 +119,7 @@ A destructive down migration is rejected because it could silently discard Facto
 3. Start candidate API and standard worker against the pending pre-ownership schema; verify both refuse without changing schema or migration version.
 4. Invoke the dedicated migrator against the disposable copy, apply all migrations in one transaction, and run reconciliation.
 5. Repeat on an empty database and rerun setup/reconciliation without data changes.
-6. Attempt ownerless, invalid-orphan, and cross-Factory writes through repositories and direct SQL; require atomic rejection while preserving valid disconnected tombstones and standalone watches.
+6. Attempt ownerless, invalid-orphan, and cross-Factory writes through repositories and direct SQL; require atomic rejection while preserving valid disconnected tombstones and watches retained after credential deletion. Verify immutable approval attestations and line versions reject updates/deletes after backfill.
 7. Provision and revoke evidence grants through the documented direct-SQL path; verify Factory-matched download joins and disabled-Factory denial.
 8. Start the candidate API and workers bound to the default Factory and run existing storage, approval, provider, and recovery smoke tests.
 9. Restore the pre-migration backup into a new database, compare the baseline, and run the prior application version's smoke tests.

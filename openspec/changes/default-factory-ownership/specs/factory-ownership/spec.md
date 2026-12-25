@@ -18,8 +18,8 @@ The system SHALL classify every application table as directly Factory-owned, ind
 - **THEN** its Factory is deterministically resolved through enforced references to the owning Run or resource
 
 #### Scenario: Detached operational history remains valid
-- **WHEN** a disconnected integration tombstone or standalone provider watch has no live connection, Run, or gate parent
-- **THEN** it retains direct Factory ownership and remains valid without inventing a missing parent
+- **WHEN** a connection credential is deleted while its lifecycle tombstone or standalone provider watch remains without a Run or gate parent
+- **THEN** the history retains direct Factory ownership through the durable connection registry and remains valid without inventing a live credential parent
 
 ### Requirement: Legacy data belongs to one deterministic default Factory
 The migration SHALL create or reuse one stable default Factory and assign every legacy Factory-owned record to it without changing existing record identifiers, references, ordering, or execution history.
@@ -31,6 +31,10 @@ The migration SHALL create or reuse one stable default Factory and assign every 
 #### Scenario: Migration rerun
 - **WHEN** ownership migration or its reconciliation procedure is rerun after success
 - **THEN** it selects the same default Factory, creates no duplicate ownership records, and reports no new data changes
+
+#### Scenario: Immutable history remains protected
+- **WHEN** legacy approval attestations and published Production Line versions receive their Factory owner during migration
+- **THEN** their existing content and identifiers remain unchanged and ordinary updates or deletes are still rejected after migration
 
 ### Requirement: Clean installations enforce ownership from the first write
 A newly initialized database SHALL contain the default Factory and SHALL require valid Factory ownership for all Factory-owned roots while preserving enforced ownership through descendants.
