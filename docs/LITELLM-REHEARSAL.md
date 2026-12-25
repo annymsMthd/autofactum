@@ -224,3 +224,19 @@ The parser accepts these four prompt-only counters only as integer zero
 when present, and requires both cache aliases together. Null, positive,
 partial cache pairs, duplicates and unknown fields remain rejected.
 Synthetic reproduction does not establish which field the live run saw.
+
+### Prompt field diagnostics after 998559e
+
+The isolated 998559e + 88bd675 run again rejected an unknown prompt detail.
+Its discarded key cannot be recovered. In offline synthetic Responses
+conversion followed by model_dump_with_preserved_fields(exclude_unset=True),
+the basic prompt details contained only cached_tokens. Separate inputs
+preserved cached_tokens_details and cache_type respectively. Neither is
+confirmed as the live cause.
+
+For the nine remaining known PromptTokensDetailsWrapper fields, the worker
+reports a fixed prompt_details_rejected_<schema field> code. Arbitrary
+extensions still return prompt_details_unknown_field. No field value,
+raw path, arbitrary key or body is logged. All nine fields remain rejected.
+The PostgreSQL fixture checks the stored reason and redaction with a
+synthetic nested cached_tokens_details object.

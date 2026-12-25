@@ -48,6 +48,24 @@ pub enum CompletionRejection {
     UsageUnknownField,
     #[error("prompt_details_unknown_field")]
     PromptDetailsUnknownField,
+    #[error("prompt_details_rejected_cache_creation_token_details")]
+    PromptCacheCreationTokenDetails,
+    #[error("prompt_details_rejected_character_count")]
+    PromptCharacterCount,
+    #[error("prompt_details_rejected_query_count")]
+    PromptQueryCount,
+    #[error("prompt_details_rejected_video_length_seconds")]
+    PromptVideoLengthSeconds,
+    #[error("prompt_details_rejected_image_count")]
+    PromptImageCount,
+    #[error("prompt_details_rejected_audio_length_seconds")]
+    PromptAudioLengthSeconds,
+    #[error("prompt_details_rejected_cached_tokens_details")]
+    PromptCachedTokensDetails,
+    #[error("prompt_details_rejected_tool_use_tokens")]
+    PromptToolUseTokens,
+    #[error("prompt_details_rejected_cache_type")]
+    PromptCacheType,
     #[error("completion_details_unknown_field")]
     CompletionDetailsUnknownField,
     #[error("tool_usage_unknown_field")]
@@ -313,7 +331,7 @@ fn classify_completion_error(
     let finish_null = detail.starts_with("invalid type: null,");
     let mut path = error.path().iter();
     if unknown {
-        // Drop the unknown leaf. Match only known parent sections; never
+        // Isolate the unknown leaf. Match only fixed schema names; never
         // format a peer-controlled key, index, or path into a diagnostic.
         let parents: Vec<_> = path
             .by_ref()
@@ -328,7 +346,22 @@ fn classify_completion_error(
             ["choices", "[]", "message"] => MessageUnknownField,
             ["choices", "[]"] => ChoiceUnknownField,
             ["usage"] => UsageUnknownField,
-            ["usage", "prompt_tokens_details"] => PromptDetailsUnknownField,
+            ["usage", "prompt_tokens_details"] => match path.next() {
+                // Diagnostic only: these fields remain forbidden. Never echo arbitrary keys.
+                Some(Map { key }) => match key.as_str() {
+                    "cache_creation_token_details" => PromptCacheCreationTokenDetails,
+                    "character_count" => PromptCharacterCount,
+                    "query_count" => PromptQueryCount,
+                    "video_length_seconds" => PromptVideoLengthSeconds,
+                    "image_count" => PromptImageCount,
+                    "audio_length_seconds" => PromptAudioLengthSeconds,
+                    "cached_tokens_details" => PromptCachedTokensDetails,
+                    "tool_use_tokens" => PromptToolUseTokens,
+                    "cache_type" => PromptCacheType,
+                    _ => PromptDetailsUnknownField,
+                },
+                _ => PromptDetailsUnknownField,
+            },
             ["usage", "completion_tokens_details"] => CompletionDetailsUnknownField,
             ["tool_usage"] => ToolUsageUnknownField,
             ["tool_usage", "web_search"] => WebSearchUnknownField,
@@ -687,6 +720,42 @@ mod tests {
     fn completion(content: &str) -> Value {
         json!({"object":"chat.completion","choices":[{"index":0,"finish_reason":"stop",
             "message":{"role":"assistant","content":content,"tool_calls":null}}]})
+    }
+
+    #[test]
+    fn litellm_prompt_diagnostics_only_identify_known_schema_keys() {
+        for field in [
+            "cache_creation_token_details",
+            "character_count",
+            "query_count",
+            "video_length_seconds",
+            "image_count",
+            "audio_length_seconds",
+            "cached_tokens_details",
+            "tool_use_tokens",
+            "cache_type",
+        ] {
+            for value in [Value::Null, json!(KEY), json!({"private peer field": KEY})] {
+                let mut body = completion("private peer details");
+                body["usage"] = json!({"prompt_tokens_details":{(field):value}});
+                let err =
+                    validate_completion(&serde_json::to_vec(&body).unwrap(), KEY).unwrap_err();
+                assert_eq!(err.to_string(), format!("prompt_details_rejected_{field}"));
+            }
+        }
+        for field in [
+            KEY,
+            "cached_tokens_details.private",
+            "cache_type\nsecret",
+            "cache_type/secret",
+        ] {
+            let mut body = completion("private peer details");
+            body["usage"] = json!({"prompt_tokens_details":{(field):KEY}});
+            assert_eq!(
+                validate_completion(&serde_json::to_vec(&body).unwrap(), KEY),
+                Err(CompletionRejection::PromptDetailsUnknownField)
+            );
+        }
     }
 
     #[test]
