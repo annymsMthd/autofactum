@@ -69,7 +69,11 @@ ALTER TABLE discord_connection_destinations
     ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
 
 ALTER TABLE discord_connection_lifecycle
-    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
+    DROP CONSTRAINT discord_connection_lifecycle_connection_id_check,
+    ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id(),
+    ADD COLUMN quarantine_reason text CHECK (
+        quarantine_reason IS NULL OR quarantine_reason = 'legacy_identifier_format'
+    );
 
 ALTER TABLE discord_connections
     ADD COLUMN factory_id uuid DEFAULT autofactum_default_factory_id();
@@ -515,76 +519,80 @@ ALTER TABLE candidate_test_receipts
     ADD CONSTRAINT af_path_06 FOREIGN KEY (factory_id, run_id, node_id)
         REFERENCES candidate_test_intakes(factory_id, run_id, node_id) ON DELETE RESTRICT;
 
+ALTER TABLE discord_connections
+    ADD CONSTRAINT af_path_07 FOREIGN KEY (factory_id, id)
+        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
+
 ALTER TABLE discord_connection_destinations
-    ADD CONSTRAINT af_path_07 FOREIGN KEY (factory_id, connection_id)
-        REFERENCES discord_connections(factory_id, id) ON DELETE RESTRICT;
+    ADD CONSTRAINT af_path_08 FOREIGN KEY (factory_id, connection_id)
+        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
 
 ALTER TABLE discord_reaction_watches
-    ADD CONSTRAINT af_path_08 FOREIGN KEY (factory_id, delivery_id)
+    ADD CONSTRAINT af_path_09 FOREIGN KEY (factory_id, delivery_id)
         REFERENCES provider_deliveries(factory_id, id) ON DELETE RESTRICT;
 
 ALTER TABLE discord_reaction_watches
-    ADD CONSTRAINT af_path_09 FOREIGN KEY (factory_id, gate_run_id, gate_node_id)
+    ADD CONSTRAINT af_path_10 FOREIGN KEY (factory_id, gate_run_id, gate_node_id)
         REFERENCES human_approval_gates(factory_id, run_id, node_id) ON DELETE RESTRICT;
 
 ALTER TABLE external_work_items
-    ADD CONSTRAINT af_path_10 FOREIGN KEY (factory_id, run_id)
+    ADD CONSTRAINT af_path_11 FOREIGN KEY (factory_id, run_id)
         REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
 
 ALTER TABLE github_merge_executions
-    ADD CONSTRAINT af_path_11 FOREIGN KEY (factory_id, approval_attestation_id)
+    ADD CONSTRAINT af_path_12 FOREIGN KEY (factory_id, approval_attestation_id)
         REFERENCES approval_attestations(factory_id, id) ON DELETE RESTRICT;
 
 ALTER TABLE github_merge_executions
-    ADD CONSTRAINT af_path_12 FOREIGN KEY (factory_id, run_id)
+    ADD CONSTRAINT af_path_13 FOREIGN KEY (factory_id, run_id)
         REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
 
 ALTER TABLE human_approval_gates
-    ADD CONSTRAINT af_path_13 FOREIGN KEY (factory_id, delivery_id)
+    ADD CONSTRAINT af_path_14 FOREIGN KEY (factory_id, delivery_id)
         REFERENCES provider_deliveries(factory_id, id) ON DELETE RESTRICT;
 
 ALTER TABLE human_approval_gates
-    ADD CONSTRAINT af_path_14 FOREIGN KEY (factory_id, reaction_watch_id)
+    ADD CONSTRAINT af_path_15 FOREIGN KEY (factory_id, reaction_watch_id)
         REFERENCES discord_reaction_watches(factory_id, id) ON DELETE RESTRICT;
 
 ALTER TABLE human_approval_gates
-    ADD CONSTRAINT af_path_15 FOREIGN KEY (factory_id, run_id, node_id)
+    ADD CONSTRAINT af_path_16 FOREIGN KEY (factory_id, run_id, node_id)
         REFERENCES node_executions(factory_id, run_id, node_id) ON DELETE RESTRICT;
 
 ALTER TABLE node_executions
-    ADD CONSTRAINT af_path_16 FOREIGN KEY (factory_id, run_id)
+    ADD CONSTRAINT af_path_17 FOREIGN KEY (factory_id, run_id)
         REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
 
 ALTER TABLE production_line_drafts
-    ADD CONSTRAINT af_path_17 FOREIGN KEY (factory_id, line_id)
-        REFERENCES production_lines(factory_id, id) ON DELETE RESTRICT;
-
-ALTER TABLE production_line_versions
     ADD CONSTRAINT af_path_18 FOREIGN KEY (factory_id, line_id)
         REFERENCES production_lines(factory_id, id) ON DELETE RESTRICT;
 
+ALTER TABLE production_line_versions
+    ADD CONSTRAINT af_path_19 FOREIGN KEY (factory_id, line_id)
+        REFERENCES production_lines(factory_id, id) ON DELETE RESTRICT;
+
 ALTER TABLE provider_deliveries
-    ADD CONSTRAINT af_path_19 FOREIGN KEY (factory_id, run_id)
+    ADD CONSTRAINT af_path_20 FOREIGN KEY (factory_id, run_id)
         REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
 
 ALTER TABLE provider_deliveries
-    ADD CONSTRAINT af_path_20 FOREIGN KEY (factory_id, run_id, node_id)
+    ADD CONSTRAINT af_path_21 FOREIGN KEY (factory_id, run_id, node_id)
         REFERENCES node_executions(factory_id, run_id, node_id) ON DELETE RESTRICT;
 
 ALTER TABLE provider_operations
-    ADD CONSTRAINT af_path_21 FOREIGN KEY (factory_id, run_id)
-        REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
-
-ALTER TABLE pull_request_approval_gates
     ADD CONSTRAINT af_path_22 FOREIGN KEY (factory_id, run_id)
         REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
 
-ALTER TABLE run_events
+ALTER TABLE pull_request_approval_gates
     ADD CONSTRAINT af_path_23 FOREIGN KEY (factory_id, run_id)
         REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
 
+ALTER TABLE run_events
+    ADD CONSTRAINT af_path_24 FOREIGN KEY (factory_id, run_id)
+        REFERENCES workflow_runs(factory_id, id) ON DELETE RESTRICT;
+
 ALTER TABLE workflow_runs
-    ADD CONSTRAINT af_path_24 FOREIGN KEY (factory_id, blueprint_version_id)
+    ADD CONSTRAINT af_path_25 FOREIGN KEY (factory_id, blueprint_version_id)
         REFERENCES blueprint_versions(factory_id, id) ON DELETE RESTRICT;
 -- Uniqueness that identifies operational records is scoped to a Factory.
 ALTER TABLE approval_attestations
@@ -629,7 +637,10 @@ ALTER TABLE provider_deliveries
     ADD CONSTRAINT provider_deliveries_provider_idempotency_key_key
         UNIQUE (factory_id, provider, idempotency_key);
 ALTER TABLE provider_identity_links
+    DROP CONSTRAINT provider_identity_links_pkey,
     DROP CONSTRAINT provider_identity_links_provider_human_identity_id_key,
+    ADD CONSTRAINT provider_identity_links_pkey
+        PRIMARY KEY (factory_id, provider, provider_subject),
     ADD CONSTRAINT provider_identity_links_provider_human_identity_id_key
         UNIQUE (factory_id, provider, human_identity_id);
 ALTER TABLE provider_interactions
@@ -640,6 +651,29 @@ ALTER TABLE provider_operations
     DROP CONSTRAINT provider_operations_provider_idempotency_key_key,
     ADD CONSTRAINT provider_operations_provider_idempotency_key_key
         UNIQUE (factory_id, provider, idempotency_key);
+
+-- Connection names, installation singletons and OAuth state are unique only
+-- inside a Factory. Keep singleton CHECK guards while replacing global keys.
+ALTER TABLE discord_connection_lifecycle
+    DROP CONSTRAINT discord_connection_lifecycle_pkey,
+    ADD CONSTRAINT discord_connection_lifecycle_pkey PRIMARY KEY (factory_id, connection_id);
+ALTER TABLE discord_connections
+    ADD CONSTRAINT discord_connections_pkey PRIMARY KEY (factory_id, id);
+ALTER TABLE github_app_connections
+    DROP CONSTRAINT github_app_connections_pkey,
+    ADD CONSTRAINT github_app_connections_pkey PRIMARY KEY (factory_id, singleton);
+ALTER TABLE github_app_setup_states
+    DROP CONSTRAINT github_app_setup_states_pkey,
+    ADD CONSTRAINT github_app_setup_states_pkey PRIMARY KEY (factory_id, state_sha256);
+ALTER TABLE github_merge_app_connections
+    DROP CONSTRAINT github_merge_app_connections_pkey,
+    ADD CONSTRAINT github_merge_app_connections_pkey PRIMARY KEY (factory_id, singleton);
+ALTER TABLE github_merge_app_setup_states
+    DROP CONSTRAINT github_merge_app_setup_states_pkey,
+    ADD CONSTRAINT github_merge_app_setup_states_pkey PRIMARY KEY (factory_id, state_sha256);
+ALTER TABLE github_merge_app_candidates
+    DROP CONSTRAINT github_merge_app_candidates_pkey,
+    ADD CONSTRAINT github_merge_app_candidates_pkey PRIMARY KEY (factory_id, singleton);
 
 DROP INDEX approval_attestations_gate_once;
 CREATE UNIQUE INDEX approval_attestations_gate_once

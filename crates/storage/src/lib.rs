@@ -1797,13 +1797,15 @@ impl PgRunRepository {
         origin: &str,
         lifetime_seconds: i32,
     ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
-            "INSERT INTO github_app_setup_states (state_sha256, origin, expires_at)
-             VALUES ($1, $2, now() + make_interval(secs => $3))",
+            "INSERT INTO github_app_setup_states (state_sha256, origin, expires_at, factory_id)
+             VALUES ($1, $2, now() + make_interval(secs => $3), $4)",
         )
         .bind(state_sha256.as_slice())
         .bind(origin)
         .bind(lifetime_seconds)
+        .bind(factory_id.into_uuid())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1813,12 +1815,15 @@ impl PgRunRepository {
         &self,
         state_sha256: &[u8; 32],
     ) -> Result<Option<String>, StoreError> {
+        let factory_id = self.factory_id().await?;
         let row = sqlx::query(
             "UPDATE github_app_setup_states
              SET consumed_at = now()
-             WHERE state_sha256 = $1 AND consumed_at IS NULL AND expires_at > now()
+             WHERE factory_id = $1 AND state_sha256 = $2
+               AND consumed_at IS NULL AND expires_at > now()
              RETURNING origin",
         )
+        .bind(factory_id.into_uuid())
         .bind(state_sha256.as_slice())
         .fetch_optional(&self.pool)
         .await?;
@@ -1831,11 +1836,12 @@ impl PgRunRepository {
         app_slug: &str,
         pem_sha256: &[u8; 32],
     ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
             "INSERT INTO github_app_connections
-                (singleton, app_id, app_slug, installation_id, repositories, pem_sha256)
-             VALUES (true, $1, $2, NULL, '[]'::jsonb, $3)
-             ON CONFLICT (singleton) DO UPDATE SET
+                (singleton, app_id, app_slug, installation_id, repositories, pem_sha256, factory_id)
+             VALUES (true, $1, $2, NULL, '[]'::jsonb, $3, $4)
+             ON CONFLICT (factory_id, singleton) DO UPDATE SET
                 app_id = EXCLUDED.app_id,
                 app_slug = EXCLUDED.app_slug,
                 installation_id = NULL,
@@ -1846,6 +1852,7 @@ impl PgRunRepository {
         .bind(app_id)
         .bind(app_slug)
         .bind(pem_sha256.as_slice())
+        .bind(factory_id.into_uuid())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1854,10 +1861,12 @@ impl PgRunRepository {
     pub async fn load_github_app_connection(
         &self,
     ) -> Result<Option<GithubAppConnectionRecord>, StoreError> {
+        let factory_id = self.factory_id().await?;
         let row = sqlx::query(
             "SELECT app_id, app_slug, installation_id, repositories, pem_sha256
-             FROM github_app_connections WHERE singleton = true",
+             FROM github_app_connections WHERE factory_id = $1 AND singleton = true",
         )
+        .bind(factory_id.into_uuid())
         .fetch_optional(&self.pool)
         .await?;
         row.map(|row| {
@@ -1877,11 +1886,13 @@ impl PgRunRepository {
     }
 
     pub async fn set_github_installation(&self, installation_id: i64) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
             "UPDATE github_app_connections
-             SET installation_id = $1, repositories = '[]'::jsonb, updated_at = now()
-             WHERE singleton = true",
+             SET installation_id = $2, repositories = '[]'::jsonb, updated_at = now()
+             WHERE factory_id = $1 AND singleton = true",
         )
+        .bind(factory_id.into_uuid())
         .bind(installation_id)
         .execute(&self.pool)
         .await?;
@@ -1889,11 +1900,13 @@ impl PgRunRepository {
     }
 
     pub async fn set_github_repositories(&self, repositories: &[String]) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
             "UPDATE github_app_connections
-             SET repositories = $1, updated_at = now()
-             WHERE singleton = true",
+             SET repositories = $2, updated_at = now()
+             WHERE factory_id = $1 AND singleton = true",
         )
+        .bind(factory_id.into_uuid())
         .bind(serde_json::to_value(repositories).map_err(|_| StoreError::InvalidGithubConnection)?)
         .execute(&self.pool)
         .await?;
@@ -1901,9 +1914,13 @@ impl PgRunRepository {
     }
 
     pub async fn delete_github_app_connection(&self) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM github_app_connections WHERE singleton = true")
-            .execute(&self.pool)
-            .await?;
+        let factory_id = self.factory_id().await?;
+        sqlx::query(
+            "DELETE FROM github_app_connections WHERE factory_id = $1 AND singleton = true",
+        )
+        .bind(factory_id.into_uuid())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -1913,13 +1930,15 @@ impl PgRunRepository {
         origin: &str,
         lifetime_seconds: i32,
     ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
-            "INSERT INTO github_merge_app_setup_states (state_sha256, origin, expires_at)
-             VALUES ($1, $2, now() + make_interval(secs => $3))",
+            "INSERT INTO github_merge_app_setup_states (state_sha256, origin, expires_at, factory_id)
+             VALUES ($1, $2, now() + make_interval(secs => $3), $4)",
         )
         .bind(state_sha256.as_slice())
         .bind(origin)
         .bind(lifetime_seconds)
+        .bind(factory_id.into_uuid())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1929,11 +1948,14 @@ impl PgRunRepository {
         &self,
         state_sha256: &[u8; 32],
     ) -> Result<Option<String>, StoreError> {
+        let factory_id = self.factory_id().await?;
         let row = sqlx::query(
             "UPDATE github_merge_app_setup_states SET consumed_at = now()
-             WHERE state_sha256 = $1 AND consumed_at IS NULL AND expires_at > now()
+             WHERE factory_id = $1 AND state_sha256 = $2
+               AND consumed_at IS NULL AND expires_at > now()
              RETURNING origin",
         )
+        .bind(factory_id.into_uuid())
         .bind(state_sha256.as_slice())
         .fetch_optional(&self.pool)
         .await?;
@@ -1945,13 +1967,14 @@ impl PgRunRepository {
         candidate: &GithubMergeAppCandidateRecord,
         lifetime_seconds: i32,
     ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
             "INSERT INTO github_merge_app_candidates
                 (singleton, app_id, app_slug, installation_id, pem_sha256,
-                 secret_suffix, expires_at)
+                 secret_suffix, expires_at, factory_id)
              VALUES (true, $1, $2, $3, $4, $5,
-                     now() + make_interval(secs => $6))
-             ON CONFLICT (singleton) DO UPDATE SET
+                     now() + make_interval(secs => $6), $7)
+             ON CONFLICT (factory_id, singleton) DO UPDATE SET
                 app_id=EXCLUDED.app_id, app_slug=EXCLUDED.app_slug,
                 installation_id=EXCLUDED.installation_id,
                 pem_sha256=EXCLUDED.pem_sha256,
@@ -1964,6 +1987,7 @@ impl PgRunRepository {
         .bind(candidate.pem_sha256.as_slice())
         .bind(&candidate.secret_suffix)
         .bind(lifetime_seconds)
+        .bind(factory_id.into_uuid())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1972,11 +1996,13 @@ impl PgRunRepository {
     pub async fn load_github_merge_app_candidate(
         &self,
     ) -> Result<Option<GithubMergeAppCandidateRecord>, StoreError> {
+        let factory_id = self.factory_id().await?;
         let row = sqlx::query(
             "SELECT app_id, app_slug, installation_id, pem_sha256, secret_suffix
              FROM github_merge_app_candidates
-             WHERE singleton=true AND expires_at > now()",
+             WHERE factory_id = $1 AND singleton=true AND expires_at > now()",
         )
+        .bind(factory_id.into_uuid())
         .fetch_optional(&self.pool)
         .await?;
         row.map(|row| {
@@ -1996,11 +2022,13 @@ impl PgRunRepository {
         &self,
         installation_id: i64,
     ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
             "UPDATE github_merge_app_candidates
-             SET installation_id=$1, updated_at=now()
-             WHERE singleton=true AND expires_at > now()",
+             SET installation_id=$2, updated_at=now()
+             WHERE factory_id = $1 AND singleton=true AND expires_at > now()",
         )
+        .bind(factory_id.into_uuid())
         .bind(installation_id)
         .execute(&self.pool)
         .await?;
@@ -2008,9 +2036,13 @@ impl PgRunRepository {
     }
 
     pub async fn delete_github_merge_app_candidate(&self) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM github_merge_app_candidates WHERE singleton=true")
-            .execute(&self.pool)
-            .await?;
+        let factory_id = self.factory_id().await?;
+        sqlx::query(
+            "DELETE FROM github_merge_app_candidates WHERE factory_id = $1 AND singleton=true",
+        )
+        .bind(factory_id.into_uuid())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -2018,12 +2050,13 @@ impl PgRunRepository {
         &self,
         connection: &GithubMergeAppConnectionRecord,
     ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
             "INSERT INTO github_merge_app_connections
                 (singleton, app_id, app_slug, installation_id, repositories,
-                 provider_subject, pem_sha256)
-             VALUES (true, $1, $2, $3, $4, $5, $6)
-             ON CONFLICT (singleton) DO UPDATE SET
+                 provider_subject, pem_sha256, factory_id)
+             VALUES (true, $1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (factory_id, singleton) DO UPDATE SET
                 app_id = EXCLUDED.app_id,
                 app_slug = EXCLUDED.app_slug,
                 installation_id = EXCLUDED.installation_id,
@@ -2041,6 +2074,7 @@ impl PgRunRepository {
         )
         .bind(&connection.provider_subject)
         .bind(connection.pem_sha256.as_slice())
+        .bind(factory_id.into_uuid())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2049,11 +2083,13 @@ impl PgRunRepository {
     pub async fn load_github_merge_app_connection(
         &self,
     ) -> Result<Option<GithubMergeAppConnectionRecord>, StoreError> {
+        let factory_id = self.factory_id().await?;
         let row = sqlx::query(
             "SELECT app_id, app_slug, installation_id, repositories,
                     provider_subject, pem_sha256
-             FROM github_merge_app_connections WHERE singleton = true",
+             FROM github_merge_app_connections WHERE factory_id = $1 AND singleton = true",
         )
+        .bind(factory_id.into_uuid())
         .fetch_optional(&self.pool)
         .await?;
         row.map(|row| {
@@ -2074,9 +2110,13 @@ impl PgRunRepository {
     }
 
     pub async fn delete_github_merge_app_connection(&self) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM github_merge_app_connections WHERE singleton = true")
-            .execute(&self.pool)
-            .await?;
+        let factory_id = self.factory_id().await?;
+        sqlx::query(
+            "DELETE FROM github_merge_app_connections WHERE factory_id = $1 AND singleton = true",
+        )
+        .bind(factory_id.into_uuid())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

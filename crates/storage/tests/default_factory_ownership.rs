@@ -384,6 +384,16 @@ async fn operational_uniqueness_is_factory_scoped_for_disabled_fixtures(pool: Pg
         .unwrap();
 
         sqlx::query(
+            "INSERT INTO discord_connection_lifecycle
+                (connection_id, status, factory_id)
+             VALUES('shared-discord', 'ready', $1)",
+        )
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
             "INSERT INTO discord_connections
                 (id, application_id, public_key, bot_token_sha256, factory_id)
              VALUES('shared-discord', '123', $1, $2, $3)",
@@ -596,4 +606,174 @@ async fn default_bound_repository_hides_disabled_factory_roots(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(hidden_status, "pending");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn github_configuration_state_is_factory_scoped(pool: PgPool) {
+    let default_factory: Uuid = sqlx::query_scalar("SELECT autofactum_default_factory_id()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let disabled_factory = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO factories(id, slug, display_name, is_default, enabled)
+         VALUES($1, 'disabled-github', 'Disabled GitHub', false, false)",
+    )
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let setup = [31_u8; 32];
+    let pem = [32_u8; 32];
+    sqlx::query(
+        "INSERT INTO github_app_setup_states
+            (state_sha256, origin, expires_at, factory_id)
+         VALUES($1, 'foreign', now() + interval '1 hour', $2)",
+    )
+    .bind(setup.as_slice())
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO github_app_connections
+            (singleton, app_id, app_slug, repositories, pem_sha256, factory_id)
+         VALUES(true, 991, 'foreign-app', '[]'::jsonb, $1, $2)",
+    )
+    .bind(pem.as_slice())
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO github_merge_app_setup_states
+            (state_sha256, origin, expires_at, factory_id)
+         VALUES($1, 'foreign-merge', now() + interval '1 hour', $2)",
+    )
+    .bind(setup.as_slice())
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO github_merge_app_candidates
+            (singleton, app_id, app_slug, pem_sha256, secret_suffix, expires_at, factory_id)
+         VALUES(true, 992, 'foreign-candidate', $1,
+                'foreign-secret-suffix', now() + interval '1 hour', $2)",
+    )
+    .bind(pem.as_slice())
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO github_merge_app_connections
+            (singleton, app_id, app_slug, installation_id, repositories,
+             provider_subject, pem_sha256, factory_id)
+         VALUES(true, 993, 'foreign-merge-app', 994, '[]'::jsonb,
+                'foreign-subject', $1, $2)",
+    )
+    .bind(pem.as_slice())
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repository = PgRunRepository::new(pool.clone());
+    repository
+        .create_github_setup_state(&setup, "default", 3600)
+        .await
+        .unwrap();
+    repository
+        .save_github_app_connection(101, "default-app", &pem)
+        .await
+        .unwrap();
+    repository
+        .create_github_merge_setup_state(&setup, "default-merge", 3600)
+        .await
+        .unwrap();
+    repository
+        .save_github_merge_app_candidate(
+            &autofactum_storage::GithubMergeAppCandidateRecord {
+                app_id: 102,
+                app_slug: "default-candidate".into(),
+                installation_id: None,
+                pem_sha256: pem,
+                secret_suffix: "default-secret-suffix".into(),
+            },
+            3600,
+        )
+        .await
+        .unwrap();
+    repository
+        .save_github_merge_app_connection(&autofactum_storage::GithubMergeAppConnectionRecord {
+            app_id: 103,
+            app_slug: "default-merge-app".into(),
+            installation_id: 104,
+            repositories: vec!["annymsMthd/autofactum".into()],
+            provider_subject: "default-subject".into(),
+            pem_sha256: pem,
+        })
+        .await
+        .unwrap();
+
+    let scoped_counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+           (SELECT count(*) FROM github_app_setup_states WHERE state_sha256=$1),
+           (SELECT count(*) FROM github_app_connections WHERE singleton),
+           (SELECT count(*) FROM github_merge_app_setup_states WHERE state_sha256=$1),
+           (SELECT count(*) FROM github_merge_app_candidates WHERE singleton),
+           (SELECT count(*) FROM github_merge_app_connections WHERE singleton)",
+    )
+    .bind(setup.as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(scoped_counts, (2, 2, 2, 2, 2));
+    assert_eq!(
+        repository
+            .load_github_app_connection()
+            .await
+            .unwrap()
+            .unwrap()
+            .app_id,
+        101
+    );
+    let foreign_app: i64 = sqlx::query_scalar(
+        "SELECT app_id FROM github_app_connections WHERE factory_id=$1 AND singleton",
+    )
+    .bind(disabled_factory)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(foreign_app, 991);
+
+    repository.delete_github_app_connection().await.unwrap();
+    repository
+        .delete_github_merge_app_candidate()
+        .await
+        .unwrap();
+    repository
+        .delete_github_merge_app_connection()
+        .await
+        .unwrap();
+    let foreign_rows: i64 = sqlx::query_scalar(
+        "SELECT
+           (SELECT count(*) FROM github_app_connections WHERE factory_id=$1) +
+           (SELECT count(*) FROM github_merge_app_candidates WHERE factory_id=$1) +
+           (SELECT count(*) FROM github_merge_app_connections WHERE factory_id=$1)",
+    )
+    .bind(disabled_factory)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(foreign_rows, 3);
+    assert_eq!(
+        sqlx::query_scalar::<_, Uuid>("SELECT autofactum_default_factory_id()")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        default_factory
+    );
 }

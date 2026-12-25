@@ -348,6 +348,17 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
+            "INSERT INTO discord_connection_lifecycle
+                (connection_id, status, quarantine_reason, factory_id)
+             VALUES ($1, 'ready', NULL, $2)
+             ON CONFLICT (factory_id, connection_id) DO UPDATE SET
+                status = 'ready', quarantine_reason = NULL, updated_at = now()",
+        )
+        .bind(connection_id)
+        .bind(factory_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
             "INSERT INTO discord_connections
                 (id, application_id, public_key, bot_token_sha256, factory_id)
              VALUES ($1, $2, $3, $4, $5)
@@ -485,6 +496,17 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
             .bind(connection_id)
             .execute(&mut *transaction)
             .await?;
+        sqlx::query(
+            "INSERT INTO discord_connection_lifecycle
+                (connection_id, status, quarantine_reason, factory_id)
+             VALUES ($1, 'disconnected', NULL, $2)
+             ON CONFLICT (factory_id, connection_id) DO UPDATE SET
+                status = 'disconnected', quarantine_reason = NULL, updated_at = now()",
+        )
+        .bind(connection_id)
+        .bind(factory_id)
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
         let path = self.secret_path(connection_id);
         if path.exists() {
