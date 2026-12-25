@@ -41,6 +41,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+const LITELLM_PRODUCER_ANNOTATION: &str = "autofactum.dev/litellm-producer";
+
 const CANDIDATE_TEST_ANNOTATION: &str = "autofactum.dev/candidate-test";
 
 const ISOLATED_DOCKER_ANNOTATION: &str = "autofactum.dev/isolated-docker-test";
@@ -73,12 +75,30 @@ pub fn candidate_workflow(bundle: &WorkflowBundle) -> bool {
             .contains_key(CANDIDATE_TEST_ANNOTATION)
 }
 
+fn validate_merge_boundary(
+    isolated_pr_only: bool,
+    workflow: &Workflow,
+) -> Result<(), HarnessError> {
+    if isolated_pr_only
+        && workflow
+            .spec
+            .nodes
+            .iter()
+            .any(|node| node.machine == "github.merge")
+    {
+        return Err(HarnessError::MergeOutsidePrOnlyBoundary);
+    }
+    Ok(())
+}
+
 pub struct Harness<A, C> {
     repository: PgRunRepository,
     reader: GithubRepositoryReader<C>,
     intake: CredentialedGithubIssueIntake<C>,
     output: GovernedGithubOutput<A, C>,
     openclaw: OpenClawA2aService,
+    #[cfg(unix)]
+    litellm: Option<autofactum_model_provider::litellm::LiteLlmProducer>,
     runner: ScriptRunnerClient,
     #[cfg(unix)]
     candidate_provision: Option<artifact_scheduler::CandidateProvision>,
@@ -150,6 +170,8 @@ impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
             intake,
             output,
             openclaw,
+            #[cfg(unix)]
+            litellm: None,
             runner: ScriptRunnerClient::new(script_runner_url)?,
             #[cfg(unix)]
             candidate_provision: None,
@@ -161,6 +183,23 @@ impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
 
 #[cfg(unix)]
 impl<A, C> Harness<A, C> {
+    /// Configure a fixed worker-only route; does not authorize any Run.
+    pub fn with_litellm_producer(
+        mut self,
+        endpoint: &str,
+        alias: String,
+        credential: std::path::PathBuf,
+        allow_private_http: bool,
+    ) -> Result<Self, HarnessError> {
+        self.litellm = Some(autofactum_model_provider::litellm::LiteLlmProducer::new(
+            endpoint,
+            alias,
+            credential,
+            allow_private_http,
+        )?);
+        Ok(self)
+    }
+
     /// Only call at worker startup with an operator-controlled private root.
     pub fn with_candidate_provision(mut self, root: &Path) -> Result<Self, HarnessError> {
         self.candidate_provision = Some(artifact_scheduler::CandidateProvision::open(root)?);
@@ -185,6 +224,18 @@ impl<A, C> Harness<A, C> {
 
 impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider> Harness<A, C> {
     pub async fn tick(&self) -> Result<TickOutcome, HarnessError> {
+        self.tick_with_merge_boundary(false).await
+    }
+
+    /// Run ordinary intake and dispatch without admitting merge workflows.
+    pub async fn tick_isolated_pr_only(&self) -> Result<TickOutcome, HarnessError> {
+        self.tick_with_merge_boundary(true).await
+    }
+
+    async fn tick_with_merge_boundary(
+        &self,
+        isolated_pr_only: bool,
+    ) -> Result<TickOutcome, HarnessError> {
         let Some(settings) = self.repository.load_automation_settings().await? else {
             return Ok(TickOutcome::NotConfigured);
         };
@@ -193,6 +244,7 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 &settings.workflow_repository,
                 &settings.workflow_ref,
                 &settings.workflow_path,
+                isolated_pr_only,
             )
             .await?;
         let blueprint = self.ensure_blueprint(&bundle).await?;
@@ -254,6 +306,7 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 return Err(HarnessError::InvalidNode);
             }
             let pinned_bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
+            validate_merge_boundary(isolated_pr_only, &pinned_bundle.workflow)?;
             if self.advance_run(run, &pinned_bundle).await? {
                 return Ok(TickOutcome::Advanced);
             }
@@ -266,6 +319,7 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         repository: &str,
         reference: &str,
         workflow_path: &str,
+        isolated_pr_only: bool,
     ) -> Result<WorkflowBundle, HarnessError> {
         let commit = self.reader.resolve_commit(repository, reference).await?;
         let yaml = self
@@ -273,6 +327,7 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             .read_text(repository, workflow_path, &commit)
             .await?;
         let workflow: Workflow = serde_yaml::from_str(&yaml)?;
+        validate_merge_boundary(isolated_pr_only, &workflow)?;
         let mut files = BTreeMap::new();
         for file in WorkflowBundle::referenced_files(&workflow) {
             let remote_path = bundle_file_path(&file)?;
@@ -326,6 +381,15 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         }
         #[cfg(unix)]
         let artifact_route = artifact_scheduler::route(bundle)?;
+        #[cfg(not(unix))]
+        if bundle
+            .workflow
+            .metadata
+            .annotations
+            .contains_key(LITELLM_PRODUCER_ANNOTATION)
+        {
+            return Err(HarnessError::InvalidNode);
+        }
         #[cfg(not(unix))]
         if candidate_workflow(bundle) {
             return Ok(false);
@@ -513,6 +577,18 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 )
                 .await?;
                 return Ok(true);
+            }
+            if node.id == producer.id && grant.litellm_path.is_some() {
+                if existing.status != NodeExecutionStatus::Pending {
+                    // Leave an interrupted submission for operator investigation.
+                    return Ok(false);
+                }
+                self.repository
+                    .reserve_candidate_test_intake(run.id, &producer.id, &binding)
+                    .await?;
+                return self
+                    .execute_litellm_producer(&run, node, bundle, &grant, binding)
+                    .await;
             }
             if existing.status == NodeExecutionStatus::Running {
                 self.repository
@@ -926,6 +1002,18 @@ pub enum HarnessError {
     GithubOutput(#[from] autofactum_github_adapter::GithubOutputError),
     #[error(transparent)]
     OpenClaw(#[from] autofactum_model_provider::openclaw_a2a::OpenClawA2aError),
+    #[cfg(unix)]
+    #[error(transparent)]
+    LiteLlm(#[from] autofactum_model_provider::litellm::LiteLlmError),
+    #[cfg(unix)]
+    #[error("LiteLLM producer artifact format rejected")]
+    LiteLlmArtifact,
+    #[cfg(unix)]
+    #[error("LiteLLM producer candidate patch rejected")]
+    LiteLlmPatch,
+    #[cfg(unix)]
+    #[error("LiteLLM producer workflow output schema rejected")]
+    LiteLlmSchema,
     #[error(transparent)]
     Workflow(#[from] autofactum_workflow_schema::WorkflowContractError),
     #[error(transparent)]
@@ -940,6 +1028,8 @@ pub enum HarnessError {
     RunInputConflict,
     #[error("Discord approval scope is not ready or allowlisted")]
     ApprovalScopeNotReady,
+    #[error("isolated PR-only worker refuses workflows containing github.merge")]
+    MergeOutsidePrOnlyBoundary,
     #[error("workflow node configuration is invalid")]
     InvalidNode,
     #[error("model output was not strict JSON")]
@@ -975,6 +1065,10 @@ impl HarnessError {
             ) => autofactum_workflow_schema::ArtifactError::SizeExceeded
                 .code()
                 .into(),
+            #[cfg(unix)]
+            Self::LiteLlm(_) | Self::LiteLlmArtifact | Self::LiteLlmPatch | Self::LiteLlmSchema => {
+                self.to_string()
+            }
             Self::OpenClaw(_) => "OpenClaw A2A execution failed".into(),
             Self::InvalidModelOutput => {
                 "model output did not match the JSON transport contract".into()
@@ -992,6 +1086,7 @@ impl HarnessError {
             Self::Json(_) | Self::Yaml(_) => "workflow serialization failed".into(),
             Self::Http(_) => "worker HTTP transport failed".into(),
             Self::InvalidBundlePath => "workflow bundle path is invalid".into(),
+            Self::MergeOutsidePrOnlyBoundary => self.to_string(),
             Self::InvalidNode | Self::RunInputConflict => {
                 "workflow node configuration is invalid".into()
             }
@@ -1362,6 +1457,22 @@ spec:
 "#, BTreeMap::new(), WorkflowSource { repository: "example/workflows".into(), commit: "c".repeat(40), path: "workflows/test.yaml".into() }).unwrap()
     }
 
+    #[test]
+    fn isolated_pr_only_accepts_pr_workflow_and_rejects_merge_even_after_pr() {
+        let mut workflow = bundle().workflow;
+        validate_merge_boundary(true, &workflow).unwrap();
+        let mut merge = workflow.spec.nodes.last().unwrap().clone();
+        merge.id = "merge".into();
+        merge.machine = "github.merge".into();
+        merge.needs = vec!["propose".into()];
+        workflow.spec.nodes.push(merge);
+        validate_merge_boundary(false, &workflow).unwrap();
+        assert!(matches!(
+            validate_merge_boundary(true, &workflow),
+            Err(HarnessError::MergeOutsidePrOnlyBoundary)
+        ));
+    }
+
     fn harness(
         repository: PgRunRepository,
         credentials: Arc<TestCredentials>,
@@ -1379,6 +1490,8 @@ spec:
             output: GovernedGithubOutput::new(github, credentials.clone(), repository.clone()),
             repository,
             openclaw,
+            #[cfg(unix)]
+            litellm: None,
             runner: ScriptRunnerClient::new(runner_url.into()).unwrap(),
             #[cfg(unix)]
             candidate_provision: None,

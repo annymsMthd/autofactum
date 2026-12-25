@@ -1,3 +1,4 @@
+pub mod litellm;
 pub mod openclaw_a2a;
 
 use std::{

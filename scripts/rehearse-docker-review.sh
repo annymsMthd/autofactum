@@ -2,11 +2,35 @@
 # Explicit disposable rehearsal only; no production state, credentials or remote calls.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+test_name=artifact_scheduler_same_run_docker_deployment
+case "$#:${1:-}" in
+  0:) ;;
+  1:--litellm-canary) test_name=artifact_scheduler_same_run_real_litellm_docker_deployment ;;
+  *) echo "Usage: $0 [--litellm-canary]" >&2; exit 2 ;;
+esac
+unset REHEARSAL_LITELLM_PORT
+
 : "${AUTOFACTUM_PREFLIGHT_NODE:?absolute trusted local Node distribution required}"
 : "${AUTOFACTUM_PREFLIGHT_CACHE:?absolute trusted local npm content cache required}"
 : "${AUTOFACUM_EVIDENCE_TESSERACT:?absolute trusted host Tesseract required}"
 : "${AUTOFACUM_EVIDENCE_TESSDATA:?absolute trusted host English tessdata directory required}"
 [[ $(id -u) != 0 ]]
+# The UI build alone does not establish that Node matches the later Docker
+# operator's pin. Check before starting Compose, and recheck at dispatch.
+python3 -I - "$AUTOFACTUM_PREFLIGHT_NODE" <<'PYTHON'
+from pathlib import Path
+import runpy
+import sys
+
+adapter = runpy.run_path("scripts/preflight-candidate-docker.py")
+preflight = adapter["P"]
+try:
+    policy = preflight["policy"]()
+    tool = preflight["pinned_tool"](Path(sys.argv[1]), policy)
+    adapter["verify_tool"](tool, policy)
+except Exception:
+    sys.exit("Docker review setup: pinned disposable Node distribution rejected")
+PYTHON
 export REHEARSAL_WORKER_RUNTIME="${AUTOFACTUM_REHEARSAL_WORKER_RUNTIME:-autofactum-docker-review-runtime:local}"
 docker_host=(docker --host unix:///var/run/docker.sock)
 # Fail before starting if a required image is not already present locally.
@@ -136,4 +160,4 @@ export TMPDIR="$REHEARSAL_ROOT/private"
 export AUTOFACTUM_TEST_WORKER_BINARY="$REHEARSAL_ROOT/images/autofactum-worker"
 export AUTOFACTUM_DOCKER_REHEARSAL_DRIVER="$PWD/scripts/docker-review-rehearsal/driver.sh"
 timeout --kill-after=20s 15m cargo test --locked --offline -p autofactum-worker --lib \
-  artifact_scheduler_same_run_docker_deployment -- --ignored --nocapture
+  "$test_name" -- --ignored --nocapture
