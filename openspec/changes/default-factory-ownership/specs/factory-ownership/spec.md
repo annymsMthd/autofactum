@@ -75,8 +75,8 @@ The system SHALL reject a write when any referenced Factory-owned records do not
 - **THEN** they preserve the default Factory owner and existing externally observable behavior
 
 #### Scenario: Disconnect crash is reconciled
-- **WHEN** a process stops after moving a connection secret but before or after the disconnect database commit
-- **THEN** startup restores the secret for the uncommitted connection or deletes it for the committed disconnect before readiness, and ambiguous state fails closed
+- **WHEN** a process stops before or after the disconnect database commit
+- **THEN** an uncommitted connection retains its canonical secret, while a committed disconnected connection cannot use the secret and API startup deletes any leftover before readiness; ambiguous state fails closed
 
 #### Scenario: Bound service refuses a foreign complete chain
 - **WHEN** a disabled Factory has a complete internally consistent Run, evidence grant, settings, and integration chain
