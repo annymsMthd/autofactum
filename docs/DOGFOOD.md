@@ -547,9 +547,33 @@ hexadecimal characters, without a newline. Store only the SHA-256 of the
 **64 ASCII characters** as `token_sha256` in the operator-only PostgreSQL
 `candidate_evidence_read_grants` table, with the exact `run_id`,
 `repository`, and a short `expires_at`. Share the token privately with
-the authorized reviewer, outside the Run and PR. Delete the row to revoke
-access. Do not reuse credentials, put them in URLs, or provision access
-through ordinary Factory Floor routes. This is a scoped deployment ACL,
+the authorized reviewer, outside the Run and PR. The grant must use the exact Factory already owned by the Run; never choose an
+installation-wide singleton. For a disposable or separately authorized target,
+provision it with a parameterized transaction equivalent to:
+
+```sql
+INSERT INTO candidate_evidence_read_grants
+    (factory_id, token_sha256, run_id, repository, expires_at)
+SELECT run.factory_id, decode(:'token_sha256_hex', 'hex'), run.id,
+       :'repository', now() + interval '1 hour'
+  FROM workflow_runs AS run
+  JOIN factories AS factory ON factory.id = run.factory_id
+ WHERE run.id = :'run_id'::uuid
+   AND factory.slug = 'default' AND factory.is_default AND factory.enabled
+ON CONFLICT (factory_id, token_sha256, run_id, repository)
+DO UPDATE SET expires_at = EXCLUDED.expires_at;
+```
+
+Compute `token_sha256_hex` from the 64 ASCII token characters outside SQL and
+pass it as a `psql` variable without printing either value. Require exactly one
+affected row. Revoke with the same `run_id`, `repository`, token digest, and a
+join from `workflow_runs.factory_id`; require exactly one deleted row. The
+Factory-scoped HTTPS rehearsal in `scripts/rehearse-docker-review.sh` exercises
+both statements against a disposable database and proves a disabled Factory's
+otherwise-complete chain cannot authorize the default-bound API.
+
+Delete the row to revoke access. Do not reuse credentials, put them in URLs,
+or provision access through ordinary Factory Floor routes. This is a scoped deployment ACL,
 not GitHub OAuth, not a GitHub collaborator lookup, and not general Run
 access. If a reviewer's repository entitlement is removed, revoke the ACL
 row; removing the repository from the current automation/App allowlist

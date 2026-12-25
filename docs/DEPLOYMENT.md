@@ -17,10 +17,20 @@ published to the host.
    chmod 600 .env
    ```
 
-2. Build and start the stack:
+2. Build the immutable images, start only PostgreSQL and the state-volume
+   initializer, and run the explicit migrator:
 
    ```bash
    docker compose build
+   docker compose up -d postgres state-init --wait
+   docker compose run --rm --no-deps \
+     --entrypoint /usr/local/bin/autofactum-migrate api
+   ```
+
+   Read the printed database name and pending migration list before treating
+   the command as authorized. Then start the application and verify readiness:
+
+   ```bash
    docker compose up -d --wait
    curl --fail http://127.0.0.1:8081/ready
    ```
@@ -32,9 +42,11 @@ published to the host.
    ssh -L 8081:127.0.0.1:8081 your-server
    ```
 
-The API runs embedded SQLx migrations before its readiness check can succeed.
-The worker waits for the ready API. All services use `restart: unless-stopped`,
-so Docker restores them after a host reboot.
+The API and worker never apply SQLx migrations. They verify the exact schema
+set and refuse startup when a migration is pending, missing, or has checksum
+drift. Only `/usr/local/bin/autofactum-migrate` may mutate the schema. The
+worker waits for the ready API. Long-running services use
+`restart: unless-stopped`, so Docker restores them after a host reboot.
 
 ## GitHub connection
 
@@ -140,6 +152,34 @@ then run:
 The script stops the API and worker, restores PostgreSQL with errors treated as
 fatal, and restarts the application only after a successful restore.
 
+## Factory ownership migration 0022
+
+Migration 0022 adds one generated, enabled default Factory and materializes its
+non-null owner on every operational table listed in
+`crates/storage/factory-ownership-manifest.json`. `factories` and
+`human_identities` remain installation-wide; Production Line, Discord, Run,
+provider, approval, Automation, and evidence records are Factory-owned. This
+change keeps a single live Factory. Disabled rows are test fixtures only and do
+not authorize selection, routing, or a second live deployment.
+
+Before any separately authorized live use, stop API and worker writers, verify
+the Factory is idle, create and verify a backup, and rehearse against a restored
+disposable copy. On that copy, run the packaged migrator, then run
+`scripts/reconcile-default-factory.sql` twice and compare sanitized counts and
+stable-key hashes. Never put credentials or raw payloads in reconciliation
+evidence. Migration 0022 validates immutable trigger definitions and parent
+paths and runs transactionally; an inconsistent default, trigger, connection,
+or ownership path must leave SQLx version 21 and all schema changes rolled
+back.
+
+Ordinary API, canary, Docker-rehearsal, and worker startup against version 21
+must fail without changing `_sqlx_migrations`. A missing, ambiguous, disabled,
+or non-default live Factory also fails startup. Do not repair those conditions
+with direct row edits. Inspect the copy, restore the verified backup when
+needed, and require separate authorization before touching the live database.
+A completed ownership migration has no destructive down path; rollback is the
+verified pre-migration restore plus the prior immutable application image.
+
 ## Upgrade
 
 Use an immutable commit or release value for `AUTOFACUM_IMAGE_TAG`:
@@ -150,6 +190,10 @@ git checkout <release-or-commit>
 # Set AUTOFACUM_IMAGE_TAG to the same immutable identifier in .env.
 docker compose build
 ./scripts/backup.sh
+docker compose stop api worker
+docker compose up -d postgres state-init --wait
+docker compose run --rm --no-deps \
+  --entrypoint /usr/local/bin/autofactum-migrate api
 docker compose up -d --wait
 curl --fail http://127.0.0.1:8081/ready
 ```

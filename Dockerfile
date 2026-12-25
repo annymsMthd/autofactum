@@ -24,6 +24,7 @@ USER autofactum
 
 FROM runtime AS api
 COPY --from=builder /app/target/release/autofactum-api /usr/local/bin/autofactum-api
+COPY --from=builder /app/target/release/autofactum-migrate /usr/local/bin/autofactum-migrate
 COPY --from=frontend-builder /app/frontend/dist /opt/autofactum/ui
 ENV BIND_ADDR=0.0.0.0:3000
 EXPOSE 3000
