@@ -345,12 +345,13 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         fingerprint: &[u8; 32],
         destinations: &BTreeSet<MessageDestination>,
     ) -> Result<(), DiscordError> {
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO discord_connections
-                (id, application_id, public_key, bot_token_sha256)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (id) DO UPDATE SET
+                (id, application_id, public_key, bot_token_sha256, factory_id)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (factory_id, id) DO UPDATE SET
                 application_id = EXCLUDED.application_id,
                 public_key = EXCLUDED.public_key,
                 bot_token_sha256 = EXCLUDED.bot_token_sha256,
@@ -360,22 +361,28 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         .bind(&application.application_id)
         .bind(application.public_key.as_slice())
         .bind(fingerprint.as_slice())
+        .bind(factory_id)
         .execute(&mut *transaction)
         .await?;
-        sqlx::query("DELETE FROM discord_connection_destinations WHERE connection_id = $1")
-            .bind(connection_id)
-            .execute(&mut *transaction)
-            .await?;
+        sqlx::query(
+            "DELETE FROM discord_connection_destinations
+             WHERE factory_id = $1 AND connection_id = $2",
+        )
+        .bind(factory_id)
+        .bind(connection_id)
+        .execute(&mut *transaction)
+        .await?;
         for destination in destinations {
             sqlx::query(
                 "INSERT INTO discord_connection_destinations
-                    (connection_id, guild_id, channel_id, thread_id)
-                 VALUES ($1, $2, $3, $4)",
+                    (connection_id, guild_id, channel_id, thread_id, factory_id)
+                 VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(connection_id)
             .bind(&destination.guild_id)
             .bind(&destination.channel_id)
             .bind(destination.thread_id.as_deref().unwrap_or(""))
+            .bind(factory_id)
             .execute(&mut *transaction)
             .await?;
         }
@@ -388,10 +395,12 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         connection_id: &str,
     ) -> Result<DiscordConnectionSettings, DiscordError> {
         validate_connection_id(connection_id)?;
+        let factory_id = self.factory_id().await?;
         let row = sqlx::query(
             "SELECT application_id, bot_token_sha256
-             FROM discord_connections WHERE id = $1",
+             FROM discord_connections WHERE factory_id = $1 AND id = $2",
         )
+        .bind(factory_id)
         .bind(connection_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -441,13 +450,15 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
     ) -> Result<bool, DiscordError> {
         validate_connection_id(connection_id)?;
         destination.validate()?;
+        let factory_id = self.factory_id().await?;
         let allowed: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM discord_connection_destinations
-                WHERE connection_id = $1 AND guild_id = $2 AND channel_id = $3
-                  AND thread_id = $4
+                WHERE factory_id = $1 AND connection_id = $2 AND guild_id = $3
+                  AND channel_id = $4 AND thread_id = $5
              )",
         )
+        .bind(factory_id)
         .bind(connection_id)
         .bind(&destination.guild_id)
         .bind(&destination.channel_id)
@@ -459,10 +470,22 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
 
     pub async fn disconnect(&self, connection_id: &str) -> Result<(), DiscordError> {
         validate_connection_id(connection_id)?;
-        sqlx::query("DELETE FROM discord_connections WHERE id = $1")
+        let factory_id = self.factory_id().await?;
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "DELETE FROM discord_connection_destinations
+             WHERE factory_id = $1 AND connection_id = $2",
+        )
+        .bind(factory_id)
+        .bind(connection_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("DELETE FROM discord_connections WHERE factory_id = $1 AND id = $2")
+            .bind(factory_id)
             .bind(connection_id)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await?;
+        transaction.commit().await?;
         let path = self.secret_path(connection_id);
         if path.exists() {
             std::fs::remove_file(path).map_err(|_| DiscordError::SecretStorage)?;
@@ -474,12 +497,14 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
         &self,
         connection_id: &str,
     ) -> Result<Vec<MessageDestination>, DiscordError> {
+        let factory_id = self.factory_id().await?;
         let rows = sqlx::query(
             "SELECT guild_id, channel_id, thread_id
              FROM discord_connection_destinations
-             WHERE connection_id = $1
+             WHERE factory_id = $1 AND connection_id = $2
              ORDER BY guild_id, channel_id, thread_id",
         )
+        .bind(factory_id)
         .bind(connection_id)
         .fetch_all(&self.pool)
         .await?;
@@ -493,6 +518,16 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
                 })
             })
             .collect()
+    }
+
+    async fn factory_id(&self) -> Result<uuid::Uuid, DiscordError> {
+        sqlx::query_scalar(
+            "SELECT id FROM factories
+             WHERE slug = 'default' AND is_default AND enabled",
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(DiscordError::FactoryScopeUnavailable)
     }
 
     fn secret_path(&self, connection_id: &str) -> PathBuf {
@@ -529,6 +564,8 @@ pub enum DiscordError {
     Http,
     #[error("Discord secret storage failed")]
     SecretStorage,
+    #[error("enabled default Factory scope is unavailable")]
+    FactoryScopeUnavailable,
     #[error("Discord persistence failed")]
     Database(#[from] sqlx::Error),
 }

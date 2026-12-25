@@ -436,6 +436,7 @@ impl IntoResponse for DiscordApiError {
             ) => StatusCode::BAD_REQUEST,
             Self::Discord(
                 DiscordError::InvalidStoredCredential
+                | DiscordError::FactoryScopeUnavailable
                 | DiscordError::InvalidResponse
                 | DiscordError::Http
                 | DiscordError::SecretStorage
