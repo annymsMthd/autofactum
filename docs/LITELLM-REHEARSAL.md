@@ -263,3 +263,22 @@ For 15 fixed direct usage keys the parser now emits usage_rejected_<name>.
 Other extensions still emit usage_unknown_field. No extra fields are
 accepted, and arbitrary names, values and paths are not logged. PostgreSQL
 fixtures verify both the fixed server_tool_use code and the fallback.
+
+### PR-only combined rehearsal — 684ab2f + 88bd675
+
+The additional usage field was attribution. The parser accepts an optional
+strict object with two distinct message IDs, one content-counter record
+per message, at most one output-bearing message, and instructions counters.
+Cache writes and instructions output must be zero. Only the validated
+artifact is used downstream. 15 provider, 15 worker and 2 relay tests passed.
+
+Three independent synthetic runs accepted one real response and stored a
+pinned patch per run. The first was interrupted after acceptance; the exited
+candidate ID matched the pending marker and cleanup was verified. The next
+failed exact OCR. The last passed exact Docker OCR (PNG SHA-256
+b790ccc25ac056a4d369fb651d159c7023acbdfa3663932026cd4ecdd0c7a61b)
+but stopped at the pending private diff assertion inherited from 88bd675
+(publication_fixture.rs:1594 there). It requires the mocked A2A phrase
+even for a LiteLLM-generated description. Both the changed path and exact
+producer-specific replacement should be checked. No combined approval,
+restart recovery or simulated PR success is claimed.
