@@ -1,0 +1,155 @@
+# Run only through ./canary.sh; never merge with the default deployment.
+x-runtime: &runtime
+  pull_policy: never
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 128
+  mem_limit: 512m
+  memswap_limit: 512m
+  cpus: 1
+  tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777"]
+  logging:
+    driver: local
+    options: {max-size: "5m", max-file: "2"}
+  ipc: private
+  cgroup: private
+
+x-build: &build
+  context: "${CANARY_ROOT:?}/build"
+  dockerfile: "${CANARY_DIR:?}/Dockerfile"
+  network: none
+  args:
+    API_RUNTIME: "${CANARY_API_RUNTIME:?}"
+    WORKER_RUNTIME: "${CANARY_WORKER_RUNTIME:?}"
+
+x-db: &db
+  DATABASE_URL: postgresql://canary:${CANARY_DB_PASSWORD:?}@postgres:5432/canary
+
+x-isolated: &isolated
+  internal: true
+  driver_opts:
+    com.docker.network.bridge.gateway_mode_ipv4: isolated
+
+services:
+  state-init:
+    <<: *runtime
+    image: "${CANARY_API_RUNTIME:?}"
+    user: "0:0"
+    network_mode: none
+    cap_add: [CHOWN]
+    entrypoint:
+      - /bin/sh
+      - -euc
+      - |
+        # Only fresh project-owned volumes. No host paths or recursive chown.
+        for directory in /candidate /intake /published /database; do
+          test -z "$(ls -A "$$directory")"
+          chmod 0700 "$$directory"
+        done
+        mkdir -m 0700 /candidate/grants /candidate/staging /candidate/scratch
+        chown 10001:10001 /candidate/grants /candidate/staging /candidate/scratch /candidate /intake /published
+        chown 70:70 /database
+        if test -d /decision; then
+          test -z "$(ls -A /decision)"
+          chmod 0711 /decision
+          chown 10001:10001 /decision
+        fi
+    volumes:
+      - candidate:/candidate:nocopy
+      - intake:/intake:nocopy
+      - published:/published:nocopy
+      - database:/database:nocopy
+
+  postgres:
+    <<: *runtime
+    image: "${CANARY_POSTGRES:?}"
+    user: "70:70"
+    environment:
+      POSTGRES_DB: canary
+      POSTGRES_USER: canary
+      POSTGRES_PASSWORD: "${CANARY_DB_PASSWORD:?}"
+    depends_on:
+      state-init: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "canary", "-d", "canary"]
+      interval: 1s
+      timeout: 3s
+      retries: 40
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777
+      - /var/run/postgresql:rw,nosuid,nodev,noexec,size=1m,mode=0700,uid=70,gid=70
+    networks: [api_db, worker_db]
+    volumes:
+      - database:/var/lib/postgresql/data:nocopy
+
+  api:
+    <<: *runtime
+    image: "${CANARY_PROJECT:?}-api:local"
+    build: {<<: *build, target: api}
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      <<: *db
+      AUTOFACUM_BIND: "0.0.0.0:3000"
+      AUTOFACUM_CANDIDATE_EVIDENCE_DOWNLOAD_ROOT: /evidence
+    networks: [api_db, review]
+    volumes:
+      - published:/evidence/published:ro,nocopy
+    expose: ["3000"]
+
+  worker:
+    profiles: [worker]
+    <<: *runtime
+    image: "${CANARY_PROJECT:?}-worker:local"
+    build: {<<: *build, target: worker}
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      <<: *db
+      AUTOFACUM_STATE_DIR: /state-disabled
+      SCRIPT_RUNNER_URL: http://127.0.0.1:9
+      AUTOFACUM_CANDIDATE_ROOT: /candidate
+      AUTOFACUM_CANDIDATE_EVIDENCE_ROOT: /evidence
+      AUTOFACUM_EVIDENCE_TESSERACT: /usr/bin/tesseract
+      AUTOFACUM_EVIDENCE_TESSDATA: /usr/share/tesseract-ocr/5/tessdata
+    networks: [worker_db]
+    volumes:
+      - candidate:/candidate:nocopy
+      - intake:/evidence/intake:nocopy
+      - published:/evidence/published:nocopy
+
+  ingress:
+    <<: *runtime
+    image: "${CANARY_NGINX:?}"
+    user: "${CANARY_UID:?}:${CANARY_GID:?}"
+    entrypoint: ["nginx", "-c", "/canary/nginx.conf", "-g", "daemon off;"]
+    depends_on: [api]
+    ports: ["127.0.0.1::8443"]
+    networks: [edge, review]
+    volumes:
+      - type: bind
+        source: "${CANARY_DIR:?}/nginx.conf"
+        target: /canary/nginx.conf
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${CANARY_ROOT:?}/server"
+        target: /canary/tls
+        read_only: true
+        bind: {create_host_path: false}
+
+volumes:
+  database:
+  candidate:
+  intake:
+  published:
+
+networks:
+  api_db: *isolated
+  worker_db: *isolated
+  review: *isolated
+  edge:
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"

@@ -1,0 +1,122 @@
+x-runtime: &runtime
+  user: "${REHEARSAL_UID:?}:${REHEARSAL_GID:?}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 128
+  mem_limit: 512m
+  memswap_limit: 512m
+  cpus: 1.0
+  tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777"]
+  networks: [private]
+  environment: &database
+    DATABASE_URL: postgresql://postgres:${REHEARSAL_PASSWORD:?}@postgres:5432/${REHEARSAL_DATABASE:-postgres}
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    environment:
+      POSTGRES_PASSWORD: ${REHEARSAL_PASSWORD:?}
+    ports: ["127.0.0.1::5432"]
+    volumes: [database:/var/lib/postgresql/data]
+    networks: [private, loopback_ports]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  api:
+    <<: *runtime
+    image: "${COMPOSE_PROJECT_NAME:?}-api"
+    build:
+      context: "${REHEARSAL_ROOT:?}/images"
+      dockerfile: "${REHEARSAL_DOCKERFILE:?}"
+      target: api
+      args:
+        WORKER_RUNTIME: "${REHEARSAL_WORKER_RUNTIME:?}"
+      network: none
+    environment:
+      <<: *database
+      REHEARSAL_RUN: "${REHEARSAL_RUN:-}"
+      REHEARSAL_CANDIDATE_ROOT: "${REHEARSAL_CANDIDATE_ROOT:-}"
+      REHEARSAL_EVIDENCE_ROOT: "${REHEARSAL_ROOT:?}/evidence"
+      NO_PROXY: 127.0.0.1
+    volumes:
+      - "${REHEARSAL_ROOT:?}/api-root:/evidence:ro"
+      - "${REHEARSAL_ROOT:?}/evidence/published:/evidence/published:ro"
+      - "${REHEARSAL_ROOT:?}/private:${REHEARSAL_ROOT:?}/private:ro"
+      - "${REHEARSAL_ROOT:?}/evidence:${REHEARSAL_ROOT:?}/evidence:ro"
+
+      - "${REHEARSAL_ROOT:?}/decision:/decision"
+      - "${REHEARSAL_ROOT:?}/app-key:/rehearsal-key:ro"
+      - "${REHEARSAL_ROOT:?}/pr:/rehearsal-pr:ro"
+
+  ingress:
+    <<: *runtime
+    image: nginx:stable@sha256:0ad9e58f00f6a0d92f8c0a2a32285366a0ee948d9f91aee4a2c965a5516c59d5
+    environment: {}
+    entrypoint: [nginx, -g, "daemon off;", -c, /rehearsal/nginx.conf]
+    depends_on: [api]
+    networks: [private, loopback_ports, browser_edge]
+    ports: ["127.0.0.1::8443", "127.0.0.1::8444"]
+    volumes:
+      - "${REHEARSAL_ROOT:?}/tls:/rehearsal:ro"
+      - "${REHEARSAL_ROOT:?}/decision:/decision:ro"
+
+  browser:
+    profiles: [review-ui]
+    image: mcr.microsoft.com/playwright@sha256:6446946a1d9fd62d9ae501312a2d76a43ee688542b21622056a372959b65d63d
+    user: "${REHEARSAL_UID:?}:${REHEARSAL_GID:?}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=../browser-seccomp.json
+    pids_limit: 192
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 2.0
+    shm_size: 128m
+    tmpfs: ["/work:rw,nosuid,nodev,size=256m,mode=1777"]
+    networks: [browser_edge]
+    volumes:
+      - "${REHEARSAL_ROOT:?}/browser:/fixture:ro"
+    entrypoint: [/bin/sh, /fixture/check-browser.sh]
+
+  worker:
+    <<: *runtime
+    profiles: [operator-cli]
+    image: "${COMPOSE_PROJECT_NAME:?}-worker"
+    build:
+      context: "${REHEARSAL_ROOT:?}/images"
+      dockerfile: "${REHEARSAL_DOCKERFILE:?}"
+      target: worker
+      args:
+        WORKER_RUNTIME: "${REHEARSAL_WORKER_RUNTIME:?}"
+      network: none
+    environment:
+      <<: *database
+      AUTOFACUM_CANDIDATE_EVIDENCE_ROOT: "${REHEARSAL_ROOT:?}/evidence"
+      AUTOFACUM_EVIDENCE_TESSERACT: /usr/bin/tesseract
+      AUTOFACUM_EVIDENCE_TESSDATA: /usr/share/tesseract-ocr/5/tessdata
+      HOME: /tmp
+      NO_PROXY: 127.0.0.1
+      AUTOFACUM_CANDIDATE_ROOT: "${REHEARSAL_CANDIDATE_ROOT:-}"
+      AUTOFACUM_STATE_DIR: "${REHEARSAL_CANDIDATE_ROOT:-}"
+      REHEARSAL_A2A_PORT: "${REHEARSAL_A2A_PORT:-}"
+    volumes:
+      - "${REHEARSAL_ROOT:?}/peers:/rehearsal-peers:ro"
+      - "${REHEARSAL_ROOT:?}/private:${REHEARSAL_ROOT:?}/private"
+      - "${REHEARSAL_ROOT:?}/worker-secrets:${REHEARSAL_CANDIDATE_ROOT:-/worker-placeholder}/secrets:ro"
+      - "${REHEARSAL_ROOT:?}/evidence:${REHEARSAL_ROOT:?}/evidence"
+
+volumes:
+  database:
+
+networks:
+  private:
+    internal: true
+  loopback_ports:
+  browser_edge:
+    internal: true

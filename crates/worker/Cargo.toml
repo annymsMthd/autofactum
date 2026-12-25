@@ -5,13 +5,22 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+docker-review-rehearsal = ["autofactum-github-adapter/docker-review-rehearsal"]
+
 [dependencies]
+base64.workspace = true
 anyhow.workspace = true
+crc32fast = "1.5"
+image-webp = "0.2.5"
+png = "0.18.1"
+regex = "1.13"
 autofactum-discord-adapter = { path = "../discord-adapter" }
 autofactum-domain = { path = "../domain" }
 autofactum-github-adapter = { path = "../github-adapter" }
 autofactum-model-provider = { path = "../model-provider" }
 autofactum-runtime = { path = "../runtime" }
+autofactum-script-runner = { path = "../script-runner" }
 autofactum-storage = { path = "../storage" }
 autofactum-workflow-schema = { path = "../workflow-schema" }
 reqwest.workspace = true
@@ -21,10 +30,10 @@ serde_yaml.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+tempfile = "3"
 uuid.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
 sqlx.workspace = true
-tempfile = "3"

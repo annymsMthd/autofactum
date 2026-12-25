@@ -1,0 +1,22 @@
+[Unit]
+Description=Autofactum isolated candidate script runner (opt-in)
+
+[Service]
+Type=simple
+User=autofactum-candidate
+Group=autofactum-candidate
+ExecStart=/usr/local/bin/autofactum-script-runner
+Environment=BIND_ADDR=127.0.0.1:4001
+Environment=AUTOFACUM_LOCAL_CANDIDATE_RUNNER=1
+LoadCredential=candidate-runner-token:/etc/autofactum/secrets/candidate-runner-token
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+# Match the legacy runner's Compose envelope, for this separate service.
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=64
+CPUQuota=100%
+KillMode=control-group

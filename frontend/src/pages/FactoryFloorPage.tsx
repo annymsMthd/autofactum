@@ -1,3 +1,4 @@
+import {PrivateReviewEvidence} from '../components/PrivateReviewEvidence';
 import {useCallback, useEffect, useState} from 'react';
 import {useSearchParams} from 'react-router-dom';
 import {api, jsonRequest, submitManifest} from '../api/client';
@@ -506,6 +507,9 @@ export function FactoryFloorPage({area}: {area: 'operations' | 'automation' | 'i
                   <span className="mono">{String(details.id ?? selectedRun)}</span>
                   <Status value={String(details.status ?? 'unknown')} />
                 </div>
+                {area === 'operations' && requestedRun && details.id === requestedRun ? (
+                  <PrivateReviewEvidence key={requestedRun} runId={requestedRun} />
+                ) : null}
                 <h3>Events</h3>
                 {(details.events ?? []).map((item, index) => (
                   <pre className="event" key={`event-${index}`}>

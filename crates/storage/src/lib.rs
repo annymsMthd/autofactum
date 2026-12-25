@@ -161,6 +161,14 @@ pub struct AutomationSettingsRecord {
     pub approval_scope: Option<DiscordApprovalScopeRecord>,
 }
 
+pub struct CandidateEvidencePublication {
+    pub repository: String,
+    pub pull_request_number: i64,
+    pub head_sha: String,
+    pub action_sha256: [u8; 32],
+    pub record_sha256: [u8; 32],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelProviderConnectionRecord {
     pub provider: String,
@@ -275,6 +283,8 @@ pub enum StoreError {
     InvalidModelProviderConnection,
     #[error("blueprint version conflicts with different content")]
     BlueprintVersionConflict,
+    #[error("candidate test intake does not match the durable reservation")]
+    CandidateTestIntakeConflict,
     #[error("run conflicts with a different blueprint or input")]
     RunConflict,
 }
@@ -1033,6 +1043,24 @@ impl PgRunRepository {
         run_id: RunId,
         node_id: &str,
     ) -> Result<NodeExecutionRecord, StoreError> {
+        self.claim_node_inner(run_id, node_id, true).await
+    }
+
+    /// Candidate jobs are not implicitly retried after an interrupted claim.
+    pub async fn claim_candidate_test(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+    ) -> Result<NodeExecutionRecord, StoreError> {
+        self.claim_node_inner(run_id, node_id, false).await
+    }
+
+    async fn claim_node_inner(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        allow_running: bool,
+    ) -> Result<NodeExecutionRecord, StoreError> {
         let mut transaction = self.pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE node_executions
@@ -1047,7 +1075,7 @@ impl PgRunRepository {
 
         let Some(updated) = updated else {
             let existing = load_node_in_transaction(&mut transaction, run_id, node_id).await?;
-            if existing.status == NodeExecutionStatus::Running {
+            if allow_running && existing.status == NodeExecutionStatus::Running {
                 transaction.commit().await?;
                 return Ok(existing);
             }
@@ -1071,6 +1099,27 @@ impl PgRunRepository {
         Ok(record)
     }
 
+    /// Only for the exact-candidate worker after private publication and PR readback.
+    pub async fn complete_candidate_evidence(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        output: &Value,
+        schema: &[u8; 32],
+        publication: &CandidateEvidencePublication,
+    ) -> Result<NodeExecutionRecord, StoreError> {
+        self.complete_node_inner(
+            run_id,
+            node_id,
+            output,
+            Some(schema),
+            None,
+            None,
+            Some(publication),
+        )
+        .await
+    }
+
     pub async fn complete_node(
         &self,
         run_id: RunId,
@@ -1088,6 +1137,106 @@ impl PgRunRepository {
         output: &Value,
         output_schema_sha256: Option<&[u8; 32]>,
         runtime_sha256: Option<&[u8; 32]>,
+    ) -> Result<NodeExecutionRecord, StoreError> {
+        self.complete_node_inner(
+            run_id,
+            node_id,
+            output,
+            output_schema_sha256,
+            runtime_sha256,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Called only with a scheduler-generated receipt after verified test success.
+    pub async fn complete_candidate_test(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        output: &Value,
+        schema: &[u8; 32],
+        runtime: &[u8; 32],
+        receipt: &Value,
+    ) -> Result<NodeExecutionRecord, StoreError> {
+        self.complete_node_inner(
+            run_id,
+            node_id,
+            output,
+            Some(schema),
+            Some(runtime),
+            Some(receipt),
+            None,
+        )
+        .await
+    }
+
+    /// Reserve a candidate producer or test intake once. A later authorization cannot retarget it.
+    pub async fn reserve_candidate_test_intake(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        intake: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO candidate_test_intakes (run_id, node_id, intake_sha256)
+             SELECT run_id, node_id, $3 FROM node_executions
+             WHERE run_id = $1 AND node_id = $2 AND status = 'pending'
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(intake.as_slice())
+        .execute(&self.pool)
+        .await?;
+        self.verify_candidate_test_intake(run_id, node_id, intake)
+            .await
+    }
+
+    pub async fn verify_candidate_test_intake(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        intake: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        let stored: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT intake_sha256 FROM candidate_test_intakes WHERE run_id = $1 AND node_id = $2",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if stored.as_deref() != Some(intake.as_slice()) {
+            return Err(StoreError::CandidateTestIntakeConflict);
+        }
+        Ok(())
+    }
+
+    pub async fn load_candidate_test_receipt(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT receipt FROM candidate_test_receipts WHERE run_id = $1 AND node_id = $2",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_node_inner(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        output: &Value,
+        output_schema_sha256: Option<&[u8; 32]>,
+        runtime_sha256: Option<&[u8; 32]>,
+        candidate_receipt: Option<&Value>,
+        publication: Option<&CandidateEvidencePublication>,
     ) -> Result<NodeExecutionRecord, StoreError> {
         let mut transaction = self.pool.begin().await?;
         let updated = sqlx::query(
@@ -1107,7 +1256,10 @@ impl PgRunRepository {
 
         let Some(updated) = updated else {
             let existing = load_node_in_transaction(&mut transaction, run_id, node_id).await?;
-            if existing.status == NodeExecutionStatus::Succeeded {
+            if candidate_receipt.is_none()
+                && publication.is_none()
+                && existing.status == NodeExecutionStatus::Succeeded
+            {
                 transaction.commit().await?;
                 return Ok(existing);
             }
@@ -1116,6 +1268,32 @@ impl PgRunRepository {
                 status: existing.status,
             });
         };
+
+        if let Some(receipt) = candidate_receipt {
+            sqlx::query("INSERT INTO candidate_test_receipts (run_id, node_id, receipt) VALUES ($1, $2, $3)")
+                .bind(run_id.into_uuid())
+                .bind(node_id)
+                .bind(receipt)
+                .execute(&mut *transaction)
+                .await?;
+        }
+
+        if let Some(publication) = publication {
+            sqlx::query(
+                "INSERT INTO candidate_evidence_publications
+                 (run_id, node_id, repository, pull_request_number, head_sha, action_sha256, record_sha256)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(run_id.into_uuid())
+            .bind(node_id)
+            .bind(&publication.repository)
+            .bind(publication.pull_request_number)
+            .bind(&publication.head_sha)
+            .bind(publication.action_sha256.as_slice())
+            .bind(publication.record_sha256.as_slice())
+            .execute(&mut *transaction)
+            .await?;
+        }
 
         let record = decode_node(updated)?;
         let sequence = allocate_event_sequence(&mut transaction, run_id).await?;
@@ -1230,12 +1408,92 @@ impl PgRunRepository {
         self.load_run(run_id).await
     }
 
+    /// Read the durable human decision for a running, manually gated action.
+    /// A pending, late, rejected, or differently scoped decision is not authority.
+    pub async fn approved_running_node_digest(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        policy: &str,
+    ) -> Result<[u8; 32], StoreError> {
+        let digest: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT a.action_sha256 FROM approval_requests a
+             JOIN node_executions n USING (run_id, node_id)
+             JOIN workflow_runs r ON r.id = a.run_id
+             WHERE a.run_id = $1 AND a.node_id = $2 AND a.policy = $3
+               AND a.status = 'approved' AND a.decided_at <= a.expires_at
+               AND length(trim(a.decided_by)) > 0
+               AND n.status = 'running' AND r.status = 'running'",
+        )
+        .bind(run_id.into_uuid())
+        .bind(node_id)
+        .bind(policy)
+        .fetch_optional(&self.pool)
+        .await?;
+        digest
+            .and_then(|digest| digest.try_into().ok())
+            .ok_or(StoreError::ApprovalMismatch)
+    }
+
+    /// Exact unexpired manual request on an awaiting Run/node.
+    pub async fn pending_manual_request_id(
+        &self,
+        run: RunId,
+        node: &str,
+        digest: &[u8; 32],
+    ) -> Result<Option<Uuid>, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT a.id FROM approval_requests a
+             JOIN node_executions n USING (run_id, node_id)
+             JOIN workflow_runs r ON r.id = a.run_id
+             WHERE a.run_id = $1 AND a.node_id = $2 AND a.action_sha256 = $3
+               AND a.policy = 'manual' AND a.status = 'pending'
+               AND a.expires_at > clock_timestamp()
+               AND r.status = 'awaiting_approval' AND n.status = 'awaiting_approval'",
+        )
+        .bind(run.into_uuid())
+        .bind(node)
+        .bind(digest.as_slice())
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn decide_inspected_manual_request(
+        &self,
+        run: RunId,
+        node: &str,
+        digest: &[u8; 32],
+        request: Uuid,
+        actor: &str,
+        approve: bool,
+    ) -> Result<RunRecord, StoreError> {
+        if approve {
+            self.approve_node_inner(run, node, digest, actor, Some(request))
+                .await
+        } else {
+            self.reject_node_inner(run, node, digest, actor, Some(request))
+                .await
+        }
+    }
+
     pub async fn approve_node(
         &self,
         run_id: RunId,
         node_id: &str,
         expected_action_sha256: &[u8; 32],
         decided_by: &str,
+    ) -> Result<RunRecord, StoreError> {
+        self.approve_node_inner(run_id, node_id, expected_action_sha256, decided_by, None)
+            .await
+    }
+
+    async fn approve_node_inner(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        expected_action_sha256: &[u8; 32],
+        decided_by: &str,
+        request: Option<Uuid>,
     ) -> Result<RunRecord, StoreError> {
         let mut transaction = self.pool.begin().await?;
 
@@ -1244,12 +1502,19 @@ impl PgRunRepository {
              SET status = 'approved', decided_at = now(), decided_by = $4
              WHERE run_id = $1 AND node_id = $2 AND status = 'pending'
                AND action_sha256 = $3
+               AND ($5::uuid IS NULL OR (
+                   id = $5 AND policy = 'manual' AND expires_at > clock_timestamp()
+                   AND EXISTS (SELECT 1 FROM node_executions
+                               WHERE run_id = $1 AND node_id = $2 AND status = 'awaiting_approval')
+                   AND EXISTS (SELECT 1 FROM workflow_runs
+                               WHERE id = $1 AND status = 'awaiting_approval')))
              RETURNING id",
         )
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(expected_action_sha256.as_slice())
         .bind(decided_by)
+        .bind(request)
         .fetch_optional(&mut *transaction)
         .await?;
         if approval.is_none() {
@@ -1306,6 +1571,18 @@ impl PgRunRepository {
         expected_action_sha256: &[u8; 32],
         decided_by: &str,
     ) -> Result<RunRecord, StoreError> {
+        self.reject_node_inner(run_id, node_id, expected_action_sha256, decided_by, None)
+            .await
+    }
+
+    async fn reject_node_inner(
+        &self,
+        run_id: RunId,
+        node_id: &str,
+        expected_action_sha256: &[u8; 32],
+        decided_by: &str,
+        request: Option<Uuid>,
+    ) -> Result<RunRecord, StoreError> {
         let mut transaction = self.pool.begin().await?;
 
         let approval = sqlx::query(
@@ -1313,12 +1590,19 @@ impl PgRunRepository {
              SET status = 'rejected', decided_at = now(), decided_by = $4
              WHERE run_id = $1 AND node_id = $2 AND status = 'pending'
                AND action_sha256 = $3
+               AND ($5::uuid IS NULL OR (
+                   id = $5 AND policy = 'manual' AND expires_at > clock_timestamp()
+                   AND EXISTS (SELECT 1 FROM node_executions
+                               WHERE run_id = $1 AND node_id = $2 AND status = 'awaiting_approval')
+                   AND EXISTS (SELECT 1 FROM workflow_runs
+                               WHERE id = $1 AND status = 'awaiting_approval')))
              RETURNING id",
         )
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(expected_action_sha256.as_slice())
         .bind(decided_by)
+        .bind(request)
         .fetch_optional(&mut *transaction)
         .await?;
         if approval.is_none() {
@@ -1988,9 +2272,119 @@ mod tests {
         assert_eq!(
             versions,
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
             ]
         );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn inspected_manual_decisions_match_only_the_unexpired_pending_row(pool: PgPool) {
+        let repo = PgRunRepository::new(pool.clone());
+        let blueprint = BlueprintVersionId::new();
+        repo.insert_blueprint_version(&NewBlueprintVersion {
+            id: blueprint,
+            name: "inspection-test".into(),
+            version: "test".into(),
+            definition: json!({}),
+            content_sha256: [1; 32],
+        })
+        .await
+        .unwrap();
+        for approve in [true, false] {
+            let run = RunId::new();
+            let digest = [2; 32];
+            repo.create_run(&NewRun {
+                id: run,
+                blueprint_version_id: blueprint,
+                input: json!({}),
+                input_sha256: [3; 32],
+            })
+            .await
+            .unwrap();
+            sqlx::query("UPDATE workflow_runs SET status='running' WHERE id=$1")
+                .bind(run.into_uuid())
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO node_executions (run_id,node_id,status) VALUES ($1,'pr','pending')",
+            )
+            .bind(run.into_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+            repo.request_node_approval(run, "pr", "manual", &digest)
+                .await
+                .unwrap();
+            let request = repo
+                .pending_manual_request_id(run, "pr", &digest)
+                .await
+                .unwrap()
+                .unwrap();
+            for (node, expected, id) in [
+                ("test", digest, request),
+                ("pr", [0; 32], request),
+                ("pr", digest, uuid::Uuid::now_v7()),
+            ] {
+                assert!(matches!(
+                    repo.decide_inspected_manual_request(
+                        run, node, &expected, id, "fixture", approve
+                    )
+                    .await,
+                    Err(StoreError::ApprovalMismatch)
+                ));
+            }
+            sqlx::query(
+                "UPDATE approval_requests SET expires_at=now()-interval '1 second' WHERE id=$1",
+            )
+            .bind(request)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert!(
+                repo.pending_manual_request_id(run, "pr", &digest)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let decide = || {
+                repo.decide_inspected_manual_request(
+                    run, "pr", &digest, request, "fixture", approve,
+                )
+            };
+            assert!(matches!(decide().await, Err(StoreError::ApprovalMismatch)));
+            sqlx::query(
+                "UPDATE approval_requests SET expires_at=now()+interval '1 minute' WHERE id=$1",
+            )
+            .bind(request)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                decide().await.unwrap().status,
+                if approve {
+                    RunStatus::Running
+                } else {
+                    RunStatus::Failed
+                }
+            );
+            assert!(matches!(decide().await, Err(StoreError::ApprovalMismatch)));
+            let events = repo.load_events(run).await.unwrap();
+            let decisions: Vec<_> = events
+                .iter()
+                .filter(|e| matches!(e.kind.as_str(), "approval.approved" | "approval.rejected"))
+                .collect();
+            assert_eq!(decisions.len(), 1);
+            assert_eq!(
+                decisions[0].kind,
+                if approve {
+                    "approval.approved"
+                } else {
+                    "approval.rejected"
+                }
+            );
+            assert_eq!(decisions[0].payload["decided_by"], "fixture");
+        }
     }
 
     #[sqlx::test(migrations = "./migrations")]

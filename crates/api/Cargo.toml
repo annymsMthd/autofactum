@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+docker-review-rehearsal = ["uuid/v4"]
+canary-review-decisions = []
+
 [dependencies]
 autofactum-discord-adapter = { path = "../discord-adapter" }
 autofactum-domain = { path = "../domain" }
@@ -25,6 +29,9 @@ tokio.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+autofactum-worker = { path = "../worker" }
 
 [dev-dependencies]
 tempfile = "3"

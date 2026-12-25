@@ -21,6 +21,7 @@ pub struct OpenClawA2aClient {
     token: String,
     poll_interval: Duration,
     task_deadline: Duration,
+    response_limit: Option<usize>,
 }
 
 impl OpenClawA2aClient {
@@ -38,6 +39,7 @@ impl OpenClawA2aClient {
             token,
             poll_interval: Duration::from_secs(2),
             task_deadline: Duration::from_secs(30 * 60),
+            response_limit: None,
         })
     }
 
@@ -45,6 +47,13 @@ impl OpenClawA2aClient {
     pub fn with_polling(mut self, poll_interval: Duration, task_deadline: Duration) -> Self {
         self.poll_interval = poll_interval;
         self.task_deadline = task_deadline;
+        self
+    }
+
+    /// Bound each successful JSON-RPC response before deserializing it.
+    #[must_use]
+    pub fn with_response_limit(mut self, bytes: usize) -> Self {
+        self.response_limit = Some(bytes);
         self
     }
 
@@ -100,9 +109,11 @@ impl OpenClawA2aClient {
         method: &str,
         params: Value,
     ) -> Result<A2aTask, OpenClawA2aError> {
-        let response = self
-            .client
-            .post(&self.endpoint)
+        let mut request = self.client.post(&self.endpoint);
+        if self.response_limit.is_some() {
+            request = request.timeout(self.task_deadline);
+        }
+        let mut response = request
             .bearer_auth(&self.token)
             .json(&json!({
                 "jsonrpc": "2.0",
@@ -121,10 +132,27 @@ impl OpenClawA2aClient {
         if response.status() != StatusCode::OK {
             return Err(OpenClawA2aError::RequestRejected(response.status()));
         }
-        let response = response
-            .json::<JsonRpcResponse>()
-            .await
-            .map_err(|_| OpenClawA2aError::InvalidResponse)?;
+        let response: JsonRpcResponse = if let Some(limit) = self.response_limit {
+            if response
+                .content_length()
+                .is_some_and(|length| length > limit as u64)
+            {
+                return Err(OpenClawA2aError::ResponseTooLarge);
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|_| OpenClawA2aError::Http)? {
+                if chunk.len() > limit - body.len() {
+                    return Err(OpenClawA2aError::ResponseTooLarge);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            serde_json::from_slice(&body).map_err(|_| OpenClawA2aError::InvalidResponse)?
+        } else {
+            response
+                .json()
+                .await
+                .map_err(|_| OpenClawA2aError::InvalidResponse)?
+        };
         if response.error.is_some() {
             return Err(OpenClawA2aError::RpcRejected);
         }
@@ -239,6 +267,17 @@ impl OpenClawA2aService {
         context_id: Option<&str>,
         message: &str,
     ) -> Result<OpenClawA2aReply, OpenClawA2aError> {
+        self.invoke_with_response_limit(message_id, context_id, message, None)
+            .await
+    }
+
+    pub async fn invoke_with_response_limit(
+        &self,
+        message_id: &str,
+        context_id: Option<&str>,
+        message: &str,
+        response_limit: Option<usize>,
+    ) -> Result<OpenClawA2aReply, OpenClawA2aError> {
         let connection = self.connection().await?;
         let token = std::fs::read_to_string(&self.secret_path)
             .map_err(|_| OpenClawA2aError::SecretStorage)?;
@@ -246,9 +285,11 @@ impl OpenClawA2aService {
         if digest != connection.secret_sha256 {
             return Err(OpenClawA2aError::SecretMismatch);
         }
-        OpenClawA2aClient::new(connection.base_url, token)?
-            .send(message_id, context_id, message)
-            .await
+        let mut client = OpenClawA2aClient::new(connection.base_url, token)?;
+        if let Some(limit) = response_limit {
+            client = client.with_response_limit(limit);
+        }
+        client.send(message_id, context_id, message).await
     }
 
     pub async fn disconnect(&self) -> Result<(), OpenClawA2aError> {
@@ -345,6 +386,8 @@ pub enum OpenClawA2aError {
     TaskIncomplete,
     #[error("OpenClaw A2A returned an invalid response")]
     InvalidResponse,
+    #[error("OpenClaw A2A response exceeded its wire limit")]
+    ResponseTooLarge,
     #[error("OpenClaw A2A readiness probe returned unexpected output")]
     ProbeMismatch,
     #[error("OpenClaw A2A request failed")]
@@ -573,6 +616,68 @@ mod tests {
             .unwrap()
             .insert(message_id, reply.clone());
         (StatusCode::OK, Json(reply))
+    }
+
+    #[tokio::test]
+    async fn response_wire_limit_applies_to_submission_and_chunked_polling() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const LIMIT: usize = 512;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a2a/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for (state, output, chunked) in [
+                ("TASK_STATE_COMPLETED", "small".into(), false),
+                ("TASK_STATE_COMPLETED", "\n".repeat(LIMIT), false),
+                ("TASK_STATE_COMPLETED", "x".repeat(LIMIT), true),
+                ("TASK_STATE_WORKING", String::new(), false),
+                ("TASK_STATE_COMPLETED", "y".repeat(LIMIT), true),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let n = socket.read(&mut request).await.unwrap();
+                assert!(n > 0);
+                let body = json!({
+                    "result": {"id":"task", "contextId":"ctx", "status":{"state":state},
+                    "artifacts":[{"parts":[{"text":output}]}]}
+                })
+                .to_string();
+                let reply = if chunked {
+                    let mut reply = "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n".to_string();
+                    for chunk in body.as_bytes().chunks(220) {
+                        reply.push_str(&format!(
+                            "{:x}\r\n{}\r\n",
+                            chunk.len(),
+                            std::str::from_utf8(chunk).unwrap()
+                        ));
+                    }
+                    reply + "0\r\n\r\n"
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let client = OpenClawA2aClient::new(url, "fixture-token".into())
+            .unwrap()
+            .with_polling(Duration::ZERO, Duration::from_secs(5))
+            .with_response_limit(LIMIT);
+
+        assert_eq!(
+            client.send("ok", None, "small").await.unwrap().output,
+            "small"
+        );
+        for message in ["oversize-fixed", "oversize-stream", "poll"] {
+            assert!(
+                matches!(
+                    client.send(message, None, message).await,
+                    Err(OpenClawA2aError::ResponseTooLarge)
+                ),
+                "{message}"
+            );
+        }
     }
 
     fn runtime_test_token() -> String {

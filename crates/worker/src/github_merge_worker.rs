@@ -77,6 +77,9 @@ where
                 continue;
             }
             let bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
+            if autofactum_worker::candidate_workflow(&bundle) {
+                continue;
+            }
             let executions = self.repository.load_node_executions(run.id).await?;
             let by_id = executions
                 .iter()

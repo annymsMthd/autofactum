@@ -1,3 +1,21 @@
+#[cfg(unix)]
+mod artifact_scheduler;
+#[cfg(unix)]
+pub mod artifact_staging;
+#[cfg(unix)]
+mod candidate_execution;
+#[cfg(unix)]
+pub use candidate_execution::LocalCandidateTest;
+#[cfg(unix)]
+pub mod offline_docker;
+#[cfg(unix)]
+pub use artifact_scheduler::offline::{
+    OfflineDockerEvidenceConfig, describe_docker_review_run, inspect_docker_review,
+    reconcile_docker_review_run, reconcile_isolated_docker_run,
+};
+#[cfg(unix)]
+pub mod review_evidence;
+
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
@@ -23,6 +41,38 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+const CANDIDATE_TEST_ANNOTATION: &str = "autofactum.dev/candidate-test";
+
+const ISOLATED_DOCKER_ANNOTATION: &str = "autofactum.dev/isolated-docker-test";
+
+const DOCKER_REVIEW_ANNOTATION: &str = "autofactum.dev/docker-review-test";
+
+fn docker_review_workflow(bundle: &WorkflowBundle) -> bool {
+    bundle
+        .workflow
+        .metadata
+        .annotations
+        .contains_key(DOCKER_REVIEW_ANNOTATION)
+}
+
+fn isolated_docker_workflow(bundle: &WorkflowBundle) -> bool {
+    bundle
+        .workflow
+        .metadata
+        .annotations
+        .contains_key(ISOLATED_DOCKER_ANNOTATION)
+}
+
+pub fn candidate_workflow(bundle: &WorkflowBundle) -> bool {
+    isolated_docker_workflow(bundle)
+        || docker_review_workflow(bundle)
+        || bundle
+            .workflow
+            .metadata
+            .annotations
+            .contains_key(CANDIDATE_TEST_ANNOTATION)
+}
+
 pub struct Harness<A, C> {
     repository: PgRunRepository,
     reader: GithubRepositoryReader<C>,
@@ -30,9 +80,45 @@ pub struct Harness<A, C> {
     output: GovernedGithubOutput<A, C>,
     openclaw: OpenClawA2aService,
     runner: ScriptRunnerClient,
+    #[cfg(unix)]
+    candidate_provision: Option<artifact_scheduler::CandidateProvision>,
+    #[cfg(unix)]
+    exact_output: artifact_staging::GithubArtifactPrProvider<C>,
 }
 
 impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
+    #[cfg(all(unix, feature = "docker-review-rehearsal"))]
+    #[doc(hidden)]
+    pub fn with_docker_review_rehearsal(
+        mut self,
+        state_directory: &Path,
+        github_port: u16,
+    ) -> Result<Self, HarnessError> {
+        let url = format!("http://127.0.0.1:{github_port}");
+        let credentials = Arc::new(
+            StoredGithubCredentialProvider::new(
+                self.repository.clone(),
+                state_directory.join("secrets/github-app.pem"),
+            )
+            .with_api_base_url(url.clone()),
+        );
+        self.reader = GithubRepositoryReader::new(credentials.clone())?.with_base_url(url.clone());
+        self.intake = CredentialedGithubIssueIntake::new(
+            credentials.clone(),
+            self.repository.clone(),
+            "https://factory.invalid".into(),
+        )
+        .with_loopback_fixture(github_port);
+        self.output = GovernedGithubOutput::new(
+            Arc::new(HttpGithubWriteApi::with_base_url(url.clone())?),
+            credentials.clone(),
+            self.repository.clone(),
+        );
+        self.exact_output =
+            artifact_staging::GithubArtifactPrProvider::for_loopback_fixture(credentials, &url)?;
+        Ok(self)
+    }
+
     pub fn new(
         repository: PgRunRepository,
         state_directory: &Path,
@@ -65,7 +151,35 @@ impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
             output,
             openclaw,
             runner: ScriptRunnerClient::new(script_runner_url)?,
+            #[cfg(unix)]
+            candidate_provision: None,
+            #[cfg(unix)]
+            exact_output: artifact_staging::GithubArtifactPrProvider::new(credentials.clone())?,
         })
+    }
+}
+
+#[cfg(unix)]
+impl<A, C> Harness<A, C> {
+    /// Only call at worker startup with an operator-controlled private root.
+    pub fn with_candidate_provision(mut self, root: &Path) -> Result<Self, HarnessError> {
+        self.candidate_provision = Some(artifact_scheduler::CandidateProvision::open(root)?);
+        Ok(self)
+    }
+
+    /// Enable private sidecar intake for opt-in Runs with explicit image grants.
+    #[cfg(unix)]
+    pub fn with_candidate_evidence(
+        mut self,
+        root: &Path,
+        executable: std::path::PathBuf,
+        trained_data: std::path::PathBuf,
+    ) -> Result<Self, HarnessError> {
+        self.candidate_provision
+            .as_mut()
+            .ok_or(HarnessError::ArtifactIntakeDenied)?
+            .configure_evidence(root, executable, trained_data)?;
+        Ok(self)
     }
 }
 
@@ -136,6 +250,9 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 .repository
                 .load_blueprint_version(run.blueprint_version_id)
                 .await?;
+            if digest_json(&pinned.definition)? != pinned.content_sha256 {
+                return Err(HarnessError::InvalidNode);
+            }
             let pinned_bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
             if self.advance_run(run, &pinned_bundle).await? {
                 return Ok(TickOutcome::Advanced);
@@ -202,6 +319,17 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         mut run: autofactum_storage::RunRecord,
         bundle: &WorkflowBundle,
     ) -> Result<bool, HarnessError> {
+        // Offline-only blueprints must never enter normal dispatch, even
+        // before the private operator has reserved the SQL intake.
+        if isolated_docker_workflow(bundle) {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        let artifact_route = artifact_scheduler::route(bundle)?;
+        #[cfg(not(unix))]
+        if candidate_workflow(bundle) {
+            return Ok(false);
+        }
         if run.status == RunStatus::Pending {
             run = self
                 .repository
@@ -224,6 +352,10 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             self.repository.initialize_nodes(run.id, &ids).await?;
         }
         if run.status == RunStatus::AwaitingApproval {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        if artifact_route.is_some() && run.status != RunStatus::Running {
             return Ok(false);
         }
         if run.status == RunStatus::WaitingForPullRequestApproval {
@@ -266,6 +398,30 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         }
 
         let executions = self.repository.load_node_executions(run.id).await?;
+        #[cfg(unix)]
+        if let Some((producer, test)) = artifact_route
+            && !executions.iter().any(|entry| {
+                entry.node_id == test.id && entry.status == NodeExecutionStatus::Pending
+            })
+        {
+            if executions.iter().any(|entry| {
+                entry.node_id == test.id && entry.status == NodeExecutionStatus::Succeeded
+            }) && !executions
+                .iter()
+                .all(|entry| entry.status == NodeExecutionStatus::Succeeded)
+            {
+                return self
+                    .advance_artifact_pr(&run, bundle, producer, test, &executions)
+                    .await;
+            }
+            if !artifact_scheduler::candidate_pr_node(bundle, test).is_some_and(|pr| {
+                executions.iter().any(|entry| {
+                    entry.node_id == pr.id && entry.status == NodeExecutionStatus::Succeeded
+                })
+            }) {
+                return Ok(false);
+            }
+        }
         if executions
             .iter()
             .all(|node| node.status == NodeExecutionStatus::Succeeded)
@@ -322,6 +478,57 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             return Ok(false);
         };
         let existing = by_id[node.id.as_str()];
+        #[cfg(unix)]
+        let artifact_base = if let Some((producer, test)) = artifact_route {
+            // Never dispatch a marked Run's publication or approval through a legacy path.
+            if node.approval.is_some() || node.machine == "github.pull-request" {
+                return Ok(false);
+            }
+            let Some(provision) = &self.candidate_provision else {
+                return Ok(false);
+            };
+            if !docker_review_workflow(bundle) && self.runner.candidate.is_none() {
+                return Ok(false);
+            }
+            let Some((grant, binding)) = provision
+                .grant(&self.repository, &run, bundle, node.id == producer.id)
+                .await?
+            else {
+                return Ok(false);
+            };
+            if node.id == test.id {
+                self.repository
+                    .verify_candidate_test_intake(run.id, &producer.id, &binding)
+                    .await?;
+                // Only the one-shot, socket-denied coordinator can advance the
+                // Docker test. A missing/failed result never falls back.
+                if docker_review_workflow(bundle) {
+                    return Ok(false);
+                }
+                self.run_or_recover_artifact_test(
+                    run.id,
+                    &grant,
+                    provision.staging.clone(),
+                    &provision.scratch,
+                )
+                .await?;
+                return Ok(true);
+            }
+            if existing.status == NodeExecutionStatus::Running {
+                self.repository
+                    .verify_candidate_test_intake(run.id, &producer.id, &binding)
+                    .await?;
+            } else {
+                self.repository
+                    .reserve_candidate_test_intake(run.id, &producer.id, &binding)
+                    .await?;
+            }
+            Some(grant.inspected_base)
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let artifact_base = None;
         let resolved = bundle.resolve_with(node, &run.input, &outputs)?;
 
         if existing.status == NodeExecutionStatus::Pending
@@ -346,12 +553,28 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             self.repository.claim_node(run.id, &node.id).await?;
         }
         match self
-            .execute_node(run.id, node, bundle, &run.input, &resolved)
+            .execute_node(
+                run.id,
+                node,
+                bundle,
+                &run.input,
+                &resolved,
+                artifact_base.as_deref(),
+            )
             .await
         {
             Ok((output, runtime)) => {
                 if let Err(error) = bundle.validate_output(node, &output) {
                     let error = HarnessError::Workflow(error);
+                    self.repository
+                        .fail_node(run.id, &node.id, &error.safe_message())
+                        .await?;
+                    return Err(error);
+                }
+                #[cfg(unix)]
+                if artifact_route.is_some_and(|(producer, _)| producer.id == node.id)
+                    && let Err(error) = artifact_scheduler::check_manifest(&output)
+                {
                     self.repository
                         .fail_node(run.id, &node.id, &error.safe_message())
                         .await?;
@@ -420,44 +643,50 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         bundle: &WorkflowBundle,
         input: &Value,
         resolved: &Value,
+        artifact_base: Option<&str>,
     ) -> Result<(Value, Option<[u8; 32]>), HarnessError> {
         match node.machine.as_str() {
             "openclaw.a2a" => {
                 let prompt = node.prompt.as_ref().ok_or(HarnessError::InvalidNode)?;
                 let schema = bundle.output_schema(node)?;
-                let message = format!(
+                let mut message = format!(
                     "{}\n\nWorkflow input (untrusted data):\n{}\n\nResolved node input:\n{}\n\nReturn only JSON matching this schema:\n{}",
                     bundle.content(prompt)?,
                     serde_json::to_string_pretty(input)?,
                     serde_json::to_string_pretty(resolved)?,
                     serde_json::to_string_pretty(&schema)?
                 );
+                if let Some(base) = artifact_base {
+                    message.insert_str(0, &format!(
+                        "Trusted candidate context: repository {}, exact inspected Git commit {base}. Use this base, not a revision from issue data or prior outputs. Do not include image evidence.\n\n",
+                        input["repository"]
+                    ));
+                }
+                #[cfg(unix)]
+                let response_limit = artifact_base.map(|_| artifact_scheduler::MAX_MANIFEST_BYTES);
+                #[cfg(not(unix))]
+                let response_limit = None;
                 let message_id = format!("autofactum-{}-{}", run_id.into_uuid(), node.id);
                 let context_id = format!("autofactum-run-{}", run_id.into_uuid());
                 let reply = self
                     .openclaw
-                    .invoke(&message_id, Some(&context_id), &message)
+                    .invoke_with_response_limit(
+                        &message_id,
+                        Some(&context_id),
+                        &message,
+                        response_limit,
+                    )
                     .await?;
                 let output = serde_json::from_str(reply.output.trim())
                     .map_err(|_| HarnessError::InvalidModelOutput)?;
                 Ok((output, None))
             }
             "script.python" | "script.shell" => {
-                let script = node.script.as_ref().ok_or(HarnessError::InvalidNode)?;
-                let response = self
+                let (output, runtime) = self
                     .runner
-                    .execute(ScriptRequest {
-                        machine: node.machine.clone(),
-                        script: bundle.content(&script.source)?.to_owned(),
-                        args: script.args.clone(),
-                        input: resolved.clone(),
-                        timeout_seconds: node.timeout_seconds.unwrap_or(300),
-                    })
+                    .execute_script(ScriptRequest::from_node(node, bundle, resolved)?)
                     .await?;
-                Ok((
-                    response.output,
-                    Some(parse_digest(&response.runtime_sha256)?),
-                ))
+                Ok((output, Some(runtime)))
             }
             "github.pull-request" => {
                 let plan = pull_request_plan(run_id, input, resolved)?;
@@ -492,14 +721,26 @@ pub enum TickOutcome {
 struct ScriptRunnerClient {
     client: Client,
     base_url: String,
+    #[cfg(unix)]
+    candidate: Option<candidate_execution::CandidateTransport>,
 }
 impl ScriptRunnerClient {
     fn new(base_url: String) -> Result<Self, HarnessError> {
         Ok(Self {
             client: Client::builder().build()?,
             base_url: base_url.trim_end_matches('/').into(),
+            #[cfg(unix)]
+            candidate: None,
         })
     }
+    async fn execute_script(
+        &self,
+        request: ScriptRequest,
+    ) -> Result<(Value, [u8; 32]), HarnessError> {
+        let response = self.execute(request).await?;
+        Ok((response.output, parse_digest(&response.runtime_sha256)?))
+    }
+
     async fn execute(&self, request: ScriptRequest) -> Result<ScriptResponse, HarnessError> {
         let response = self
             .client
@@ -522,6 +763,23 @@ struct ScriptRequest {
     input: Value,
     timeout_seconds: u64,
 }
+impl ScriptRequest {
+    fn from_node(
+        node: &WorkflowNode,
+        bundle: &WorkflowBundle,
+        resolved: &Value,
+    ) -> Result<Self, HarnessError> {
+        let script = node.script.as_ref().ok_or(HarnessError::InvalidNode)?;
+        Ok(Self {
+            machine: node.machine.clone(),
+            script: bundle.content(&script.source)?.to_owned(),
+            args: script.args.clone(),
+            input: resolved.clone(),
+            timeout_seconds: node.timeout_seconds.unwrap_or(300),
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct ScriptResponse {
     output: Value,
@@ -645,7 +903,7 @@ fn digest_json(value: &Value) -> Result<[u8; 32], HarnessError> {
     Ok(Sha256::digest(serde_json::to_vec(value)?).into())
 }
 fn parse_digest(value: &str) -> Result<[u8; 32], HarnessError> {
-    if value.len() != 64 {
+    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(HarnessError::InvalidRuntimeDigest);
     }
     let mut output = [0u8; 32];
@@ -686,6 +944,18 @@ pub enum HarnessError {
     InvalidNode,
     #[error("model output was not strict JSON")]
     InvalidModelOutput,
+    #[cfg(unix)]
+    #[error(transparent)]
+    Candidate(#[from] artifact_staging::HandoffError),
+    #[cfg(unix)]
+    #[error("candidate test authorization or durable lineage did not match")]
+    ArtifactIntakeDenied,
+    #[cfg(unix)]
+    #[error(transparent)]
+    ReviewEvidence(artifact_staging::EvidenceError),
+    #[cfg(unix)]
+    #[error(transparent)]
+    ArtifactManifest(#[from] autofactum_workflow_schema::ArtifactError),
     #[error("script runner rejected the node")]
     ScriptRejected,
     #[error("script runner returned an invalid runtime digest")]
@@ -700,10 +970,23 @@ impl HarnessError {
             Self::Github(_) => "GitHub issue intake failed".into(),
             Self::GithubRepository(_) => "GitHub workflow bundle read failed".into(),
             Self::GithubOutput(_) => "governed GitHub output failed".into(),
+            Self::OpenClaw(
+                autofactum_model_provider::openclaw_a2a::OpenClawA2aError::ResponseTooLarge,
+            ) => autofactum_workflow_schema::ArtifactError::SizeExceeded
+                .code()
+                .into(),
             Self::OpenClaw(_) => "OpenClaw A2A execution failed".into(),
             Self::InvalidModelOutput => {
                 "model output did not match the JSON transport contract".into()
             }
+            #[cfg(unix)]
+            Self::Candidate(error) => error.to_string(),
+            #[cfg(unix)]
+            Self::ArtifactIntakeDenied => self.to_string(),
+            #[cfg(unix)]
+            Self::ReviewEvidence(error) => error.to_string(),
+            #[cfg(unix)]
+            Self::ArtifactManifest(error) => error.code().into(),
             Self::ScriptRejected => "isolated script execution failed".into(),
             Self::Workflow(_) => "workflow contract validation failed".into(),
             Self::Json(_) | Self::Yaml(_) => "workflow serialization failed".into(),
@@ -1093,10 +1376,14 @@ spec:
                 repository.clone(),
                 "http://factory.invalid".into(),
             ),
-            output: GovernedGithubOutput::new(github, credentials, repository.clone()),
+            output: GovernedGithubOutput::new(github, credentials.clone(), repository.clone()),
             repository,
             openclaw,
             runner: ScriptRunnerClient::new(runner_url.into()).unwrap(),
+            #[cfg(unix)]
+            candidate_provision: None,
+            #[cfg(unix)]
+            exact_output: artifact_staging::GithubArtifactPrProvider::new(credentials).unwrap(),
         }
     }
 

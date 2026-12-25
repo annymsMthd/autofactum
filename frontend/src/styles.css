@@ -380,3 +380,22 @@ fieldset {
     padding-right: 1rem;
   }
 }
+
+.private-review {
+  margin-block: 1rem;
+}
+
+.private-review .mono {
+  overflow-wrap: anywhere;
+}
+
+.private-review-images {
+  flex-wrap: wrap;
+}
+
+.private-review img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-block: 0.75rem;
+}

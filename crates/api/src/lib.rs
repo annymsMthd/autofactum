@@ -1,7 +1,25 @@
+#[cfg(all(unix, feature = "canary-review-decisions"))]
+#[doc(hidden)]
+pub mod canary_review_decisions;
+
+#[cfg(all(unix, feature = "docker-review-rehearsal"))]
+mod docker_review_rehearsal;
+
+#[cfg(all(
+    unix,
+    any(
+        feature = "canary-review-decisions",
+        feature = "docker-review-rehearsal"
+    )
+))]
+mod certificate_review;
+
 use std::{net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc};
 
 pub mod discord;
 mod production_lines;
+#[cfg(unix)]
+mod review_evidence;
 
 use autofactum_domain::{BlueprintVersionId, RunId};
 use autofactum_github_adapter::{
@@ -43,6 +61,8 @@ pub struct ApiState {
     openclaw_a2a: Arc<OpenClawA2aService>,
     discord: discord::DiscordApiState,
     ui_directory: PathBuf,
+    #[cfg(unix)]
+    evidence: Option<review_evidence::Downloads>,
 }
 
 impl ApiState {
@@ -82,7 +102,48 @@ impl ApiState {
             openclaw_a2a: Arc::new(openclaw_a2a),
             discord,
             ui_directory: PathBuf::from("/opt/autofactum/ui"),
+            #[cfg(unix)]
+            evidence: None,
         }
+    }
+
+    #[cfg(unix)]
+    pub fn with_candidate_evidence_downloads(
+        mut self,
+        root: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        self.evidence = Some(review_evidence::Downloads::new(
+            root,
+            &self.ui_directory,
+            self.github_credentials.clone(),
+        )?);
+        Ok(self)
+    }
+
+    // Not compiled into the normal API. Both fixture endpoints are fixed to
+    // the same container's loopback; no caller-controlled URL or TLS override.
+    #[cfg(all(unix, feature = "docker-review-rehearsal"))]
+    #[doc(hidden)]
+    pub async fn with_docker_review_rehearsal(
+        mut self,
+        root: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        let url = docker_review_rehearsal::start().await?;
+        let credentials = StoredGithubCredentialProvider::new(
+            self.repository.clone(),
+            PathBuf::from("/rehearsal-key/github-app.pem"),
+        )
+        .with_api_base_url(url.clone());
+        let provider = autofactum_github_adapter::ExactGithubPublisher::for_loopback_fixture(
+            Arc::new(credentials),
+            &url,
+        )?;
+        self.evidence = Some(review_evidence::Downloads::with_provider(
+            root,
+            &self.ui_directory,
+            provider,
+        )?);
+        Ok(self)
     }
 
     #[must_use]
@@ -121,7 +182,22 @@ pub fn router(state: ApiState) -> Router {
     let index = state.ui_directory.join("index.html");
     let assets = ServeDir::new(state.ui_directory.join("assets"));
     let spa = ServeFile::new(index);
-    Router::new()
+    let routes = Router::new();
+    #[cfg(unix)]
+    let routes = routes
+        .route(
+            "/v1/runs/{run_id}/review-evidence",
+            get(review_evidence::catalog),
+        )
+        .route(
+            "/v1/runs/{run_id}/review-evidence/{name}",
+            get(review_evidence::download),
+        )
+        .route(
+            "/v1/runs/{run_id}/review-evidence/{number}/{head}/{name}",
+            get(review_evidence::download_exact),
+        );
+    routes
         .route("/health", get(health))
         .route("/ready", get(readiness))
         .route("/v1/runs", get(list_runs).post(create_run))
@@ -187,6 +263,55 @@ pub fn router(state: ApiState) -> Router {
         .merge(discord)
         .merge(production_lines)
         .fallback_service(spa)
+}
+
+// Use a separate read router, not the ordinary API behind an ingress filter:
+// peers on the rehearsal network must not reach the normal approval handler.
+#[cfg(all(unix, feature = "docker-review-rehearsal"))]
+#[doc(hidden)]
+pub async fn serve_docker_review_rehearsal(
+    state: ApiState,
+    address: SocketAddr,
+    run: Uuid,
+    candidate_root: std::path::PathBuf,
+    evidence: autofactum_worker::OfflineDockerEvidenceConfig,
+) -> anyhow::Result<()> {
+    let index = state.ui_directory.join("index.html");
+    let discord = Router::new()
+        .route("/v1/discord/connections", get(discord::list_connections))
+        .with_state(state.discord.clone());
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/v1/runs", get(list_runs))
+        .route("/v1/runs/{run_id}", get(get_run))
+        .route("/v1/approvals", get(list_approvals))
+        .route("/v1/automation/settings", get(automation_settings))
+        .route("/v1/github/settings", get(github_settings))
+        .route("/v1/github/merge-settings", get(github_merge_settings))
+        .route("/v1/model-providers/openai", get(model_provider_settings))
+        .route("/v1/model-providers/openclaw", get(openclaw_a2a_settings))
+        .route(
+            "/v1/runs/{run_id}/review-evidence",
+            get(review_evidence::catalog),
+        )
+        .route(
+            "/v1/runs/{run_id}/review-evidence/{name}",
+            get(review_evidence::download),
+        )
+        .route(
+            "/v1/runs/{run_id}/review-evidence/{number}/{head}/{name}",
+            get(review_evidence::download_exact),
+        )
+        .route("/v1/{*unmatched}", any(api_not_found))
+        .nest_service("/assets", ServeDir::new(state.ui_directory.join("assets")))
+        .fallback_service(ServeFile::new(index))
+        .with_state(state.clone())
+        .merge(discord);
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    let (socket, decisions) =
+        certificate_review::deployment_socket(state.repository, run, candidate_root, evidence)?;
+    tokio::try_join!(axum::serve(listener, app), axum::serve(socket, decisions))?;
+    Ok(())
 }
 
 pub async fn serve(state: ApiState, address: SocketAddr) -> anyhow::Result<()> {
@@ -646,6 +771,19 @@ async fn get_run(
 
 async fn run_details(state: &ApiState, run_id: RunId) -> Result<Json<Value>, ApiError> {
     let run = state.repository.load_run(run_id).await?;
+    let blueprint = state
+        .repository
+        .load_blueprint_version(run.blueprint_version_id)
+        .await?;
+    let protected = certificate_review_required(&blueprint.definition);
+    let publisher = blueprint.definition["workflow"]["spec"]["nodes"]
+        .as_array()
+        .and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|node| node["machine"] == "github.pull-request")
+        })
+        .and_then(|node| node["id"].as_str());
     let events = state.repository.load_events(run_id).await?;
     let nodes = state.repository.load_node_executions(run_id).await?;
 
@@ -654,17 +792,17 @@ async fn run_details(state: &ApiState, run_id: RunId) -> Result<Json<Value>, Api
         "blueprint_version_id": run.blueprint_version_id,
         "status": run.status,
         "revision": run.revision,
-        "input": run.input,
+        "input": if protected { Value::Null } else { run.input },
         "events": events.into_iter().map(|event| json!({
             "sequence": event.sequence,
             "kind": event.kind,
-            "payload": event.payload,
+            "payload": if protected && event.kind != "approval.requested" { Value::Null } else { event.payload },
         })).collect::<Vec<_>>(),
         "nodes": nodes.into_iter().map(|node| json!({
             "id": node.node_id,
             "status": node.status.as_str(),
             "attempt": node.attempt,
-            "output": node.output,
+            "output": if !protected || publisher == Some(&node.node_id) { node.output } else { None },
         })).collect::<Vec<_>>(),
     })))
 }
@@ -808,12 +946,26 @@ struct ApprovalRequest {
     decided_by: String,
 }
 
+fn certificate_review_required(definition: &Value) -> bool {
+    definition["workflow"]["metadata"]["annotations"]
+        .get("autofactum.dev/docker-review-test")
+        .is_some()
+}
+
 async fn decide_approval(
     State(state): State<ApiState>,
     Path((run_id, node_id)): Path<(String, String)>,
     Json(request): Json<ApprovalRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let run_id = parse_run_id(&run_id)?;
+    let run = state.repository.load_run(run_id).await?;
+    let blueprint = state
+        .repository
+        .load_blueprint_version(run.blueprint_version_id)
+        .await?;
+    if certificate_review_required(&blueprint.definition) {
+        return Err(StoreError::ApprovalMismatch.into());
+    }
     let digest = parse_digest(&request.action_sha256)?;
 
     match request.decision {
@@ -995,6 +1147,90 @@ mod tests {
     async fn response_json(response: axum::response::Response) -> Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn ordinary_run_view_and_decisions_cannot_bypass_private_review(pool: PgPool) {
+        let repo = PgRunRepository::new(pool.clone());
+        let blueprint = autofactum_domain::BlueprintVersionId::new();
+        let run = autofactum_domain::RunId::new();
+        let id = run.into_uuid();
+        repo.insert_blueprint_version(&autofactum_storage::NewBlueprintVersion {
+            id: blueprint,
+            name: "protected-review".into(),
+            version: "test".into(),
+            definition: json!({"workflow": {
+                "metadata":{"annotations":{"autofactum.dev/docker-review-test":"v1"}},
+                "spec":{"nodes":[{"id":"pr","machine":"github.pull-request"}]}
+            }}),
+            content_sha256: [1; 32],
+        })
+        .await
+        .unwrap();
+        repo.create_run(&autofactum_storage::NewRun {
+            id: run,
+            blueprint_version_id: blueprint,
+            input: json!({"hidden":"PRIVATE-CANDIDATE"}),
+            input_sha256: [2; 32],
+        })
+        .await
+        .unwrap();
+        sqlx::query("UPDATE workflow_runs SET status='running' WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO node_executions (run_id,node_id,status,output)
+             VALUES ($1,'implement','succeeded',$2), ($1,'pr','pending',NULL)",
+        )
+        .bind(id)
+        .bind(json!({"diff":"PRIVATE-CANDIDATE"}))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let digest = [3; 32];
+        repo.request_node_approval(run, "pr", "manual", &digest)
+            .await
+            .unwrap();
+        let app = router(ApiState::new(pool));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/v1/runs/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let run_info = response_json(response).await;
+        assert_eq!(run_info["status"], "awaiting_approval");
+        assert!(!run_info.to_string().contains("PRIVATE-CANDIDATE"));
+        for decision in ["approve", "reject"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/v1/runs/{id}/approvals/pr"))
+                        .header("content-type", "application/json")
+                        .header("x-canary-principal", "canary-reviewer")
+                        .body(Body::from(
+                            json!({"decision":decision,
+                        "action_sha256":super::hex_digest(&digest),"decided_by":"spoof"})
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+        assert!(
+            repo.pending_manual_request_id(run, "pr", &digest)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]

@@ -17,6 +17,23 @@ use human_approval_worker::{HumanApprovalTickOutcome, HumanApprovalWorker};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args_os();
+    args.next();
+    if let Some(mode) = args.next() {
+        #[cfg(unix)]
+        if mode == "--reconcile-isolated-docker"
+            || mode == "--reconcile-docker-review"
+            || mode == "--describe-docker-review"
+        {
+            return reconcile_isolated_docker(
+                args.collect(),
+                mode != "--reconcile-isolated-docker",
+                mode == "--describe-docker-review",
+            )
+            .await;
+        }
+        anyhow::bail!("unsupported worker arguments");
+    }
     let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL must be configured")?;
     let pool = autofactum_storage::connect_and_migrate(&database_url)
         .await
@@ -35,6 +52,42 @@ async fn main() -> anyhow::Result<()> {
         factory_floor_base_url,
         script_runner_url,
     )?;
+    #[cfg(all(unix, feature = "docker-review-rehearsal"))]
+    let harness = {
+        relay_fixture("a2a", std::env::var("REHEARSAL_A2A_PORT")?.parse()?).await?;
+        let github_port = relay_fixture("github", 0).await?;
+        harness.with_docker_review_rehearsal(&state_directory, github_port)?
+    };
+    #[cfg(unix)]
+    let harness = match std::env::var_os("AUTOFACUM_CANDIDATE_RUNNER_URL") {
+        Some(url) => harness.with_candidate_runner(
+            url.to_str().context("invalid candidate runner URL")?,
+            &std::env::var_os("AUTOFACUM_CANDIDATE_RUNNER_TOKEN_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_directory.join("secrets/candidate-runner-token")),
+        )?,
+        None => harness,
+    };
+    #[cfg(unix)]
+    let harness = match std::env::var_os("AUTOFACUM_CANDIDATE_ROOT") {
+        Some(root) => harness.with_candidate_provision(&PathBuf::from(root))?,
+        None => harness,
+    };
+    #[cfg(unix)]
+    let harness = match std::env::var_os("AUTOFACUM_CANDIDATE_EVIDENCE_ROOT") {
+        Some(root) => harness.with_candidate_evidence(
+            &PathBuf::from(root),
+            PathBuf::from(
+                std::env::var_os("AUTOFACUM_EVIDENCE_TESSERACT")
+                    .context("missing evidence OCR executable")?,
+            ),
+            PathBuf::from(
+                std::env::var_os("AUTOFACUM_EVIDENCE_TESSDATA")
+                    .context("missing evidence OCR data path")?,
+            ),
+        )?,
+        None => harness,
+    };
     let discord_api = HttpDiscordApi::new()?;
     let secret_directory = state_directory.join("secrets");
     let human_approval = HumanApprovalWorker::new(
@@ -123,4 +176,146 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
+}
+
+#[cfg(unix)]
+async fn reconcile_isolated_docker(
+    args: Vec<std::ffi::OsString>,
+    review: bool,
+    describe: bool,
+) -> anyhow::Result<()> {
+    use autofactum_worker::offline_docker::{OfflineDockerProfile, OfflineDockerState};
+
+    let (machine, args) = match args.as_slice() {
+        [flag, rest @ ..] if flag == "--status-v1" => (true, rest),
+        rest => (false, rest),
+    };
+    let [run, slot, grant, profile] = args else {
+        anyhow::bail!(
+            "usage: autofactum-worker --reconcile-isolated-docker [--status-v1] RUN_UUID ABSOLUTE_SLOT GRANT_UUID build|browser|browser-evidence"
+        );
+    };
+    let parse_id = |value: &std::ffi::OsStr| {
+        value
+            .to_str()
+            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+            .filter(|id| !id.is_nil())
+            .context("expected a non-nil UUID")
+    };
+    let run_id = autofactum_domain::RunId::from_uuid(parse_id(run)?);
+    let grant_id = parse_id(grant)?;
+    let profile = match profile.to_str() {
+        Some("build") => OfflineDockerProfile::Build,
+        Some("browser") => OfflineDockerProfile::Browser,
+        Some("browser-evidence") => OfflineDockerProfile::BrowserEvidence,
+        _ => anyhow::bail!("expected explicit build, browser or browser-evidence profile"),
+    };
+    anyhow::ensure!(
+        !review || profile == OfflineDockerProfile::BrowserEvidence,
+        "Docker review requires browser-evidence"
+    );
+    let slot = PathBuf::from(slot);
+    let root = PathBuf::from(
+        std::env::var_os("AUTOFACUM_CANDIDATE_ROOT")
+            .context("AUTOFACUM_CANDIDATE_ROOT must be configured for offline reconciliation")?,
+    );
+    anyhow::ensure!(
+        root.is_absolute() && slot.is_absolute(),
+        "expected absolute private paths"
+    );
+    let evidence = if profile == OfflineDockerProfile::BrowserEvidence {
+        let path = |key| {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .with_context(|| format!("missing {key}"))
+        };
+        Some(autofactum_worker::OfflineDockerEvidenceConfig {
+            root: path("AUTOFACUM_CANDIDATE_EVIDENCE_ROOT")?,
+            tesseract: path("AUTOFACUM_EVIDENCE_TESSERACT")?,
+            tessdata: path("AUTOFACUM_EVIDENCE_TESSDATA")?,
+        })
+    } else {
+        None
+    };
+    let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL must be configured")?;
+    // Only the already-provisioned database; do not start the standard worker
+    // or acquire GitHub, Discord, script-runner or Docker clients.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .context("offline worker database connection failed")?;
+    let repository = autofactum_storage::PgRunRepository::new(pool);
+    if describe {
+        let grant = autofactum_worker::describe_docker_review_run(
+            repository,
+            &root,
+            run_id,
+            &slot,
+            grant_id,
+            evidence.context("missing Docker review evidence configuration")?,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", error.safe_message()))?;
+        println!("{}", serde_json::to_string(&grant)?);
+        return Ok(());
+    }
+    let outcome = if review {
+        autofactum_worker::reconcile_docker_review_run(
+            repository,
+            &root,
+            run_id,
+            &slot,
+            grant_id,
+            evidence.context("missing Docker review evidence configuration")?,
+        )
+        .await
+    } else {
+        autofactum_worker::reconcile_isolated_docker_run(
+            repository, &root, run_id, &slot, grant_id, profile, evidence,
+        )
+        .await
+    }
+    .map_err(|error| anyhow::anyhow!("{}", error.safe_message()))?;
+    if machine {
+        match outcome.state {
+            OfflineDockerState::AwaitingOperator => {
+                println!("isolated-docker-v1 awaiting {}", outcome.staging_key);
+            }
+            OfflineDockerState::Claimed => println!("isolated-docker-v1 claimed"),
+            OfflineDockerState::Passed => println!("isolated-docker-v1 passed"),
+            OfflineDockerState::Failed => anyhow::bail!("isolated Docker test failed"),
+        }
+        return Ok(());
+    }
+    match outcome.state {
+        OfflineDockerState::AwaitingOperator => println!("awaiting operator"),
+        OfflineDockerState::Claimed => println!("operator claim pending or interrupted"),
+        OfflineDockerState::Passed if review => println!("same-Run Docker review test passed"),
+        OfflineDockerState::Passed => println!("isolated test node passed (offline only)"),
+        OfflineDockerState::Failed => anyhow::bail!("isolated Docker test failed"),
+    }
+    Ok(())
+}
+
+// Only the rehearsal binary listens, only on container loopback, and
+// forwards to fixed fixture sockets. No host TCP route or generic proxy.
+#[cfg(all(unix, feature = "docker-review-rehearsal"))]
+async fn relay_fixture(name: &'static str, port: u16) -> anyhow::Result<u16> {
+    use tokio::net::{TcpListener, UnixStream};
+    let path = format!("/rehearsal-peers/{name}.sock");
+    anyhow::ensure!(std::fs::exists(&path)?, "missing rehearsal peer {name}");
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let path = path.clone();
+            tokio::spawn(async move {
+                if let Ok(mut peer) = UnixStream::connect(path).await {
+                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut peer).await;
+                }
+            });
+        }
+    });
+    Ok(port)
 }
