@@ -21,7 +21,8 @@ const titles: Record<string, {eyebrow: string; title: string; description: strin
   '/automation': {
     eyebrow: 'Factory Floor',
     title: 'Automation',
-    description: 'Pin the issue-to-PR workflow and its trusted Discord approval destination.'
+    description:
+      'Choose the target repository, pin the workflow, and select a Discord channel for approvals.'
   },
   '/integrations': {
     eyebrow: 'Factory Floor',
