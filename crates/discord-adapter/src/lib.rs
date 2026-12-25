@@ -867,27 +867,34 @@ fn write_secret_atomically(path: &Path, value: &[u8]) -> Result<(), DiscordError
     let parent = path.parent().ok_or(DiscordError::SecretStorage)?;
     std::fs::create_dir_all(parent).map_err(|_| DiscordError::SecretStorage)?;
     let temporary = path.with_extension("tmp");
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|_| DiscordError::SecretStorage)?;
-    file.write_all(value)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| DiscordError::SecretStorage)?;
-    std::fs::rename(&temporary, path).map_err(|_| DiscordError::SecretStorage)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temporary)
             .map_err(|_| DiscordError::SecretStorage)?;
+        file.write_all(value)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| DiscordError::SecretStorage)?;
+        std::fs::rename(&temporary, path).map_err(|_| DiscordError::SecretStorage)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| DiscordError::SecretStorage)?;
+        }
+        sync_parent(path)
+    })();
+    if result.is_err() && temporary.is_file() {
+        std::fs::remove_file(&temporary).map_err(|_| DiscordError::SecretStorage)?;
+        sync_parent(path)?;
     }
-    sync_parent(path)
+    result
 }
 
 fn sync_parent(path: &Path) -> Result<(), DiscordError> {
@@ -1196,6 +1203,174 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(secret_path).unwrap(),
             "valid-after-lock"
+        );
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn cancelled_lock_holder_closes_the_locked_session(pool: PgPool) {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiscordConnectionService::new(
+            pool.clone(),
+            MockControl {
+                destinations: Arc::new(Mutex::new(Vec::new())),
+            },
+            directory.path().join("secrets"),
+        );
+        let factory_id: uuid::Uuid = sqlx::query_scalar("SELECT autofactum_default_factory_id()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let (locked, observed) = tokio::sync::oneshot::channel();
+        let holder = tokio::spawn(async move {
+            let _database = service
+                .lock_connection(factory_id, "cancelled")
+                .await
+                .unwrap();
+            locked.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        observed.await.unwrap();
+        holder.abort();
+        assert!(holder.await.unwrap_err().is_cancelled());
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let mut verifier = pool.acquire().await.unwrap();
+                let acquired: bool = sqlx::query_scalar(
+                    "SELECT pg_try_advisory_lock(hashtextextended($1::text || ':' || $2, 0))",
+                )
+                .bind(factory_id)
+                .bind("cancelled")
+                .fetch_one(&mut *verifier)
+                .await
+                .unwrap();
+                if acquired {
+                    sqlx::query(
+                        "SELECT pg_advisory_unlock(hashtextextended($1::text || ':' || $2, 0))",
+                    )
+                    .bind(factory_id)
+                    .bind("cancelled")
+                    .execute(&mut *verifier)
+                    .await
+                    .unwrap();
+                    break;
+                }
+                drop(verifier);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn staging_failure_removes_temporary_secret_and_retry_succeeds(pool: PgPool) {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiscordConnectionService::new(
+            pool,
+            MockControl {
+                destinations: Arc::new(Mutex::new(Vec::new())),
+            },
+            directory.path().join("secrets"),
+        );
+        service
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: "valid-before-stage-failure".into(),
+                    destinations: vec![destination(None)],
+                },
+            )
+            .await
+            .unwrap();
+        let canonical = service.secret_path("production");
+        let staged = service.staged_secret_path("production");
+        let temporary = staged.with_extension("tmp");
+        std::fs::create_dir(&staged).unwrap();
+
+        assert!(matches!(
+            service
+                .configure(
+                    "production",
+                    ConfigureDiscordConnection {
+                        bot_token: "valid-stage-failure".into(),
+                        destinations: vec![destination(Some("333"))],
+                    },
+                )
+                .await,
+            Err(DiscordError::SecretStorage)
+        ));
+        assert!(!temporary.exists());
+        assert_eq!(
+            std::fs::read_to_string(&canonical).unwrap(),
+            "valid-before-stage-failure"
+        );
+
+        std::fs::remove_dir(&staged).unwrap();
+        service
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: "valid-stage-retry".into(),
+                    destinations: vec![destination(Some("333"))],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(canonical).unwrap(),
+            "valid-stage-retry"
+        );
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn promotion_failure_keeps_committed_stage_for_recovery(pool: PgPool) {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiscordConnectionService::new(
+            pool,
+            MockControl {
+                destinations: Arc::new(Mutex::new(Vec::new())),
+            },
+            directory.path().join("secrets"),
+        );
+        service
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: "valid-before-promotion-failure".into(),
+                    destinations: vec![destination(None)],
+                },
+            )
+            .await
+            .unwrap();
+        let canonical = service.secret_path("production");
+        let staged = service.staged_secret_path("production");
+        std::fs::remove_file(&canonical).unwrap();
+        std::fs::create_dir(&canonical).unwrap();
+
+        assert!(matches!(
+            service
+                .configure(
+                    "production",
+                    ConfigureDiscordConnection {
+                        bot_token: "valid-committed-stage".into(),
+                        destinations: vec![destination(Some("333"))],
+                    },
+                )
+                .await,
+            Err(DiscordError::SecretStorage)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&staged).unwrap(),
+            "valid-committed-stage"
+        );
+
+        std::fs::remove_dir(&canonical).unwrap();
+        service.reconcile_disconnected_secrets().await.unwrap();
+        assert!(!staged.exists());
+        assert_eq!(
+            std::fs::read_to_string(canonical).unwrap(),
+            "valid-committed-stage"
         );
     }
 
