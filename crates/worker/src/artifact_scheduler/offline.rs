@@ -334,9 +334,16 @@ pub(super) async fn recover_docker_review(
     ),
     HarnessError,
 > {
-    let outcome =
-        reconcile_review(repository, provision, bundle, grant, binding, true, required_status)
-            .await?;
+    let outcome = reconcile_review(
+        repository,
+        provision,
+        bundle,
+        grant,
+        binding,
+        true,
+        required_status,
+    )
+    .await?;
     let (candidate, test) = outcome
         .tested_candidate
         .ok_or(HarnessError::ArtifactIntakeDenied)?;
