@@ -578,6 +578,88 @@ ALTER TABLE run_events
 ALTER TABLE workflow_runs
     ADD CONSTRAINT af_path_24 FOREIGN KEY (factory_id, blueprint_version_id)
         REFERENCES blueprint_versions(factory_id, id) ON DELETE RESTRICT;
+-- Uniqueness that identifies operational records is scoped to a Factory.
+ALTER TABLE approval_attestations
+    DROP CONSTRAINT approval_attestations_source_adapter_provider_interaction_i_key,
+    ADD CONSTRAINT approval_attestations_source_adapter_provider_interaction_i_key
+        UNIQUE (factory_id, source_adapter, provider_interaction_id);
+ALTER TABLE approval_requests
+    DROP CONSTRAINT approval_requests_run_node_unique,
+    ADD CONSTRAINT approval_requests_run_node_unique UNIQUE (factory_id, run_id, node_id);
+ALTER TABLE blueprint_versions
+    DROP CONSTRAINT blueprint_versions_content_sha256_key,
+    DROP CONSTRAINT blueprint_versions_name_version_key,
+    ADD CONSTRAINT blueprint_versions_content_sha256_key UNIQUE (factory_id, content_sha256),
+    ADD CONSTRAINT blueprint_versions_name_version_key UNIQUE (factory_id, name, version);
+ALTER TABLE discord_reaction_watches
+    DROP CONSTRAINT discord_reaction_watches_connection_id_guild_id_channel_id__key,
+    DROP CONSTRAINT discord_reaction_watches_connection_id_provider_message_id_key,
+    ADD CONSTRAINT discord_reaction_watches_connection_id_guild_id_channel_id__key
+        UNIQUE (factory_id, connection_id, guild_id, channel_id, thread_id, provider_message_id),
+    ADD CONSTRAINT discord_reaction_watches_connection_id_provider_message_id_key
+        UNIQUE (factory_id, connection_id, provider_message_id);
+ALTER TABLE external_work_items
+    DROP CONSTRAINT external_work_items_provider_repository_external_id_key,
+    ADD CONSTRAINT external_work_items_provider_repository_external_id_key
+        UNIQUE (factory_id, provider, repository, external_id);
+ALTER TABLE github_merge_executions
+    DROP CONSTRAINT github_merge_executions_idempotency_key_key,
+    DROP CONSTRAINT github_merge_executions_run_id_node_id_key,
+    ADD CONSTRAINT github_merge_executions_idempotency_key_key
+        UNIQUE (factory_id, idempotency_key),
+    ADD CONSTRAINT github_merge_executions_run_id_node_id_key
+        UNIQUE (factory_id, run_id, node_id);
+ALTER TABLE production_line_versions
+    DROP CONSTRAINT production_line_versions_line_id_draft_revision_key,
+    ADD CONSTRAINT production_line_versions_line_id_draft_revision_key
+        UNIQUE (factory_id, line_id, draft_revision);
+ALTER TABLE provider_deliveries
+    DROP CONSTRAINT provider_deliveries_provider_connection_id_provider_message_key,
+    DROP CONSTRAINT provider_deliveries_provider_idempotency_key_key,
+    ADD CONSTRAINT provider_deliveries_provider_connection_id_provider_message_key
+        UNIQUE (factory_id, provider, connection_id, provider_message_id),
+    ADD CONSTRAINT provider_deliveries_provider_idempotency_key_key
+        UNIQUE (factory_id, provider, idempotency_key);
+ALTER TABLE provider_identity_links
+    DROP CONSTRAINT provider_identity_links_provider_human_identity_id_key,
+    ADD CONSTRAINT provider_identity_links_provider_human_identity_id_key
+        UNIQUE (factory_id, provider, human_identity_id);
+ALTER TABLE provider_interactions
+    DROP CONSTRAINT provider_interactions_provider_connection_id_provider_inter_key,
+    ADD CONSTRAINT provider_interactions_provider_connection_id_provider_inter_key
+        UNIQUE (factory_id, provider, connection_id, provider_interaction_id);
+ALTER TABLE provider_operations
+    DROP CONSTRAINT provider_operations_provider_idempotency_key_key,
+    ADD CONSTRAINT provider_operations_provider_idempotency_key_key
+        UNIQUE (factory_id, provider, idempotency_key);
+
+DROP INDEX approval_attestations_gate_once;
+CREATE UNIQUE INDEX approval_attestations_gate_once
+    ON approval_attestations (factory_id, run_id, node_id);
+DROP INDEX discord_reaction_watches_gate_once;
+CREATE UNIQUE INDEX discord_reaction_watches_gate_once
+    ON discord_reaction_watches (factory_id, gate_run_id, gate_node_id)
+    WHERE gate_run_id IS NOT NULL;
+DROP INDEX github_merge_executions_provider_receipt_once;
+CREATE UNIQUE INDEX github_merge_executions_provider_receipt_once
+    ON github_merge_executions (factory_id, provider_receipt)
+    WHERE provider_receipt IS NOT NULL;
+DROP INDEX human_approval_gates_delivery_once;
+CREATE UNIQUE INDEX human_approval_gates_delivery_once
+    ON human_approval_gates (factory_id, delivery_id)
+    WHERE delivery_id IS NOT NULL;
+DROP INDEX human_approval_gates_watch_once;
+CREATE UNIQUE INDEX human_approval_gates_watch_once
+    ON human_approval_gates (factory_id, reaction_watch_id)
+    WHERE reaction_watch_id IS NOT NULL;
+DROP INDEX provider_interactions_discord_reaction_once;
+CREATE UNIQUE INDEX provider_interactions_discord_reaction_once
+    ON provider_interactions
+       (factory_id, connection_id, provider_message_id, emoji, provider_subject)
+    WHERE provider = 'discord'
+      AND provider_message_id IS NOT NULL
+      AND emoji IS NOT NULL;
+
 CREATE INDEX workflow_runs_factory_status_created_at_idx
     ON workflow_runs (factory_id, status, created_at);
 

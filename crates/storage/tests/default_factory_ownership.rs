@@ -1,3 +1,6 @@
+use autofactum_domain::{BlueprintVersionId, RunId};
+use autofactum_storage::{NewBlueprintVersion, NewRun, PgRunRepository, StoreError};
+use serde_json::json;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -323,5 +326,143 @@ async fn service_schema_verification_refuses_checksum_drift(pool: PgPool) {
     assert!(matches!(
         autofactum_storage::verify_schema(&pool).await,
         Err(autofactum_storage::SchemaVerificationError::MigrationMismatch { version: 22 })
+    ));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn operational_uniqueness_is_factory_scoped_for_disabled_fixtures(pool: PgPool) {
+    let default_factory: Uuid = sqlx::query_scalar("SELECT autofactum_default_factory_id()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let disabled_factory = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO factories(id, slug, display_name, is_default, enabled)
+         VALUES($1, 'disabled-uniqueness', 'Disabled Uniqueness', false, false)",
+    )
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (id, factory_id) in [
+        (Uuid::now_v7(), default_factory),
+        (Uuid::now_v7(), disabled_factory),
+    ] {
+        sqlx::query(
+            "INSERT INTO blueprint_versions
+                (id, name, version, definition, content_sha256, factory_id)
+             VALUES($1, 'shared-name', 'one', '{}'::jsonb, $2, $3)",
+        )
+        .bind(id)
+        .bind([21_u8; 32].as_slice())
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn enabled_default_factory_resolution_is_typed_and_fail_closed(pool: PgPool) {
+    let resolved = autofactum_storage::resolve_enabled_default_factory(&pool)
+        .await
+        .unwrap();
+    let stored: Uuid = sqlx::query_scalar("SELECT id FROM factories WHERE slug = 'default'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(resolved.into_uuid(), stored);
+
+    sqlx::query("UPDATE factories SET enabled = false WHERE id = $1")
+        .bind(stored)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let foreign_live = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO factories(id, slug, display_name, is_default, enabled)
+         VALUES($1, 'foreign-live', 'Foreign Live', false, true)",
+    )
+    .bind(foreign_live)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        autofactum_storage::resolve_enabled_default_factory(&pool).await,
+        Err(autofactum_storage::StoreError::FactoryScopeUnavailable)
+    ));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn default_bound_repository_hides_disabled_factory_roots(pool: PgPool) {
+    let repository = PgRunRepository::new(pool.clone());
+    let default_blueprint = NewBlueprintVersion {
+        id: BlueprintVersionId::new(),
+        name: "visible".into(),
+        version: "one".into(),
+        definition: json!({}),
+        content_sha256: [31_u8; 32],
+    };
+    repository
+        .insert_blueprint_version(&default_blueprint)
+        .await
+        .unwrap();
+    let default_run = NewRun {
+        id: RunId::new(),
+        blueprint_version_id: default_blueprint.id,
+        input: json!({}),
+        input_sha256: [32_u8; 32],
+    };
+    repository.create_run(&default_run).await.unwrap();
+
+    let disabled_factory = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO factories(id, slug, display_name, is_default, enabled)
+         VALUES($1, 'disabled-hidden', 'Disabled Hidden', false, false)",
+    )
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let hidden_blueprint = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO blueprint_versions
+            (id, name, version, definition, content_sha256, factory_id)
+         VALUES($1, 'hidden', 'one', '{}'::jsonb, $2, $3)",
+    )
+    .bind(hidden_blueprint)
+    .bind([33_u8; 32].as_slice())
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let hidden_run = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO workflow_runs
+            (id, blueprint_version_id, status, input, input_sha256, revision, factory_id)
+         VALUES($1, $2, 'pending', '{}'::jsonb, $3, 1, $4)",
+    )
+    .bind(hidden_run)
+    .bind(hidden_blueprint)
+    .bind([34_u8; 32].as_slice())
+    .bind(disabled_factory)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let active = repository.list_active_runs(100).await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, default_run.id);
+    assert!(matches!(
+        repository.load_run(RunId::from_uuid(hidden_run)).await,
+        Err(StoreError::RunNotFound(_))
+    ));
+    assert!(matches!(
+        repository
+            .load_blueprint_version(BlueprintVersionId::from_uuid(hidden_blueprint))
+            .await,
+        Err(StoreError::Database(sqlx::Error::RowNotFound))
     ));
 }

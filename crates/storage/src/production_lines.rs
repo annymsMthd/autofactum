@@ -27,6 +27,8 @@ pub struct ProductionLineVersionRecord {
 pub enum ProductionLineStoreError {
     #[error("database operation failed")]
     Database(#[from] sqlx::Error),
+    #[error("Factory scope resolution failed")]
+    FactoryScope(#[from] crate::StoreError),
     #[error("production line schema validation failed")]
     Schema(#[from] ProductionLineError),
     #[error("production line serialization failed")]
@@ -50,17 +52,20 @@ impl PgRunRepository {
         draft: &LineDraft,
     ) -> Result<ProductionLineRecord, ProductionLineStoreError> {
         let definition = validated_definition(draft)?;
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
-        sqlx::query("INSERT INTO production_lines (id) VALUES ($1)")
+        sqlx::query("INSERT INTO production_lines (id, factory_id) VALUES ($1, $2)")
             .bind(id)
+            .bind(factory_id.into_uuid())
             .execute(&mut *transaction)
             .await?;
         sqlx::query(
-            "INSERT INTO production_line_drafts (line_id, revision, definition)
-             VALUES ($1, 1, $2)",
+            "INSERT INTO production_line_drafts (line_id, revision, definition, factory_id)
+             VALUES ($1, 1, $2, $3)",
         )
         .bind(id)
         .bind(&definition)
+        .bind(factory_id.into_uuid())
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;
@@ -74,12 +79,16 @@ impl PgRunRepository {
     pub async fn list_production_lines(
         &self,
     ) -> Result<Vec<ProductionLineRecord>, ProductionLineStoreError> {
+        let factory_id = self.factory_id().await?;
         sqlx::query(
             "SELECT l.id, d.revision, d.definition
              FROM production_lines l
-             JOIN production_line_drafts d ON d.line_id = l.id
+             JOIN production_line_drafts d
+               ON d.factory_id = l.factory_id AND d.line_id = l.id
+             WHERE l.factory_id = $1
              ORDER BY l.created_at, l.id",
         )
+        .bind(factory_id.into_uuid())
         .fetch_all(&self.pool)
         .await?
         .into_iter()
@@ -91,12 +100,15 @@ impl PgRunRepository {
         &self,
         id: Uuid,
     ) -> Result<ProductionLineRecord, ProductionLineStoreError> {
+        let factory_id = self.factory_id().await?;
         let row = sqlx::query(
             "SELECT l.id, d.revision, d.definition
              FROM production_lines l
-             JOIN production_line_drafts d ON d.line_id = l.id
-             WHERE l.id = $1",
+             JOIN production_line_drafts d
+               ON d.factory_id = l.factory_id AND d.line_id = l.id
+             WHERE l.factory_id = $1 AND l.id = $2",
         )
+        .bind(factory_id.into_uuid())
         .bind(id)
         .fetch_optional(&self.pool)
         .await?
@@ -111,30 +123,38 @@ impl PgRunRepository {
         draft: &LineDraft,
     ) -> Result<ProductionLineRecord, ProductionLineStoreError> {
         let definition = validated_definition(draft)?;
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
-        let exists = sqlx::query("SELECT id FROM production_lines WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *transaction)
-            .await?;
+        let exists = sqlx::query(
+            "SELECT id FROM production_lines WHERE factory_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(factory_id.into_uuid())
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?;
         if exists.is_none() {
             return Err(ProductionLineStoreError::LineNotFound);
         }
         let row = sqlx::query(
             "UPDATE production_line_drafts
-             SET definition = $3, revision = revision + 1, updated_at = now()
-             WHERE line_id = $1 AND revision = $2
+             SET definition = $4, revision = revision + 1, updated_at = now()
+             WHERE factory_id = $1 AND line_id = $2 AND revision = $3
              RETURNING line_id AS id, revision, definition",
         )
+        .bind(factory_id.into_uuid())
         .bind(id)
         .bind(expected_revision)
         .bind(&definition)
         .fetch_optional(&mut *transaction)
         .await?
         .ok_or(ProductionLineStoreError::StaleRevision)?;
-        sqlx::query("UPDATE production_lines SET updated_at = now() WHERE id = $1")
-            .bind(id)
-            .execute(&mut *transaction)
-            .await?;
+        sqlx::query(
+            "UPDATE production_lines SET updated_at = now() WHERE factory_id = $1 AND id = $2",
+        )
+        .bind(factory_id.into_uuid())
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
         let record = decode_production_line(row)?;
         transaction.commit().await?;
         Ok(record)
@@ -148,27 +168,34 @@ impl PgRunRepository {
     ) -> Result<ProductionLineVersionRecord, ProductionLineStoreError> {
         let canonical_definition: Value = serde_json::from_slice(published.canonical_json())?;
         let content_sha256 = published.content_digest();
+        let factory_id = self.factory_id().await?;
         let mut transaction = self.pool.begin().await?;
-        let exists = sqlx::query("SELECT id FROM production_lines WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *transaction)
-            .await?;
+        let exists = sqlx::query(
+            "SELECT id FROM production_lines WHERE factory_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(factory_id.into_uuid())
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?;
         if exists.is_none() {
             return Err(ProductionLineStoreError::LineNotFound);
         }
-        let revision: i64 =
-            sqlx::query_scalar("SELECT revision FROM production_line_drafts WHERE line_id = $1")
-                .bind(id)
-                .fetch_one(&mut *transaction)
-                .await?;
+        let revision: i64 = sqlx::query_scalar(
+            "SELECT revision FROM production_line_drafts WHERE factory_id = $1 AND line_id = $2",
+        )
+        .bind(factory_id.into_uuid())
+        .bind(id)
+        .fetch_one(&mut *transaction)
+        .await?;
         if revision != expected_revision {
             return Err(ProductionLineStoreError::StaleRevision);
         }
         if let Some(row) = sqlx::query(
             "SELECT line_id, version, draft_revision, definition, content_sha256
              FROM production_line_versions
-             WHERE line_id = $1 AND draft_revision = $2",
+             WHERE factory_id = $1 AND line_id = $2 AND draft_revision = $3",
         )
+        .bind(factory_id.into_uuid())
         .bind(id)
         .bind(expected_revision)
         .fetch_optional(&mut *transaction)
@@ -184,11 +211,12 @@ impl PgRunRepository {
         }
         let row = sqlx::query(
             "INSERT INTO production_line_versions
-                (line_id, version, draft_revision, definition, content_sha256)
-             SELECT $1, COALESCE(MAX(version), 0) + 1, $2, $3, $4
-             FROM production_line_versions WHERE line_id = $1
+                (line_id, version, draft_revision, definition, content_sha256, factory_id)
+             SELECT $2, COALESCE(MAX(version), 0) + 1, $3, $4, $5, $1
+             FROM production_line_versions WHERE factory_id = $1 AND line_id = $2
              RETURNING line_id, version, draft_revision, definition, content_sha256",
         )
+        .bind(factory_id.into_uuid())
         .bind(id)
         .bind(expected_revision)
         .bind(&canonical_definition)
@@ -204,7 +232,9 @@ impl PgRunRepository {
         &self,
         id: Uuid,
     ) -> Result<Vec<ProductionLineVersionRecord>, ProductionLineStoreError> {
-        if sqlx::query("SELECT id FROM production_lines WHERE id = $1")
+        let factory_id = self.factory_id().await?;
+        if sqlx::query("SELECT id FROM production_lines WHERE factory_id = $1 AND id = $2")
+            .bind(factory_id.into_uuid())
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
@@ -214,8 +244,9 @@ impl PgRunRepository {
         }
         sqlx::query(
             "SELECT line_id, version, draft_revision, definition, content_sha256
-             FROM production_line_versions WHERE line_id = $1 ORDER BY version",
+             FROM production_line_versions WHERE factory_id = $1 AND line_id = $2 ORDER BY version",
         )
+        .bind(factory_id.into_uuid())
         .bind(id)
         .fetch_all(&self.pool)
         .await?
@@ -229,10 +260,12 @@ impl PgRunRepository {
         id: Uuid,
         version: i64,
     ) -> Result<ProductionLineVersionRecord, ProductionLineStoreError> {
+        let factory_id = self.factory_id().await?;
         let row = sqlx::query(
             "SELECT line_id, version, draft_revision, definition, content_sha256
-             FROM production_line_versions WHERE line_id = $1 AND version = $2",
+             FROM production_line_versions WHERE factory_id = $1 AND line_id = $2 AND version = $3",
         )
+        .bind(factory_id.into_uuid())
         .bind(id)
         .bind(version)
         .fetch_optional(&self.pool)
