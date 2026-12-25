@@ -25,8 +25,8 @@ pub(super) fn principal(headers: &HeaderMap) -> Option<&'static str> {
 #[cfg(feature = "docker-review-rehearsal")]
 pub(super) use deployment::socket as deployment_socket;
 
-#[cfg(feature = "docker-review-rehearsal")]
-mod deployment {
+#[cfg(any(feature = "docker-review-rehearsal", feature = "private-review"))]
+pub(crate) mod deployment {
     use std::{
         os::unix::fs::PermissionsExt,
         path::PathBuf,
@@ -52,11 +52,14 @@ mod deployment {
     const NODE: &str = "pr";
     const TTL: Duration = Duration::from_secs(300);
 
+    #[cfg(feature = "private-review")]
+    include!("private_listener.rs");
+
     struct Review {
         token: Uuid,
         request: Uuid,
         digest: [u8; 32],
-        actor: &'static str,
+        actor: String,
         expires: Instant,
     }
 
@@ -65,6 +68,8 @@ mod deployment {
         run: Uuid,
         root: PathBuf,
         evidence: OfflineDockerEvidenceConfig,
+        #[cfg(feature = "private-review")]
+        enrollment: Option<Enrollment>,
         // One reviewer principal and one Run. Restart invalidates unconsumed
         // inspections. This lock also bounds concurrent recovery/OCR work.
         review: Mutex<Option<Review>>,
@@ -78,6 +83,7 @@ mod deployment {
         inspection_id: Uuid,
     }
 
+    #[cfg(feature = "docker-review-rehearsal")]
     pub(crate) fn socket(
         repo: PgRunRepository,
         run: Uuid,
@@ -89,6 +95,8 @@ mod deployment {
             run,
             root,
             evidence,
+            #[cfg(feature = "private-review")]
+            enrollment: None,
             review: Mutex::new(None),
         });
         // The parent is a disposable 0700 directory. Both services run as
@@ -126,8 +134,15 @@ mod deployment {
             run: &str,
             uri: &Uri,
             suffix: &str,
-        ) -> Result<&'static str, StatusCode> {
-            let actor = principal(headers).ok_or(StatusCode::FORBIDDEN)?;
+        ) -> Result<String, StatusCode> {
+            #[cfg(feature = "private-review")]
+            let actor = if let Some(enrollment) = &self.enrollment {
+                enrollment.authorize(headers)?
+            } else {
+                principal(headers).ok_or(StatusCode::FORBIDDEN)?.to_owned()
+            };
+            #[cfg(not(feature = "private-review"))]
+            let actor = principal(headers).ok_or(StatusCode::FORBIDDEN)?.to_owned();
             if run != self.run.to_string()
                 || uri.path_and_query().map(|value| value.as_str())
                     != Some(&format!("/v1/runs/{run}/approvals/pr{suffix}"))
@@ -174,7 +189,8 @@ mod deployment {
         if method != axum::http::Method::GET {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
-        let actor = state.authenticate(&headers, &run, &uri, &format!("/review/{digest}"))?;
+        let suffix = format!("/review/{digest}");
+        let actor = state.authenticate(&headers, &run, &uri, &suffix)?;
         if digest.len() != 64
             || !digest
                 .bytes()
@@ -192,6 +208,7 @@ mod deployment {
         if state.pending(&digest).await? != request {
             return Err(StatusCode::CONFLICT);
         }
+        state.authenticate(&headers, &run, &uri, &suffix)?;
         let token = Uuid::new_v4();
         *latest = Some(Review {
             token,
@@ -231,6 +248,7 @@ mod deployment {
             return Err(StatusCode::CONFLICT);
         }
         state.verify(&digest, false).await?;
+        state.authenticate(&headers, &run, &uri, "")?;
         if expires <= Instant::now() {
             return Err(StatusCode::CONFLICT);
         }
@@ -241,7 +259,7 @@ mod deployment {
                 NODE,
                 &digest,
                 request,
-                actor,
+                &actor,
                 matches!(decision.decision, ApprovalDecision::Approve),
             )
             .await
@@ -266,6 +284,8 @@ mod deployment {
                 tesseract: "/unused".into(),
                 tessdata: "/unused".into(),
             },
+            #[cfg(feature = "private-review")]
+            enrollment: None,
             review: Mutex::new(None),
         });
         let route = format!("/v1/runs/{run}/approvals/pr");

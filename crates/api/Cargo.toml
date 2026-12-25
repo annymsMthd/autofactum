@@ -1,11 +1,13 @@
 [package]
 name = "autofactum-api"
+default-run = "autofactum-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [features]
+private-review = ["uuid/v4"]
 docker-review-rehearsal = ["uuid/v4"]
 canary-review-decisions = []
 
@@ -38,3 +40,8 @@ tempfile = "3"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[[bin]]
+name = "autofactum-private-review"
+path = "src/bin/private_review.rs"
+required-features = ["private-review"]

@@ -82,8 +82,7 @@ async fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         let state =
             if let Some(root) = std::env::var_os("AUTOFACUM_CANDIDATE_EVIDENCE_DOWNLOAD_ROOT") {
-                let state = state.with_candidate_evidence_downloads(std::path::Path::new(&root))?;
-                state
+                state.with_candidate_evidence_downloads(std::path::Path::new(&root))?
             } else {
                 state
             };

@@ -8,11 +8,15 @@ mod docker_review_rehearsal;
 #[cfg(all(
     unix,
     any(
+        feature = "private-review",
         feature = "canary-review-decisions",
         feature = "docker-review-rehearsal"
     )
 ))]
 mod certificate_review;
+
+#[cfg(all(unix, feature = "private-review"))]
+pub use certificate_review::deployment::serve_private;
 
 use std::{net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc};
 
