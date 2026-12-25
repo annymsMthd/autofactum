@@ -32,7 +32,7 @@ Choose **Disconnect** and confirm the prompt. Autofactum removes the protected t
 
 ## Failure recovery
 
-For `invalid`, inspect service-volume ownership and permissions, then rotate with a valid bot token. Do not copy tokens into logs, issue comments, SQL, workflow files, or support messages. Inaccessible destinations must be corrected in Discord or removed from the exact allowlist before retrying configuration.
+For `invalid`, inspect service-volume ownership and permissions, then rotate with a valid bot token. Disconnect commits database revocation before deleting the canonical secret while holding a Factory/connection advisory lock. API startup takes the same lock and removes only an unambiguous leftover from a committed disconnect; a credential row preserves the file, while missing or conflicting lifecycle metadata fails startup without deleting it. Do not manually remove an ambiguous file or bypass the startup refusal; reconcile the database and secret-volume copy first. Do not copy tokens into logs, issue comments, SQL, workflow files, or support messages. Inaccessible destinations must be corrected in Discord or removed from the exact allowlist before retrying configuration.
 
 A delivery retry reuses its stable run/node/attempt idempotency key. Delivery lineage records only the provider, connection, destination, request SHA-256, status, and Discord message ID.
 

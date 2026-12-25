@@ -131,10 +131,14 @@ for service in "${services[@]}"; do
     install -m 0755 "$CARGO_TARGET_DIR/debug/$binary" "$tls/build/$binary"
     strip "$tls/build/$binary"
 done
+install -m 0755 "$CARGO_TARGET_DIR/debug/autofactum-migrate" "$tls/build/autofactum-migrate"
+strip "$tls/build/autofactum-migrate"
 if [[ $mode != rehearse-decisions ]]; then
     install -m 0755 "${CANARY_GIT:-/usr/bin/git}" "$tls/build/git"
 fi
 compose build --pull=false "${services[@]}"
+compose up --no-build --pull never --wait --wait-timeout 90 -d postgres
+compose run --rm --no-deps --entrypoint /usr/local/bin/autofactum-migrate api --apply
 if ! compose up --no-build --pull never --wait --wait-timeout 90 -d; then
     compose logs --no-color --tail 10 state-init "${services[@]}" >&2 || true
     exit 1

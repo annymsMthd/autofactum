@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import selectors
+import shutil
 import ssl
 import subprocess
 import sys
@@ -22,12 +23,34 @@ reviewer = secrets.token_hex(32)
 wrong_repo = secrets.token_hex(32)
 expired = secrets.token_hex(32)
 ungranted = secrets.token_hex(32)
-tokens = (reviewer, wrong_repo, expired, ungranted)
+foreign_factory = secrets.token_hex(32)
+tokens = (reviewer, wrong_repo, expired, ungranted, foreign_factory)
 run_path = f"/v1/runs/{run}"
+foreign_run = str(uuid.UUID(int=uuid.UUID(run).int ^ 1))
 catalog = run_path + "/review-evidence"
 image = catalog + f"/80/{head}/review.png"
 legacy = catalog + "/review.png"
 changed_head = "f" * 40
+foreign_branch = (
+    f"autofactum/artifact-{uuid.UUID(foreign_run).hex}-"
+    f"{hashlib.sha256(b'pr').hexdigest()}"
+)
+foreign_pull = root / "pr" / "foreign-pull.json"
+foreign_pull.write_text(json.dumps({
+    "number": 81,
+    "state": "open",
+    "head": {
+        "sha": head,
+        "ref": foreign_branch,
+        "repo": {"full_name": "fixture/repo"},
+    },
+    "base": {
+        "sha": "c" * 40,
+        "ref": "main",
+        "repo": {"full_name": "fixture/repo"},
+    },
+}))
+foreign_pull.chmod(0o600)
 
 def request(path, token=None, context=tls):
     headers = {} if token is None else {"Authorization": f"Bearer {token}"}
@@ -55,8 +78,10 @@ def hashed(token):
 
 def grant(token, repository, lifetime):
     assert sql(f"""INSERT INTO candidate_evidence_read_grants
-        (token_sha256, run_id, repository, expires_at)
-        VALUES (decode('{hashed(token)}','hex'), '{run}', '{repository}', now() + interval '{lifetime}')
+        (token_sha256, run_id, repository, expires_at, factory_id)
+        SELECT decode('{hashed(token)}','hex'), id, '{repository}',
+               now() + interval '{lifetime}', factory_id
+        FROM workflow_runs WHERE id = '{run}'
         RETURNING 1;""") == "1"
 
 def check_private(path, token, expected):
@@ -93,6 +118,115 @@ assert run_payload["id"] == run and run_payload["status"] == "succeeded"
 for path in (catalog, image, legacy):
     check_private(path, None, 404)
     check_private(path, reviewer, 404)
+
+# Build an otherwise complete authorization chain in a disabled Factory. The
+# real HTTPS API is bound to the enabled default Factory and must not disclose
+# that the foreign Run or its evidence exists.
+source_action = sql(f"""SELECT encode(action_sha256, 'hex')
+    FROM candidate_evidence_publications
+    WHERE run_id = '{run}' AND factory_id = autofactum_default_factory_id();""")
+foreign_action = "46" * 32
+source_slot = root / "evidence" / "published" / source_action
+foreign_slot = root / "evidence" / "published" / foreign_action
+record = json.loads((source_slot / "receipt.json").read_bytes())
+record["action_sha256"] = [0x46] * 32
+record["test"]["candidate"]["identity"]["run_id"] = foreign_run
+record["pr"]["number"] = 81
+record_bytes = json.dumps(record, separators=(",", ":")).encode()
+foreign_record = hashlib.sha256(record_bytes).hexdigest()
+foreign_slot.mkdir(mode=0o700)
+for source in source_slot.iterdir():
+    if source.name != "receipt.json":
+        shutil.copyfile(source, foreign_slot / source.name)
+        (foreign_slot / source.name).chmod(0o600)
+(foreign_slot / "receipt.json").write_bytes(record_bytes)
+(foreign_slot / "receipt.json").chmod(0o600)
+
+foreign_blueprint = str(uuid.uuid4())
+assert sql(f"""
+WITH foreign_factory AS (
+    INSERT INTO factories(slug, display_name, is_default, enabled)
+    VALUES('disabled-https-{foreign_blueprint}', 'Disabled HTTPS Fixture', false, false)
+    RETURNING id
+), blueprint AS (
+    INSERT INTO blueprint_versions
+        (id, name, version, definition, content_sha256, factory_id)
+    SELECT '{foreign_blueprint}', 'disabled-https-{foreign_blueprint}', 'one',
+           '{{}}'::jsonb, decode('{'41' * 32}', 'hex'), id
+      FROM foreign_factory
+    RETURNING factory_id
+), foreign_workflow AS (
+    INSERT INTO workflow_runs
+        (id, blueprint_version_id, status, input, input_sha256, factory_id)
+    SELECT '{foreign_run}', '{foreign_blueprint}', source.status,
+           source.input, source.input_sha256, blueprint.factory_id
+      FROM workflow_runs source CROSS JOIN blueprint
+     WHERE source.id = '{run}'
+       AND source.factory_id = autofactum_default_factory_id()
+    RETURNING factory_id
+), node AS (
+    INSERT INTO node_executions
+        (run_id, node_id, status, attempt, output, factory_id)
+    SELECT '{foreign_run}', 'pr', 'succeeded', source.attempt,
+           '{{"number":81,"headSha":"{head}"}}'::jsonb,
+           foreign_workflow.factory_id
+      FROM node_executions source CROSS JOIN foreign_workflow
+     WHERE source.run_id = '{run}' AND source.node_id = 'pr'
+       AND source.factory_id = autofactum_default_factory_id()
+), approval AS (
+    INSERT INTO approval_requests
+        (id, run_id, node_id, policy, action_sha256, status, decided_at,
+         decided_by, expires_at, factory_id)
+    SELECT gen_random_uuid(), '{foreign_run}', 'pr', source.policy,
+           decode('{foreign_action}', 'hex'), source.status, source.decided_at,
+           source.decided_by, source.expires_at, foreign_workflow.factory_id
+      FROM approval_requests source CROSS JOIN foreign_workflow
+     WHERE source.run_id = '{run}' AND source.node_id = 'pr'
+       AND source.factory_id = autofactum_default_factory_id()
+), publication AS (
+    INSERT INTO candidate_evidence_publications
+        (run_id, node_id, repository, pull_request_number, head_sha,
+         action_sha256, record_sha256, factory_id)
+    SELECT '{foreign_run}', 'pr', source.repository,
+           81, source.head_sha, decode('{foreign_action}', 'hex'),
+           decode('{foreign_record}', 'hex'), foreign_workflow.factory_id
+      FROM candidate_evidence_publications source CROSS JOIN foreign_workflow
+     WHERE source.run_id = '{run}' AND source.node_id = 'pr'
+       AND source.factory_id = autofactum_default_factory_id()
+), grant_row AS (
+    INSERT INTO candidate_evidence_read_grants
+        (token_sha256, run_id, repository, expires_at, factory_id)
+    SELECT decode('{hashed(foreign_factory)}', 'hex'), '{foreign_run}',
+           source.repository, now() + interval '1 hour', foreign_workflow.factory_id
+      FROM candidate_evidence_publications source CROSS JOIN foreign_workflow
+     WHERE source.run_id = '{run}' AND source.node_id = 'pr'
+       AND source.factory_id = autofactum_default_factory_id()
+), settings AS (
+    INSERT INTO automation_settings
+        (singleton, target_repository, workflow_repository, workflow_path,
+         workflow_ref, factory_id)
+    SELECT source.singleton, source.target_repository, source.workflow_repository,
+           source.workflow_path, source.workflow_ref, foreign_workflow.factory_id
+      FROM automation_settings source CROSS JOIN foreign_workflow
+     WHERE source.factory_id = autofactum_default_factory_id()
+)
+INSERT INTO github_app_connections
+    (singleton, app_id, app_slug, installation_id, repositories,
+     pem_sha256, factory_id)
+SELECT source.singleton, source.app_id, source.app_slug, source.installation_id,
+       source.repositories, source.pem_sha256, foreign_workflow.factory_id
+  FROM github_app_connections source CROSS JOIN foreign_workflow
+ WHERE source.factory_id = autofactum_default_factory_id()
+RETURNING 1;
+""") == "1"
+foreign_catalog = f"/v1/runs/{foreign_run}/review-evidence"
+for path in (
+    foreign_catalog,
+    foreign_catalog + f"/81/{head}/review.png",
+    foreign_catalog + "/review.png",
+):
+    check_private(path, foreign_factory, 404)
+
 grant(reviewer, "fixture/repo", "5 minutes")
 grant(wrong_repo, "foreign/repo", "5 minutes")
 grant(expired, "fixture/repo", "-5 minutes")
@@ -174,9 +308,13 @@ try:
     browser_input(browser, "restored")
     browser_checkpoint(browser, "browser-restored-opened")
 
-    assert sql(f"""DELETE FROM candidate_evidence_read_grants
-        WHERE token_sha256 = decode('{hashed(reviewer)}','hex')
-        AND run_id = '{run}' AND repository = 'fixture/repo' RETURNING 1;""") == "1"
+    assert sql(f"""DELETE FROM candidate_evidence_read_grants grant_row
+        USING workflow_runs run_row
+        WHERE grant_row.factory_id = run_row.factory_id
+        AND grant_row.run_id = run_row.id
+        AND grant_row.token_sha256 = decode('{hashed(reviewer)}','hex')
+        AND run_row.id = '{run}' AND grant_row.repository = 'fixture/repo'
+        RETURNING 1;""") == "1"
     browser_input(browser, "revoked")
     for path in (catalog, image, legacy):
         check_private(path, reviewer, 404)

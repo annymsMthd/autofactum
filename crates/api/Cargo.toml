@@ -42,6 +42,10 @@ tempfile = "3"
 unsafe_code = "forbid"
 
 [[bin]]
+name = "autofactum-migrate"
+path = "src/bin/migrate.rs"
+
+[[bin]]
 name = "autofactum-private-review"
 path = "src/bin/private_review.rs"
 required-features = ["private-review"]

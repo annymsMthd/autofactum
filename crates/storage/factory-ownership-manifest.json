@@ -1,0 +1,46 @@
+{
+  "migrationMetadata": ["_sqlx_migrations"],
+  "pathConstraintCount": 34,
+  "tables": [
+    {"name":"factories","class":"installation-wide","owner":"installation"},
+    {"name":"human_identities","class":"installation-wide","owner":"installation"},
+
+    {"name":"automation_settings","class":"factory-root","owner":"factory_id"},
+    {"name":"blueprint_versions","class":"factory-root","owner":"factory_id"},
+    {"name":"discord_connection_lifecycle","class":"factory-root","owner":"factory_id"},
+    {"name":"discord_reaction_watches","class":"factory-root","owner":"factory_id"},
+    {"name":"github_app_connections","class":"factory-root","owner":"factory_id"},
+    {"name":"github_app_setup_states","class":"factory-root","owner":"factory_id"},
+    {"name":"github_merge_app_candidates","class":"factory-root","owner":"factory_id"},
+    {"name":"github_merge_app_connections","class":"factory-root","owner":"factory_id"},
+    {"name":"github_merge_app_setup_states","class":"factory-root","owner":"factory_id"},
+    {"name":"human_approval_ineligible_identities","class":"factory-root","owner":"factory_id"},
+    {"name":"model_provider_connections","class":"factory-root","owner":"factory_id"},
+    {"name":"production_lines","class":"factory-root","owner":"factory_id"},
+    {"name":"provider_identity_links","class":"factory-root","owner":"factory_id"},
+    {"name":"provider_identity_verifications","class":"factory-root","owner":"factory_id"},
+    {"name":"provider_interactions","class":"factory-root","owner":"factory_id"},
+    {"name":"workflow_runs","class":"factory-root","owner":"factory_id"},
+
+    {"name":"production_line_drafts","class":"line-descendant","owner":"production_lines"},
+    {"name":"production_line_versions","class":"line-descendant","owner":"production_lines"},
+
+    {"name":"discord_connection_destinations","class":"discord-descendant","owner":"discord_connection_lifecycle"},
+    {"name":"discord_connections","class":"discord-descendant","owner":"discord_connection_lifecycle"},
+
+    {"name":"approval_attestations","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"approval_requests","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"candidate_evidence_publications","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"candidate_evidence_read_grants","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"candidate_test_intakes","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"candidate_test_receipts","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"external_work_items","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"github_merge_executions","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"human_approval_gates","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"node_executions","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"provider_deliveries","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"provider_operations","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"pull_request_approval_gates","class":"run-descendant","owner":"workflow_runs"},
+    {"name":"run_events","class":"run-descendant","owner":"workflow_runs"}
+  ]
+}

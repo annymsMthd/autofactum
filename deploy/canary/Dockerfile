@@ -3,7 +3,7 @@ ARG API_RUNTIME
 ARG WORKER_RUNTIME
 FROM ${API_RUNTIME} AS api
 RUN mkdir -m 0700 /evidence && chown 10001:10001 /evidence
-COPY --chmod=0755 autofactum-api /usr/local/bin/
+COPY --chmod=0755 autofactum-api autofactum-migrate /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/autofactum-api"]
 
 FROM ${WORKER_RUNTIME} AS worker

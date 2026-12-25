@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use autofactum_storage::PgRunRepository;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -276,6 +277,7 @@ pub enum ReactionPollOutcome {
 #[derive(Clone)]
 pub struct DiscordReactionService<A> {
     pool: PgPool,
+    repository: PgRunRepository,
     api: A,
     connections: DiscordConnectionService<A>,
 }
@@ -285,11 +287,36 @@ where
     A: Clone + DiscordControlPort + DiscordReactionPort,
 {
     pub fn new(pool: PgPool, api: A, secret_directory: PathBuf) -> Self {
+        let repository = PgRunRepository::new(pool.clone());
+        Self::new_with_repository(pool, api, secret_directory, repository)
+    }
+
+    #[must_use]
+    pub fn new_with_repository(
+        pool: PgPool,
+        api: A,
+        secret_directory: PathBuf,
+        repository: PgRunRepository,
+    ) -> Self {
         Self {
             pool: pool.clone(),
-            connections: DiscordConnectionService::new(pool, api.clone(), secret_directory),
+            repository: repository.clone(),
+            connections: DiscordConnectionService::new_with_repository(
+                pool,
+                api.clone(),
+                secret_directory,
+                repository,
+            ),
             api,
         }
+    }
+
+    async fn factory_id(&self) -> Result<Uuid, TrustError> {
+        self.repository
+            .factory_id()
+            .await
+            .map(|id| id.into_uuid())
+            .map_err(|_| TrustError::FactoryScopeUnavailable)
     }
 
     pub async fn create_human(&self, display_name: &str) -> Result<Uuid, TrustError> {
@@ -322,13 +349,15 @@ where
     }
 
     pub async fn list_links(&self) -> Result<Vec<DiscordIdentityLink>, TrustError> {
+        let factory_id = self.factory_id().await?;
         let rows = sqlx::query(
             "SELECT human_identity_id, provider_subject, connection_id, guild_id,
                     lifecycle_state, verification_provenance,
                     verified_at::text AS verified_at, revoked_at::text AS revoked_at
-             FROM provider_identity_links WHERE provider = 'discord'
+             FROM provider_identity_links WHERE factory_id = $1 AND provider = 'discord'
              ORDER BY human_identity_id, provider_subject",
         )
+        .bind(factory_id)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
@@ -348,11 +377,13 @@ where
     }
 
     pub async fn list_watches(&self) -> Result<Vec<DiscordReactionWatch>, TrustError> {
+        let factory_id = self.factory_id().await?;
         let rows = sqlx::query(
             "SELECT id, connection_id, guild_id, channel_id, thread_id,
                     provider_message_id, status, last_outcome
-             FROM discord_reaction_watches ORDER BY created_at, id",
+             FROM discord_reaction_watches WHERE factory_id = $1 ORDER BY created_at, id",
         )
+        .bind(factory_id)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
@@ -381,13 +412,15 @@ where
         if !(1..=100).contains(&limit) {
             return Err(TrustError::InvalidInput);
         }
+        let factory_id = self.factory_id().await?;
         let rows = sqlx::query(
             "SELECT connection_id, provider_message_id, emoji, provider_subject,
                     trusted, outcome, human_identity_id
              FROM provider_interactions
-             WHERE provider = 'discord' AND kind = 'reaction'
-             ORDER BY received_at DESC, id DESC LIMIT $1",
+             WHERE factory_id = $1 AND provider = 'discord' AND kind = 'reaction'
+             ORDER BY received_at DESC, id DESC LIMIT $2",
         )
+        .bind(factory_id)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -438,10 +471,12 @@ where
     ) -> Result<(), TrustError> {
         snowflake(guild_id)?;
         snowflake(user_id)?;
+        let factory_id = self.factory_id().await?;
         let guild_allowed: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM discord_connection_destinations
-             WHERE connection_id = $1 AND guild_id = $2)",
+             WHERE factory_id = $1 AND connection_id = $2 AND guild_id = $3)",
         )
+        .bind(factory_id)
         .bind(connection_id)
         .bind(guild_id)
         .fetch_one(&self.pool)
@@ -458,8 +493,8 @@ where
         sqlx::query(
             "INSERT INTO provider_identity_verifications
              (id, provider, provider_subject, human_identity_id, connection_id,
-              guild_id, provenance, account_kind, outcome)
-             VALUES ($1, 'discord', $2, $3, $4, $5, $6, 'human', 'verified')",
+              guild_id, provenance, account_kind, outcome, factory_id)
+             VALUES ($1, 'discord', $2, $3, $4, $5, $6, 'human', 'verified', $7)",
         )
         .bind(Uuid::now_v7())
         .bind(&verified.user_id)
@@ -467,21 +502,22 @@ where
         .bind(connection_id)
         .bind(guild_id)
         .bind(verified.provenance)
+        .bind(factory_id)
         .execute(&mut *transaction)
         .await?;
         let updated = sqlx::query(
             "INSERT INTO provider_identity_links
              (provider, provider_subject, human_identity_id, connection_id, guild_id,
-              lifecycle_state, verification_provenance, verified_at, revoked_at)
-             VALUES ('discord', $1, $2, $3, $4, 'active', $5, now(), NULL)
-             ON CONFLICT (provider, provider_subject) DO UPDATE SET
+              lifecycle_state, verification_provenance, verified_at, revoked_at, factory_id)
+             VALUES ('discord', $1, $2, $3, $4, 'active', $5, now(), NULL, $6)
+             ON CONFLICT (factory_id, provider, provider_subject) DO UPDATE SET
                connection_id = EXCLUDED.connection_id,
                guild_id = EXCLUDED.guild_id,
                lifecycle_state = 'active',
                verification_provenance = EXCLUDED.verification_provenance,
                verified_at = now(), revoked_at = NULL, updated_at = now()
              WHERE provider_identity_links.human_identity_id = EXCLUDED.human_identity_id
-               AND ($6 = false OR provider_identity_links.lifecycle_state <> 'active')
+               AND ($7 = false OR provider_identity_links.lifecycle_state <> 'active')
              RETURNING provider_subject",
         )
         .bind(&verified.user_id)
@@ -489,6 +525,7 @@ where
         .bind(connection_id)
         .bind(guild_id)
         .bind(verified.provenance)
+        .bind(factory_id)
         .bind(require_unlinked)
         .fetch_optional(&mut *transaction)
         .await?;
@@ -500,12 +537,14 @@ where
     }
 
     pub async fn revoke(&self, human_identity_id: Uuid, user_id: &str) -> Result<(), TrustError> {
+        let factory_id = self.factory_id().await?;
         let changed = sqlx::query(
             "UPDATE provider_identity_links
              SET lifecycle_state = 'revoked', revoked_at = now(), updated_at = now()
-             WHERE provider = 'discord' AND provider_subject = $1
-               AND human_identity_id = $2 AND lifecycle_state = 'active'",
+             WHERE factory_id = $1 AND provider = 'discord' AND provider_subject = $2
+               AND human_identity_id = $3 AND lifecycle_state = 'active'",
         )
+        .bind(factory_id)
         .bind(user_id)
         .bind(human_identity_id)
         .execute(&self.pool)
@@ -539,11 +578,12 @@ where
             .seed_decision_reactions(&credential, target, message_id)
             .await?;
         let proposed_id = Uuid::now_v7();
+        let factory_id = self.factory_id().await?;
         let row = sqlx::query(
             "INSERT INTO discord_reaction_watches
-             (id, connection_id, guild_id, channel_id, thread_id, provider_message_id)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (connection_id, provider_message_id) DO UPDATE
+             (id, connection_id, guild_id, channel_id, thread_id, provider_message_id, factory_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (factory_id, connection_id, provider_message_id) DO UPDATE
              SET updated_at = discord_reaction_watches.updated_at
              RETURNING id, guild_id, channel_id, thread_id",
         )
@@ -553,6 +593,7 @@ where
         .bind(&destination.channel_id)
         .bind(destination.thread_id.as_deref().unwrap_or(""))
         .bind(message_id)
+        .bind(factory_id)
         .fetch_one(&self.pool)
         .await?;
         let persisted_guild: String = row.try_get("guild_id")?;
@@ -568,11 +609,19 @@ where
     }
 
     pub async fn poll_once(&self) -> Result<ReactionPollOutcome, TrustError> {
+        let factory_id = self.factory_id().await?;
         let row = sqlx::query(
-            "SELECT id, connection_id, guild_id, channel_id, thread_id, provider_message_id
-             FROM discord_reaction_watches WHERE status = 'active'
-             ORDER BY updated_at, id LIMIT 1",
+            "SELECT watch.id, watch.connection_id, watch.guild_id, watch.channel_id,
+                    watch.thread_id, watch.provider_message_id
+             FROM discord_reaction_watches watch
+             JOIN discord_connection_lifecycle lifecycle
+               ON (lifecycle.factory_id, lifecycle.connection_id) =
+                  (watch.factory_id, watch.connection_id)
+             WHERE watch.factory_id = $1 AND watch.status = 'active'
+               AND lifecycle.status = 'ready' AND lifecycle.quarantine_reason IS NULL
+             ORDER BY watch.updated_at, watch.id LIMIT 1",
         )
+        .bind(factory_id)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -592,7 +641,7 @@ where
             .destination_allowed(&connection_id, &destination)
             .await?
         {
-            self.set_watch_outcome(watch_id, "destination_not_allowed")
+            self.set_watch_outcome(factory_id, watch_id, "destination_not_allowed")
                 .await?;
             return Ok(ReactionPollOutcome::Advanced);
         }
@@ -607,7 +656,8 @@ where
             .await
             .is_err()
         {
-            self.set_watch_outcome(watch_id, "message_rejected").await?;
+            self.set_watch_outcome(factory_id, watch_id, "message_rejected")
+                .await?;
             return Ok(ReactionPollOutcome::Advanced);
         }
         let mut advanced = false;
@@ -618,11 +668,19 @@ where
                 .await?;
             for user in users {
                 advanced |= self
-                    .record_reaction(&connection_id, &destination, &message_id, emoji, user)
+                    .record_reaction(
+                        factory_id,
+                        &connection_id,
+                        &destination,
+                        &message_id,
+                        emoji,
+                        user,
+                    )
                     .await?;
             }
         }
-        self.set_watch_outcome(watch_id, "polled").await?;
+        self.set_watch_outcome(factory_id, watch_id, "polled")
+            .await?;
         Ok(if advanced {
             ReactionPollOutcome::Advanced
         } else {
@@ -632,6 +690,7 @@ where
 
     async fn record_reaction(
         &self,
+        factory_id: Uuid,
         connection_id: &str,
         destination: &MessageDestination,
         message_id: &str,
@@ -643,9 +702,10 @@ where
         } else {
             sqlx::query(
                 "SELECT human_identity_id FROM provider_identity_links
-                 WHERE provider = 'discord' AND provider_subject = $1
+                 WHERE factory_id = $1 AND provider = 'discord' AND provider_subject = $2
                    AND lifecycle_state = 'active'",
             )
+            .bind(factory_id)
             .bind(&user.user_id)
             .fetch_optional(&self.pool)
             .await?
@@ -661,9 +721,10 @@ where
         } else {
             let revoked: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM provider_identity_links
-                 WHERE provider = 'discord' AND provider_subject = $1
+                 WHERE factory_id = $1 AND provider = 'discord' AND provider_subject = $2
                    AND lifecycle_state = 'revoked')",
             )
+            .bind(factory_id)
             .bind(&user.user_id)
             .fetch_one(&self.pool)
             .await?;
@@ -675,10 +736,10 @@ where
             "INSERT INTO provider_interactions
              (id, provider, connection_id, provider_interaction_id,
               provider_message_id, guild_id, channel_id, thread_id,
-              provider_subject, kind, outcome, emoji, human_identity_id, trusted)
+              provider_subject, kind, outcome, emoji, human_identity_id, trusted, factory_id)
              VALUES ($1, 'discord', $2, $3, $4, $5, $6, $7, $8,
-                     'reaction', $9, $10, $11, $12)
-             ON CONFLICT (provider, connection_id, provider_interaction_id) DO NOTHING",
+                     'reaction', $9, $10, $11, $12, $13)
+             ON CONFLICT (factory_id, provider, connection_id, provider_interaction_id) DO NOTHING",
         )
         .bind(Uuid::now_v7())
         .bind(connection_id)
@@ -692,16 +753,24 @@ where
         .bind(emoji)
         .bind(human_identity_id)
         .bind(trusted)
+        .bind(factory_id)
         .execute(&self.pool)
         .await?;
         Ok(inserted.rows_affected() == 1)
     }
 
-    async fn set_watch_outcome(&self, id: Uuid, outcome: &str) -> Result<(), TrustError> {
+    async fn set_watch_outcome(
+        &self,
+        factory_id: Uuid,
+        id: Uuid,
+        outcome: &str,
+    ) -> Result<(), TrustError> {
         sqlx::query(
             "UPDATE discord_reaction_watches
-             SET last_outcome = $2, updated_at = now() WHERE id = $1",
+             SET last_outcome = $3, updated_at = now()
+             WHERE factory_id = $1 AND id = $2",
         )
+        .bind(factory_id)
         .bind(id)
         .bind(outcome)
         .execute(&self.pool)
@@ -746,6 +815,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[derive(Debug, Error)]
 pub enum TrustError {
+    #[error("the enabled default Factory scope is absent or invalid")]
+    FactoryScopeUnavailable,
     #[error("Discord trust input is invalid")]
     InvalidInput,
     #[error("Discord identity conflicts with an existing link")]
@@ -984,6 +1055,13 @@ mod tests {
         )
         .bind(first)
         .bind(second)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO discord_connection_lifecycle(connection_id, status)
+             VALUES ('production', 'ready')",
+        )
         .execute(&pool)
         .await
         .unwrap();

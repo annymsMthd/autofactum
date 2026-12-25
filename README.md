@@ -33,10 +33,10 @@ See [VISION.md](VISION.md), [ARCHITECTURE.md](ARCHITECTURE.md),
 
 ## Database migrations
 
-The API embeds SQLx migrations from crates/storage/migrations. On every startup
-it connects to PostgreSQL, takes SQLx's migration lock, applies pending
-migrations in order, and only then binds the HTTP listener. A failed migration
-fails the deployment instead of serving against a partially upgraded schema.
+The API and worker verify the SQLx migration set on startup and refuse to
+serve against an unmigrated or incompatible schema. They do not apply
+migrations. Follow the [self-hosted deployment guide](docs/DEPLOYMENT.md) to
+review the migration plan and run the dedicated migrator explicitly.
 
 Migrations used during rolling deployments must remain compatible with both the
 old and new application versions. Destructive follow-up changes use a later

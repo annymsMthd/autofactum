@@ -79,17 +79,34 @@ impl EvidenceAccess for AuthorizedRun {
     }
 }
 
-async fn authorized_run(pool: &PgPool, run: RunId, token: &[u8; 32]) -> Option<AuthorizedRun> {
+async fn authorized_run(
+    pool: &PgPool,
+    factory_id: Uuid,
+    run: RunId,
+    token: &[u8; 32],
+) -> Option<AuthorizedRun> {
     let row = sqlx::query(
         "SELECT p.*, g.installation_id, g.app_id, g.pem_sha256, r.revision
          FROM candidate_evidence_publications p
-         JOIN candidate_evidence_read_grants acl USING (run_id, repository)
-         JOIN workflow_runs r ON r.id = p.run_id
-         JOIN node_executions n ON (n.run_id, n.node_id) = (p.run_id, p.node_id)
-         JOIN approval_requests a ON (a.run_id, a.node_id) = (p.run_id, p.node_id)
-         JOIN automation_settings s ON s.singleton AND s.target_repository = p.repository
-         JOIN github_app_connections g ON g.singleton AND g.repositories ? p.repository
-         WHERE p.run_id = $1 AND acl.token_sha256 = $2 AND acl.expires_at > now()
+         JOIN candidate_evidence_read_grants acl
+           ON (acl.factory_id, acl.run_id, acl.repository) =
+              (p.factory_id, p.run_id, p.repository)
+         JOIN workflow_runs r
+           ON (r.factory_id, r.id) = (p.factory_id, p.run_id)
+         JOIN node_executions n
+           ON (n.factory_id, n.run_id, n.node_id) =
+              (p.factory_id, p.run_id, p.node_id)
+         JOIN approval_requests a
+           ON (a.factory_id, a.run_id, a.node_id) =
+              (p.factory_id, p.run_id, p.node_id)
+         JOIN automation_settings s
+           ON s.factory_id = p.factory_id AND s.singleton
+          AND s.target_repository = p.repository
+         JOIN github_app_connections g
+           ON g.factory_id = p.factory_id AND g.singleton
+          AND g.repositories ? p.repository
+         WHERE p.factory_id = $1 AND p.run_id = $2
+           AND acl.token_sha256 = $3 AND acl.expires_at > now()
            AND r.status IN ('running', 'succeeded')
            AND r.input->>'repository' = p.repository
            AND n.status = 'succeeded'
@@ -99,6 +116,7 @@ async fn authorized_run(pool: &PgPool, run: RunId, token: &[u8; 32]) -> Option<A
            AND a.action_sha256 = p.action_sha256 AND a.decided_at <= a.expires_at
            AND g.installation_id IS NOT NULL",
     )
+    .bind(factory_id)
     .bind(run.into_uuid())
     .bind(token.as_slice())
     .fetch_optional(pool)
@@ -160,7 +178,8 @@ async fn fetch(
     let downloads = state.evidence.as_ref()?;
     let token = credential(headers)?;
     let run = parse_run_id(run).ok()?;
-    let access = authorized_run(&state.pool, run, &token).await?;
+    let factory_id = state.repository.factory_id().await.ok()?.into_uuid();
+    let access = authorized_run(&state.pool, factory_id, run, &token).await?;
     let number = u64::try_from(access.number).ok()?;
     if let RequestKind::Image {
         exact: Some((expected_number, ref expected_head)),
@@ -219,7 +238,7 @@ async fn fetch(
     .ok()??;
     // Revocation, Run transitions, and installation/receipt changes during
     // network and disk reads must not silently release metadata or bytes.
-    (authorized_run(&state.pool, run, &token).await? == access).then_some(response)
+    (authorized_run(&state.pool, factory_id, run, &token).await? == access).then_some(response)
 }
 
 pub(super) async fn catalog(
@@ -530,6 +549,129 @@ mod tests {
             .complete_candidate_evidence(run, "pr", &output, &[0; 32], &publication(7))
             .await
             .unwrap();
+
+        // A disabled Factory may contain an internally complete, overlapping
+        // authorization chain, but this default-bound API must not route to it.
+        let disabled_factory = Uuid::now_v7();
+        let disabled_blueprint = BlueprintVersionId::new();
+        let disabled_run = RunId::new();
+        sqlx::query(
+            "INSERT INTO factories(id, slug, display_name, is_default, enabled)
+             VALUES($1, 'disabled-evidence', 'Disabled Evidence', false, false)",
+        )
+        .bind(disabled_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO blueprint_versions
+                (id, name, version, definition, content_sha256, factory_id)
+             VALUES($1, 'disabled-fixture', 'one', '{}'::jsonb, $2, $3)",
+        )
+        .bind(disabled_blueprint.into_uuid())
+        .bind([41_u8; 32].as_slice())
+        .bind(disabled_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO workflow_runs
+                (id, blueprint_version_id, status, input, input_sha256, factory_id)
+             VALUES($1, $2, 'succeeded', $3, $4, $5)",
+        )
+        .bind(disabled_run.into_uuid())
+        .bind(disabled_blueprint.into_uuid())
+        .bind(json!({"repository": REPO}))
+        .bind([42_u8; 32].as_slice())
+        .bind(disabled_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_executions
+                (run_id, node_id, status, output, factory_id)
+             VALUES($1, 'pr', 'succeeded', $2, $3)",
+        )
+        .bind(disabled_run.into_uuid())
+        .bind(&output)
+        .bind(disabled_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO approval_requests
+                (id, run_id, node_id, policy, action_sha256, status,
+                 decided_at, decided_by, expires_at, factory_id)
+             VALUES($1, $2, 'pr', 'manual', $3, 'approved', now(),
+                    'disabled-reviewer', now() + interval '1 hour', $4)",
+        )
+        .bind(RunId::new().into_uuid())
+        .bind(disabled_run.into_uuid())
+        .bind(ACTION.as_slice())
+        .bind(disabled_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO candidate_evidence_publications
+                (run_id, node_id, repository, pull_request_number, head_sha,
+                 action_sha256, record_sha256, factory_id)
+             VALUES($1, 'pr', $2, 7, $3, $4, $5, $6)",
+        )
+        .bind(disabled_run.into_uuid())
+        .bind(REPO)
+        .bind(HEAD)
+        .bind(ACTION.as_slice())
+        .bind(Sha256::digest(&record).as_slice())
+        .bind(disabled_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO candidate_evidence_read_grants
+                (token_sha256, run_id, repository, expires_at, factory_id)
+             VALUES($1, $2, $3, now() + interval '1 hour', $4)",
+        )
+        .bind(token.as_slice())
+        .bind(disabled_run.into_uuid())
+        .bind(REPO)
+        .bind(disabled_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO automation_settings
+                (singleton, target_repository, workflow_repository,
+                 workflow_path, workflow_ref, factory_id)
+             VALUES(true, $1, $1, 'fixture', 'main', $2)",
+        )
+        .bind(REPO)
+        .bind(disabled_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO github_app_connections
+                (singleton, app_id, app_slug, installation_id, repositories,
+                 pem_sha256, factory_id)
+             VALUES(true, 41, 'disabled-app', 42, $1, $2, $3)",
+        )
+        .bind(json!([REPO]))
+        .bind([43_u8; 32].as_slice())
+        .bind(disabled_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            authorized_run(
+                &pool,
+                state.repository.factory_id().await.unwrap().into_uuid(),
+                disabled_run,
+                &token.into(),
+            )
+            .await
+            .is_none()
+        );
         for credentials in [vec![], vec!["Bearer fake"], vec![&valid, &valid]] {
             denied(request(run, "/review.png", credentials).await.unwrap()).await;
         }

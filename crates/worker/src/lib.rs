@@ -1121,19 +1121,19 @@ mod tests {
     #[sqlx::test(migrations = "../storage/migrations")]
     async fn new_issue_inputs_receive_only_ready_declared_approval_scope(pool: PgPool) {
         sqlx::query(
+            "INSERT INTO discord_connection_lifecycle (connection_id, status)
+             VALUES ('production', 'ready')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
             "INSERT INTO discord_connections
                 (id, application_id, public_key, bot_token_sha256)
              VALUES ('production', '123', $1, $2)",
         )
         .bind(vec![1_u8; 32])
         .bind(vec![2_u8; 32])
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO discord_connection_lifecycle (connection_id, status)
-             VALUES ('production', 'ready')",
-        )
         .execute(&pool)
         .await
         .unwrap();

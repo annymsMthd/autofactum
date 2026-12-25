@@ -15,6 +15,7 @@ pub(super) async fn start() -> anyhow::Result<String> {
     let app = Router::new()
         .route("/app/installations/1/access_tokens", post(issue))
         .route("/repos/fixture/repo/pulls/80", get(read))
+        .route("/repos/fixture/repo/pulls/81", get(read_foreign))
         .with_state(token);
     tokio::spawn(async move { axum::serve(listener, app).await });
     Ok(url)
@@ -44,18 +45,29 @@ async fn issue(
 }
 
 async fn read(State(token): State<String>, headers: HeaderMap) -> Result<Json<Value>, StatusCode> {
+    read_path(&token, &headers, "/rehearsal-pr/pull.json")
+}
+
+async fn read_foreign(
+    State(token): State<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    read_path(&token, &headers, "/rehearsal-pr/foreign-pull.json")
+}
+
+fn read_path(token: &str, headers: &HeaderMap, path: &str) -> Result<Json<Value>, StatusCode> {
     if headers
         .get("authorization")
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
-        != Some(token.as_str())
+        != Some(token)
         || headers.get("cache-control").and_then(|h| h.to_str().ok()) != Some("no-cache, no-store")
     {
         return Err(StatusCode::FORBIDDEN);
     }
     // Read every time so the rehearsal can move the remote head without
     // touching the persisted Run, approval or evidence.
-    let bytes = std::fs::read("/rehearsal-pr/pull.json").map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = std::fs::read(path).map_err(|_| StatusCode::NOT_FOUND)?;
     serde_json::from_slice(&bytes)
         .map(Json)
         .map_err(|_| StatusCode::NOT_FOUND)

@@ -53,14 +53,20 @@ where
         github_credentials: C,
     ) -> Self {
         Self {
-            repository,
+            repository: repository.clone(),
             pool: pool.clone(),
-            connections: DiscordConnectionService::new(
+            connections: DiscordConnectionService::new_with_repository(
                 pool.clone(),
                 provider.clone(),
                 secret_directory.clone(),
+                repository.clone(),
             ),
-            reactions: DiscordReactionService::new(pool, provider.clone(), secret_directory),
+            reactions: DiscordReactionService::new_with_repository(
+                pool,
+                provider.clone(),
+                secret_directory,
+                repository,
+            ),
             delivery: provider,
             github,
             github_credentials,
@@ -84,6 +90,7 @@ where
     }
 
     async fn create_one_gate(&self) -> Result<bool, HumanApprovalWorkerError> {
+        let factory_id = self.repository.factory_id().await?.into_uuid();
         for run in self.repository.list_active_runs(50).await? {
             if run.status != RunStatus::Running {
                 continue;
@@ -157,18 +164,21 @@ where
             let subject_value = serde_json::to_value(&subject)?;
             let subject_sha256 = subject.digest();
             let mut transaction = self.pool.begin().await?;
-            sqlx::query("SELECT id FROM workflow_runs WHERE id = $1 FOR UPDATE")
-                .bind(run.id.into_uuid())
-                .fetch_one(&mut *transaction)
-                .await?;
+            sqlx::query(
+                "SELECT id FROM workflow_runs WHERE factory_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(factory_id)
+            .bind(run.id.into_uuid())
+            .fetch_one(&mut *transaction)
+            .await?;
             let inserted = sqlx::query(
                 "INSERT INTO human_approval_gates
                     (run_id, node_id, contract_version, policy_version, subject,
                      subject_sha256, action_sha256, repository, pull_request_number,
                      expected_head_sha, discord_connection_id, discord_guild_id,
-                     discord_channel_id, discord_thread_id)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-                 ON CONFLICT (run_id, node_id) DO NOTHING
+                     discord_channel_id, discord_thread_id, factory_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                 ON CONFLICT (factory_id, run_id, node_id) DO NOTHING
                  RETURNING run_id",
             )
             .bind(run.id.into_uuid())
@@ -189,14 +199,17 @@ where
             .bind(&scope.guild_id)
             .bind(&scope.channel_id)
             .bind(scope.thread_id.as_deref().unwrap_or(""))
+            .bind(factory_id)
             .fetch_optional(&mut *transaction)
             .await?
             .is_some();
             if !inserted {
                 let row = sqlx::query(
                     "SELECT subject_sha256, action_sha256, policy_version
-                     FROM human_approval_gates WHERE run_id = $1 AND node_id = $2",
+                     FROM human_approval_gates
+                     WHERE factory_id = $1 AND run_id = $2 AND node_id = $3",
                 )
+                .bind(factory_id)
                 .bind(run.id.into_uuid())
                 .bind(&node.id)
                 .fetch_one(&mut *transaction)
@@ -215,8 +228,10 @@ where
             }
             let node_changed = sqlx::query(
                 "UPDATE node_executions SET status = 'awaiting_approval', updated_at = now()
-                 WHERE run_id = $1 AND node_id = $2 AND status = 'pending'",
+                 WHERE factory_id = $1 AND run_id = $2 AND node_id = $3
+                   AND status = 'pending'",
             )
+            .bind(factory_id)
             .bind(run.id.into_uuid())
             .bind(&node.id)
             .execute(&mut *transaction)
@@ -224,8 +239,9 @@ where
             let run_changed = sqlx::query(
                 "UPDATE workflow_runs
                  SET status = 'awaiting_approval', revision = revision + 1, updated_at = now()
-                 WHERE id = $1 AND status = 'running'",
+                 WHERE factory_id = $1 AND id = $2 AND status = 'running'",
             )
+            .bind(factory_id)
             .bind(run.id.into_uuid())
             .execute(&mut *transaction)
             .await?;
@@ -234,6 +250,7 @@ where
             }
             insert_event(
                 &mut transaction,
+                factory_id,
                 run.id,
                 "human_approval.requested",
                 &json!({
@@ -255,16 +272,22 @@ where
     }
 
     async fn deliver_one_request(&self) -> Result<bool, HumanApprovalWorkerError> {
+        let factory_id = self.repository.factory_id().await?.into_uuid();
         let row = sqlx::query(
             "SELECT run_id, node_id, subject, subject_sha256, action_sha256,
                     policy_version, repository, pull_request_number, expected_head_sha,
                     discord_connection_id, discord_guild_id, discord_channel_id,
                     discord_thread_id
-             FROM human_approval_gates
-             WHERE status = 'waiting' AND delivery_id IS NULL
-               AND discord_connection_id IS NOT NULL
-             ORDER BY created_at, run_id, node_id LIMIT 1",
+             FROM human_approval_gates g
+             JOIN discord_connection_lifecycle c
+               ON (c.factory_id, c.connection_id) =
+                  (g.factory_id, g.discord_connection_id)
+             WHERE g.factory_id = $1 AND g.status = 'waiting'
+               AND g.delivery_id IS NULL AND g.discord_connection_id IS NOT NULL
+               AND c.status = 'ready' AND c.quarantine_reason IS NULL
+             ORDER BY g.created_at, g.run_id, g.node_id LIMIT 1",
         )
+        .bind(factory_id)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -339,6 +362,7 @@ where
                 &idempotency_key,
                 &request_sha256,
                 &destination_value,
+                factory_id,
             )
             .await;
         let _: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
@@ -348,21 +372,23 @@ where
         let (delivery_id, _provider_message_id) = delivery?;
         let changed = sqlx::query(
             "UPDATE human_approval_gates SET delivery_id = $3
-             WHERE run_id = $1 AND node_id = $2 AND status = 'waiting'
-               AND delivery_id IS NULL",
+             WHERE factory_id = $4 AND run_id = $1 AND node_id = $2
+               AND status = 'waiting' AND delivery_id IS NULL",
         )
         .bind(run_uuid)
         .bind(&node_id)
         .bind(delivery_id)
+        .bind(factory_id)
         .execute(&self.pool)
         .await?;
         if changed.rows_affected() == 0 {
             let existing: Option<Uuid> = sqlx::query_scalar(
                 "SELECT delivery_id FROM human_approval_gates
-                 WHERE run_id = $1 AND node_id = $2",
+                 WHERE factory_id = $3 AND run_id = $1 AND node_id = $2",
             )
             .bind(run_uuid)
             .bind(&node_id)
+            .bind(factory_id)
             .fetch_one(&self.pool)
             .await?;
             if existing != Some(delivery_id) {
@@ -385,13 +411,14 @@ where
         idempotency_key: &str,
         request_sha256: &[u8; 32],
         destination_value: &Value,
+        factory_id: Uuid,
     ) -> Result<(Uuid, String), HumanApprovalWorkerError> {
         let inserted = sqlx::query(
             "INSERT INTO provider_deliveries
                 (id, run_id, node_id, provider, connection_id, idempotency_key,
-                 destination, request_sha256)
-             VALUES ($1, $2, $3, 'discord', $4, $5, $6, $7)
-             ON CONFLICT (provider, idempotency_key) DO NOTHING
+                 destination, request_sha256, factory_id)
+             VALUES ($1, $2, $3, 'discord', $4, $5, $6, $7, $8)
+             ON CONFLICT (factory_id, provider, idempotency_key) DO NOTHING
              RETURNING id",
         )
         .bind(Uuid::now_v7())
@@ -401,6 +428,7 @@ where
         .bind(idempotency_key)
         .bind(destination_value)
         .bind(request_sha256.as_slice())
+        .bind(factory_id)
         .fetch_optional(&mut **database)
         .await?
         .is_some();
@@ -408,8 +436,9 @@ where
             "SELECT id, run_id, node_id, connection_id, destination,
                     request_sha256, provider_message_id, status
              FROM provider_deliveries
-             WHERE provider = 'discord' AND idempotency_key = $1",
+             WHERE factory_id = $1 AND provider = 'discord' AND idempotency_key = $2",
         )
+        .bind(factory_id)
         .bind(idempotency_key)
         .fetch_one(&mut **database)
         .await?;
@@ -446,10 +475,11 @@ where
                     .await?;
                 let updated = sqlx::query(
                     "UPDATE provider_deliveries
-                     SET status = 'succeeded', provider_message_id = $2, updated_at = now()
-                     WHERE id = $1 AND status = 'reserved'
+                     SET status = 'succeeded', provider_message_id = $3, updated_at = now()
+                     WHERE factory_id = $1 AND id = $2 AND status = 'reserved'
                      RETURNING id",
                 )
+                .bind(factory_id)
                 .bind(delivery_id)
                 .bind(&receipt.provider_message_id)
                 .fetch_optional(&mut **database)
@@ -469,16 +499,24 @@ where
     }
 
     async fn ensure_one_watch(&self) -> Result<bool, HumanApprovalWorkerError> {
+        let factory_id = self.repository.factory_id().await?.into_uuid();
         let row = sqlx::query(
             "SELECT g.run_id, g.node_id, g.discord_connection_id,
                     g.discord_guild_id, g.discord_channel_id, g.discord_thread_id,
                     g.delivery_id, d.provider_message_id
              FROM human_approval_gates g
-             JOIN provider_deliveries d ON d.id = g.delivery_id
-             WHERE g.status = 'waiting' AND g.reaction_watch_id IS NULL
+             JOIN provider_deliveries d
+               ON (d.factory_id, d.id) = (g.factory_id, g.delivery_id)
+             JOIN discord_connection_lifecycle c
+               ON (c.factory_id, c.connection_id) =
+                  (g.factory_id, g.discord_connection_id)
+             WHERE g.factory_id = $1
+               AND g.status = 'waiting' AND g.reaction_watch_id IS NULL
                AND d.status = 'succeeded' AND d.provider_message_id IS NOT NULL
+               AND c.status = 'ready' AND c.quarantine_reason IS NULL
              ORDER BY g.created_at, g.run_id, g.node_id LIMIT 1",
         )
+        .bind(factory_id)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -504,7 +542,7 @@ where
             "UPDATE discord_reaction_watches
              SET gate_run_id = $2, gate_node_id = $3, delivery_id = $4,
                  updated_at = now()
-             WHERE id = $1
+             WHERE factory_id = $10 AND id = $1
                AND connection_id = $5 AND guild_id = $6 AND channel_id = $7
                AND thread_id = $8 AND provider_message_id = $9
                AND (gate_run_id IS NULL OR
@@ -519,6 +557,7 @@ where
         .bind(&destination.channel_id)
         .bind(destination.thread_id.as_deref().unwrap_or(""))
         .bind(&message_id)
+        .bind(factory_id)
         .execute(&mut *transaction)
         .await?;
         if attached.rows_affected() != 1 {
@@ -526,13 +565,14 @@ where
         }
         sqlx::query(
             "UPDATE human_approval_gates SET reaction_watch_id = $3
-             WHERE run_id = $1 AND node_id = $2 AND delivery_id = $4
-               AND status = 'waiting' AND reaction_watch_id IS NULL",
+             WHERE factory_id = $5 AND run_id = $1 AND node_id = $2
+               AND delivery_id = $4 AND status = 'waiting' AND reaction_watch_id IS NULL",
         )
         .bind(run_id)
         .bind(&node_id)
         .bind(watch_id)
         .bind(delivery_id)
+        .bind(factory_id)
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;
@@ -540,6 +580,7 @@ where
     }
 
     async fn consume_one_decision(&self) -> Result<bool, HumanApprovalWorkerError> {
+        let factory_id = self.repository.factory_id().await?.into_uuid();
         let mut transaction = self.pool.begin().await?;
         let candidate = sqlx::query(
             "SELECT i.id AS interaction_row_id, i.provider_interaction_id,
@@ -552,23 +593,32 @@ where
                     g.reaction_watch_id, d.provider_message_id
              FROM provider_interactions i
              JOIN discord_reaction_watches w
-               ON w.connection_id = i.connection_id
+               ON w.factory_id = i.factory_id
+              AND w.connection_id = i.connection_id
               AND w.provider_message_id = i.provider_message_id
               AND w.guild_id = i.guild_id
               AND w.channel_id = i.channel_id
               AND w.thread_id = COALESCE(i.thread_id, '')
              JOIN human_approval_gates g
-               ON g.run_id = w.gate_run_id AND g.node_id = w.gate_node_id
+               ON g.factory_id = w.factory_id
+              AND g.run_id = w.gate_run_id AND g.node_id = w.gate_node_id
               AND g.reaction_watch_id = w.id
-             JOIN provider_deliveries d ON d.id = g.delivery_id
-             WHERE i.provider = 'discord' AND i.kind = 'reaction'
+             JOIN provider_deliveries d
+               ON (d.factory_id, d.id) = (g.factory_id, g.delivery_id)
+             JOIN discord_connection_lifecycle c
+               ON (c.factory_id, c.connection_id) =
+                  (g.factory_id, g.discord_connection_id)
+             WHERE i.factory_id = $1
+               AND i.provider = 'discord' AND i.kind = 'reaction'
                AND i.trusted = true AND i.consumed_at IS NULL
                AND i.emoji IN ('✅', '❌') AND g.status = 'waiting'
                AND w.status = 'active'
+               AND c.status = 'ready' AND c.quarantine_reason IS NULL
              ORDER BY i.received_at, i.id
              LIMIT 1
              FOR UPDATE OF i, g, w",
         )
+        .bind(factory_id)
         .fetch_optional(&mut *transaction)
         .await?;
         let Some(candidate) = candidate else {
@@ -583,12 +633,13 @@ where
         let identity = sqlx::query(
             "SELECT human_identity_id
              FROM provider_identity_links
-             WHERE provider = 'discord' AND provider_subject = $1
-               AND connection_id = $2 AND guild_id = $3
+             WHERE factory_id = $1 AND provider = 'discord' AND provider_subject = $2
+               AND connection_id = $3 AND guild_id = $4
                AND lifecycle_state = 'active'
                AND verification_provenance IS NOT NULL AND verified_at IS NOT NULL
              FOR SHARE",
         )
+        .bind(factory_id)
         .bind(&provider_subject)
         .bind(&connection_id)
         .bind(&guild_id)
@@ -601,6 +652,7 @@ where
         if durable_human.is_none() || durable_human != recorded_human {
             mark_mismatch(
                 &mut transaction,
+                factory_id,
                 interaction_row_id,
                 candidate.try_get("run_id")?,
                 candidate.try_get("node_id")?,
@@ -637,6 +689,7 @@ where
             if !observation.satisfied {
                 mark_mismatch(
                     &mut transaction,
+                    factory_id,
                     interaction_row_id,
                     candidate.try_get("run_id")?,
                     candidate.try_get("node_id")?,
@@ -651,11 +704,12 @@ where
                 "User" => {
                     let author_human: Option<Uuid> = sqlx::query_scalar(
                         "SELECT human_identity_id FROM provider_identity_links
-                         WHERE provider = 'github' AND provider_subject = $1
-                           AND lifecycle_state = 'active'
+                         WHERE factory_id = $1 AND provider = 'github'
+                           AND provider_subject = $2 AND lifecycle_state = 'active'
                            AND verification_provenance IS NOT NULL
                            AND verified_at IS NOT NULL",
                     )
+                    .bind(factory_id)
                     .bind(&observation.author_login)
                     .fetch_optional(&mut *transaction)
                     .await?;
@@ -667,6 +721,7 @@ where
                     if let Some(reason) = mismatch {
                         mark_mismatch(
                             &mut transaction,
+                            factory_id,
                             interaction_row_id,
                             candidate.try_get("run_id")?,
                             candidate.try_get("node_id")?,
@@ -680,6 +735,7 @@ where
                 _ => {
                     mark_mismatch(
                         &mut transaction,
+                        factory_id,
                         interaction_row_id,
                         candidate.try_get("run_id")?,
                         candidate.try_get("node_id")?,
@@ -694,10 +750,11 @@ where
         if let (Some(repository), Some(number)) = (&repository, pull_request_number) {
             let excluded: Option<String> = sqlx::query_scalar(
                 "SELECT reason FROM human_approval_ineligible_identities
-                 WHERE repository = $1 AND pull_request_number = $2
-                   AND human_identity_id = $3
+                 WHERE factory_id = $1 AND repository = $2 AND pull_request_number = $3
+                   AND human_identity_id = $4
                  ORDER BY reason LIMIT 1",
             )
+            .bind(factory_id)
             .bind(repository)
             .bind(number)
             .bind(human_identity_id)
@@ -706,6 +763,7 @@ where
             if let Some(reason) = excluded {
                 mark_mismatch(
                     &mut transaction,
+                    factory_id,
                     interaction_row_id,
                     candidate.try_get("run_id")?,
                     candidate.try_get("node_id")?,
@@ -736,10 +794,10 @@ where
                  human_identity_id, source_adapter, provider_subject,
                  provider_interaction_id, decision, decided_at, subject,
                  action_sha256, source_connection_id, source_tenant_id,
-                 source_message_id)
+                 source_message_id, factory_id)
              SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9,
-                    'discord', $10, $11, $12, received_at, $13, $14, $15, $16, $17
-             FROM provider_interactions WHERE id = $18",
+                    'discord', $10, $11, $12, received_at, $13, $14, $15, $16, $17, $19
+             FROM provider_interactions WHERE factory_id = $19 AND id = $18",
         )
         .bind(Uuid::now_v7())
         .bind(run_id)
@@ -759,6 +817,7 @@ where
         .bind(&guild_id)
         .bind(&source_message_id)
         .bind(interaction_row_id)
+        .bind(factory_id)
         .execute(&mut *transaction)
         .await?;
         let gate_status = if decision == "approve" {
@@ -772,11 +831,12 @@ where
                  satisfied_at = CASE WHEN $3 = 'satisfied' THEN now() ELSE NULL END,
                  rejected_at = CASE WHEN $3 = 'rejected' THEN now() ELSE NULL END,
                  last_mismatch_reason = NULL
-             WHERE run_id = $1 AND node_id = $2 AND status = 'waiting'",
+             WHERE factory_id = $4 AND run_id = $1 AND node_id = $2 AND status = 'waiting'",
         )
         .bind(run_id)
         .bind(&node_id)
         .bind(gate_status)
+        .bind(factory_id)
         .execute(&mut *transaction)
         .await?;
         let node_status = if decision == "approve" {
@@ -786,11 +846,12 @@ where
         };
         let node_changed = sqlx::query(
             "UPDATE node_executions SET status = $3, updated_at = now()
-             WHERE run_id = $1 AND node_id = $2 AND status = 'awaiting_approval'",
+             WHERE factory_id = $4 AND run_id = $1 AND node_id = $2 AND status = 'awaiting_approval'",
         )
         .bind(run_id)
         .bind(&node_id)
         .bind(node_status)
+        .bind(factory_id)
         .execute(&mut *transaction)
         .await?;
         let run_status = if decision == "approve" {
@@ -801,10 +862,11 @@ where
         let run_changed = sqlx::query(
             "UPDATE workflow_runs
              SET status = $2, revision = revision + 1, updated_at = now()
-             WHERE id = $1 AND status = 'awaiting_approval'",
+             WHERE factory_id = $3 AND id = $1 AND status = 'awaiting_approval'",
         )
         .bind(run_id)
         .bind(run_status)
+        .bind(factory_id)
         .execute(&mut *transaction)
         .await?;
         if gate_changed.rows_affected() != 1
@@ -815,23 +877,26 @@ where
         }
         sqlx::query(
             "UPDATE provider_interactions
-             SET consumed_at = now(), outcome = $2 WHERE id = $1",
+             SET consumed_at = now(), outcome = $2 WHERE factory_id = $3 AND id = $1",
         )
         .bind(interaction_row_id)
         .bind(format!("decision_{decision}"))
+        .bind(factory_id)
         .execute(&mut *transaction)
         .await?;
         sqlx::query(
             "UPDATE discord_reaction_watches
              SET status = 'stopped', last_outcome = $2, updated_at = now()
-             WHERE id = $1 AND status = 'active'",
+             WHERE factory_id = $3 AND id = $1 AND status = 'active'",
         )
         .bind(candidate.try_get::<Uuid, _>("reaction_watch_id")?)
         .bind(format!("decision_{decision}"))
+        .bind(factory_id)
         .execute(&mut *transaction)
         .await?;
         insert_event(
             &mut transaction,
+            factory_id,
             RunId::from_uuid(run_id),
             if decision == "approve" {
                 "human_approval.satisfied"
@@ -851,6 +916,7 @@ where
         if decision == "approve" {
             insert_event(
                 &mut transaction,
+                factory_id,
                 RunId::from_uuid(run_id),
                 "node.succeeded",
                 &json!({"node_id": node_id, "approval_source": "discord"}),
@@ -867,13 +933,15 @@ where
         node_id: &str,
         reason: &str,
     ) -> Result<(), HumanApprovalWorkerError> {
+        let factory_id = self.repository.factory_id().await?.into_uuid();
         sqlx::query(
             "UPDATE human_approval_gates SET last_mismatch_reason = $3
-             WHERE run_id = $1 AND node_id = $2 AND status = 'waiting'",
+             WHERE factory_id = $4 AND run_id = $1 AND node_id = $2 AND status = 'waiting'",
         )
         .bind(run_id.into_uuid())
         .bind(node_id)
         .bind(reason)
+        .bind(factory_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -916,6 +984,7 @@ fn approval_message(
 
 async fn mark_mismatch(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    factory_id: Uuid,
     interaction_id: Uuid,
     run_id: Uuid,
     node_id: String,
@@ -923,19 +992,21 @@ async fn mark_mismatch(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE provider_interactions
-         SET consumed_at = now(), outcome = $2 WHERE id = $1",
+         SET consumed_at = now(), outcome = $2 WHERE factory_id = $3 AND id = $1",
     )
     .bind(interaction_id)
     .bind(reason)
+    .bind(factory_id)
     .execute(&mut **transaction)
     .await?;
     sqlx::query(
         "UPDATE human_approval_gates SET last_mismatch_reason = $3
-         WHERE run_id = $1 AND node_id = $2 AND status = 'waiting'",
+         WHERE factory_id = $4 AND run_id = $1 AND node_id = $2 AND status = 'waiting'",
     )
     .bind(run_id)
     .bind(node_id)
     .bind(reason)
+    .bind(factory_id)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -943,6 +1014,7 @@ async fn mark_mismatch(
 
 async fn insert_event(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    factory_id: Uuid,
     run_id: RunId,
     kind: &str,
     payload: &Value,
@@ -952,22 +1024,24 @@ async fn insert_event(
          SET next_event_sequence = GREATEST(
                  next_event_sequence,
                  (SELECT COALESCE(MAX(sequence), 0) + 1
-                  FROM run_events WHERE run_id = $1)
+                  FROM run_events WHERE factory_id = $1 AND run_id = $2)
              ) + 1
-         WHERE id = $1
+         WHERE factory_id = $1 AND id = $2
          RETURNING next_event_sequence - 1",
     )
+    .bind(factory_id)
     .bind(run_id.into_uuid())
     .fetch_one(&mut **transaction)
     .await?;
     sqlx::query(
-        "INSERT INTO run_events (run_id, sequence, kind, payload)
-         VALUES ($1, $2, $3, $4)",
+        "INSERT INTO run_events (run_id, sequence, kind, payload, factory_id)
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(run_id.into_uuid())
     .bind(sequence)
     .bind(kind)
     .bind(payload)
+    .bind(factory_id)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -1383,6 +1457,390 @@ spec:
             HumanApprovalTickOutcome::Advanced
         );
         prepared
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn discord_adapters_reuse_the_startup_factory_binding(pool: PgPool) {
+        let factory_id = autofactum_storage::resolve_enabled_default_factory(&pool)
+            .await
+            .unwrap();
+        let repository = PgRunRepository::new_for_factory(pool.clone(), factory_id);
+        let directory = tempfile::tempdir().unwrap();
+        let discord = TestDiscord {
+            sends: Arc::new(AtomicUsize::new(0)),
+            decision_emoji: APPROVE,
+        };
+        DiscordConnectionService::new_with_repository(
+            pool.clone(),
+            discord.clone(),
+            directory.path().into(),
+            repository.clone(),
+        )
+        .configure(
+            "production",
+            ConfigureDiscordConnection {
+                bot_token: "generated-at-runtime".into(),
+                destinations: vec![MessageDestination {
+                    guild_id: "456".into(),
+                    channel_id: "789".into(),
+                    thread_id: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let worker = HumanApprovalWorker::new(
+            repository,
+            pool.clone(),
+            discord,
+            directory.path().into(),
+            TestGithub::bot_author(),
+            TestCredentials,
+        );
+
+        sqlx::query("UPDATE factories SET is_default=false,enabled=false WHERE id=$1")
+            .bind(factory_id.into_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO factories(id,slug,display_name,is_default,enabled)
+             VALUES($1,'replacement-default','Replacement Default',true,true)",
+        )
+        .bind(Uuid::now_v7())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let settings = worker.connections.settings("production").await.unwrap();
+        assert_eq!(settings.application_id.as_deref(), Some("42"));
+        worker
+            .reactions
+            .create_watch(
+                "production",
+                MessageDestination {
+                    guild_id: "456".into(),
+                    channel_id: "789".into(),
+                    thread_id: None,
+                },
+                "1001",
+            )
+            .await
+            .unwrap();
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn disabled_factory_gate_is_not_selected_for_delivery(pool: PgPool) {
+        let foreign_factory = Uuid::now_v7();
+        let blueprint = Uuid::now_v7();
+        let run = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO factories(id,slug,display_name,is_default,enabled)
+             VALUES($1,'foreign-fixture','Foreign Fixture',false,false)",
+        )
+        .bind(foreign_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO blueprint_versions
+                (id,name,version,definition,content_sha256,factory_id)
+             VALUES($1,'foreign-approval','one','{}',$2,$3)",
+        )
+        .bind(blueprint)
+        .bind([21_u8; 32].as_slice())
+        .bind(foreign_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO workflow_runs
+                (id,blueprint_version_id,status,input,input_sha256,factory_id)
+             VALUES($1,$2,'awaiting_approval','{}',$3,$4)",
+        )
+        .bind(run)
+        .bind(blueprint)
+        .bind([22_u8; 32].as_slice())
+        .bind(foreign_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_executions(run_id,node_id,status,factory_id)
+             VALUES($1,'approve','awaiting_approval',$2)",
+        )
+        .bind(run)
+        .bind(foreign_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO discord_connection_lifecycle
+                (connection_id,status,factory_id)
+             VALUES('foreign-discord','ready',$1)",
+        )
+        .bind(foreign_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO human_approval_gates
+                (run_id,node_id,contract_version,policy_version,subject,
+                 subject_sha256,action_sha256,status,discord_connection_id,
+                 discord_guild_id,discord_channel_id,discord_thread_id,factory_id)
+             VALUES($1,'approve','autofactum.dev/v1alpha1','operator/v1','{}',
+                    $2,$3,'waiting','foreign-discord','456','789','',$4)",
+        )
+        .bind(run)
+        .bind([23_u8; 32].as_slice())
+        .bind([24_u8; 32].as_slice())
+        .bind(foreign_factory)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let repository = PgRunRepository::new(pool.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let worker = HumanApprovalWorker::new(
+            repository,
+            pool.clone(),
+            TestDiscord {
+                sends: sends.clone(),
+                decision_emoji: APPROVE,
+            },
+            directory.path().into(),
+            TestGithub::bot_author(),
+            TestCredentials,
+        );
+
+        assert!(!worker.deliver_one_request().await.unwrap());
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        let mismatch: Option<String> = sqlx::query_scalar(
+            "SELECT last_mismatch_reason FROM human_approval_gates
+             WHERE factory_id=$1 AND run_id=$2 AND node_id='approve'",
+        )
+        .bind(foreign_factory)
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(mismatch.is_none());
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn quarantined_backlog_does_not_block_healthy_delivery_watch_or_decision(pool: PgPool) {
+        let repository = PgRunRepository::new(pool.clone());
+        let healthy_run = create_running_gate_run(&repository, &bundle()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let discord = TestDiscord {
+            sends: sends.clone(),
+            decision_emoji: APPROVE,
+        };
+        DiscordConnectionService::new(pool.clone(), discord.clone(), directory.path().into())
+            .configure(
+                "production",
+                ConfigureDiscordConnection {
+                    bot_token: "generated-at-runtime".into(),
+                    destinations: vec![MessageDestination {
+                        guild_id: "456".into(),
+                        channel_id: "789".into(),
+                        thread_id: None,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        let reactions =
+            DiscordReactionService::new(pool.clone(), discord.clone(), directory.path().into());
+        let human = reactions.create_human("Operator").await.unwrap();
+        reactions
+            .link(human, "production", "456", "123")
+            .await
+            .unwrap();
+        let worker = HumanApprovalWorker::new(
+            repository.clone(),
+            pool.clone(),
+            discord,
+            directory.path().into(),
+            TestGithub::bot_author(),
+            TestCredentials,
+        );
+        assert!(worker.create_one_gate().await.unwrap());
+
+        let factory_id = repository.factory_id().await.unwrap().into_uuid();
+        sqlx::query(
+            "INSERT INTO discord_connection_lifecycle
+                (connection_id,status,quarantine_reason,factory_id)
+             VALUES('legacy:bot','invalid','legacy_identifier_format',$1)",
+        )
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let quarantined_run = create_running_gate_run(&repository, &bundle()).await;
+        sqlx::query(
+            "INSERT INTO human_approval_gates
+                (run_id,node_id,contract_version,policy_version,subject,subject_sha256,
+                 action_sha256,repository,pull_request_number,expected_head_sha,
+                 discord_connection_id,discord_guild_id,discord_channel_id,
+                 discord_thread_id,status,created_at,factory_id)
+             SELECT $1,node_id,contract_version,policy_version,subject,subject_sha256,
+                    action_sha256,repository,pull_request_number,expected_head_sha,
+                    'legacy:bot',discord_guild_id,discord_channel_id,discord_thread_id,
+                    'waiting',created_at - interval '1 day',factory_id
+               FROM human_approval_gates
+              WHERE factory_id=$2 AND run_id=$3 AND node_id='approve'",
+        )
+        .bind(quarantined_run.into_uuid())
+        .bind(factory_id)
+        .bind(healthy_run.into_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(worker.deliver_one_request().await.unwrap());
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        let healthy_delivery: Uuid = sqlx::query_scalar(
+            "SELECT delivery_id FROM human_approval_gates
+             WHERE factory_id=$1 AND run_id=$2 AND node_id='approve'",
+        )
+        .bind(factory_id)
+        .bind(healthy_run.into_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let quarantined_delivery = Uuid::now_v7();
+        sqlx::query(
+            r#"INSERT INTO provider_deliveries
+                (id,run_id,node_id,provider,connection_id,idempotency_key,destination,
+                 request_sha256,provider_message_id,status,created_at,factory_id)
+             VALUES($1,$2,'approve','discord','legacy:bot','quarantined-delivery',
+                    '{"guild_id":"456","channel_id":"789","thread_id":null}',
+                    $3,'900','succeeded',now()-interval '1 day',$4)"#,
+        )
+        .bind(quarantined_delivery)
+        .bind(quarantined_run.into_uuid())
+        .bind([31_u8; 32].as_slice())
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE human_approval_gates SET delivery_id=$1
+             WHERE factory_id=$2 AND run_id=$3 AND node_id='approve'",
+        )
+        .bind(quarantined_delivery)
+        .bind(factory_id)
+        .bind(quarantined_run.into_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(worker.ensure_one_watch().await.unwrap());
+        let healthy_watch: Uuid = sqlx::query_scalar(
+            "SELECT reaction_watch_id FROM human_approval_gates
+             WHERE factory_id=$1 AND run_id=$2 AND node_id='approve'",
+        )
+        .bind(factory_id)
+        .bind(healthy_run.into_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let quarantined_watch = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO discord_reaction_watches
+                (id,connection_id,guild_id,channel_id,thread_id,provider_message_id,
+                 status,gate_run_id,gate_node_id,delivery_id,created_at,updated_at,factory_id)
+             VALUES($1,'legacy:bot','456','789','','900','active',$2,'approve',$3,
+                    now()-interval '1 day',now()-interval '1 day',$4)",
+        )
+        .bind(quarantined_watch)
+        .bind(quarantined_run.into_uuid())
+        .bind(quarantined_delivery)
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE human_approval_gates SET reaction_watch_id=$1
+             WHERE factory_id=$2 AND run_id=$3 AND node_id='approve'",
+        )
+        .bind(quarantined_watch)
+        .bind(factory_id)
+        .bind(quarantined_run.into_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let quarantined_interaction = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO provider_interactions
+                (id,provider,connection_id,provider_interaction_id,provider_message_id,
+                 guild_id,channel_id,thread_id,provider_subject,kind,received_at,
+                 emoji,human_identity_id,trusted,factory_id)
+             VALUES($1,'discord','legacy:bot','quarantined-reaction','900','456','789',
+                    NULL,'123','reaction',now()-interval '1 day','✅',$2,true,$3)",
+        )
+        .bind(quarantined_interaction)
+        .bind(human)
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            reactions.poll_once().await.unwrap(),
+            ReactionPollOutcome::Advanced
+        );
+        let quarantined_watch_untouched: bool = sqlx::query_scalar(
+            "SELECT last_outcome IS NULL AND updated_at < now() - interval '12 hours'
+             FROM discord_reaction_watches WHERE factory_id=$1 AND id=$2",
+        )
+        .bind(factory_id)
+        .bind(quarantined_watch)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(quarantined_watch_untouched);
+
+        assert!(worker.consume_one_decision().await.unwrap());
+        let states: Vec<(Uuid, String, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT run_id,status,delivery_id,reaction_watch_id
+               FROM human_approval_gates
+              WHERE factory_id=$1 AND run_id IN ($2,$3)
+              ORDER BY run_id",
+        )
+        .bind(factory_id)
+        .bind(healthy_run.into_uuid())
+        .bind(quarantined_run.into_uuid())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let healthy = states
+            .iter()
+            .find(|state| state.0 == healthy_run.into_uuid())
+            .unwrap();
+        assert_eq!(healthy.1, "satisfied");
+        assert_eq!(healthy.2, Some(healthy_delivery));
+        assert_eq!(healthy.3, Some(healthy_watch));
+        let quarantined = states
+            .iter()
+            .find(|state| state.0 == quarantined_run.into_uuid())
+            .unwrap();
+        assert_eq!(quarantined.1, "waiting");
+        assert_eq!(quarantined.2, Some(quarantined_delivery));
+        assert_eq!(quarantined.3, Some(quarantined_watch));
+        let consumed: bool = sqlx::query_scalar(
+            "SELECT consumed_at IS NOT NULL FROM provider_interactions
+             WHERE factory_id=$1 AND id=$2",
+        )
+        .bind(factory_id)
+        .bind(quarantined_interaction)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!consumed);
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]
