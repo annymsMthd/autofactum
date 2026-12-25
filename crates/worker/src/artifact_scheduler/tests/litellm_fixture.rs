@@ -18,6 +18,7 @@ enum Case {
     Disabled,
     HttpStatus,
     InvalidEnvelope,
+    InvalidPromptDetails,
     InvalidArtifact,
 }
 
@@ -143,6 +144,11 @@ async fn exercise(pool: PgPool, case: Case) {
             async move {
                 if matches!(case, Case::HttpStatus) {
                     (StatusCode::BAD_GATEWAY, Json(json!({"error":"mock-litellm-token: private peer details"})))
+                } else if matches!(case, Case::InvalidPromptDetails) {
+                    (StatusCode::OK, Json(json!({
+                        "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"private peer details"}}],
+                        "usage":{"prompt_tokens_details":{"private peer field":"mock-litellm-token"}}
+                    })))
                 } else if matches!(case, Case::InvalidEnvelope) {
                     (StatusCode::OK, Json(json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"private peer details","private peer field":"mock-litellm-token"}}]})))
                 } else {
@@ -267,6 +273,8 @@ async fn exercise(pool: PgPool, case: Case) {
                         "LiteLLM producer candidate patch rejected",
                     Case::InvalidSchema => "LiteLLM producer workflow output schema rejected",
                     Case::InvalidArtifact => "LiteLLM producer artifact format rejected",
+                    Case::InvalidPromptDetails =>
+                        "LiteLLM producer completion envelope rejected: prompt_details_unknown_field",
                     Case::InvalidEnvelope =>
                         "LiteLLM producer completion envelope rejected: message_unknown_field",
                     Case::HttpStatus => "LiteLLM producer HTTP response rejected",
@@ -334,4 +342,9 @@ async fn litellm_invalid_envelope(pool: PgPool) {
 #[sqlx::test(migrations = "../storage/migrations")]
 async fn litellm_invalid_artifact(pool: PgPool) {
     exercise(pool, Case::InvalidArtifact).await;
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn litellm_invalid_prompt_details(pool: PgPool) {
+    exercise(pool, Case::InvalidPromptDetails).await;
 }

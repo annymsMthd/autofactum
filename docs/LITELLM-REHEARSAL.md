@@ -199,3 +199,15 @@ image_tokens and video_tokens; prompt details also included null
 initial_prompt_tokens. Only absent or null placeholders are accepted at
 those locations, not even numeric zero. This reproduces a compatibility
 issue but does not identify the discarded field or establish a live pass.
+
+### Section diagnostics after ed66f1a
+
+The PR-only trial at ed66f1a + 88bd675 returned HTTP 200 and again stopped
+at envelope_unknown_field. The discarded response cannot be classified
+retroactively. Future unknown-field failures use a fixed section prefix
+plus _unknown_field: usage, prompt_details, completion_details, tool_usage,
+web_search, image_gen, image_input_details, image_output_details,
+image_settings or access_programs. Existing choice and message codes remain.
+Envelope is the root or unclassified fallback. Only the first rejected
+section is reported, never the unknown key, path, index or response values.
+This changes diagnostics only, not acceptance or retry behavior.

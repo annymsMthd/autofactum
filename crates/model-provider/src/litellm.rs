@@ -44,6 +44,26 @@ pub enum CompletionRejection {
     EnvelopeSchema,
     #[error("envelope_unknown_field")]
     EnvelopeUnknownField,
+    #[error("usage_unknown_field")]
+    UsageUnknownField,
+    #[error("prompt_details_unknown_field")]
+    PromptDetailsUnknownField,
+    #[error("completion_details_unknown_field")]
+    CompletionDetailsUnknownField,
+    #[error("tool_usage_unknown_field")]
+    ToolUsageUnknownField,
+    #[error("web_search_unknown_field")]
+    WebSearchUnknownField,
+    #[error("image_gen_unknown_field")]
+    ImageGenUnknownField,
+    #[error("image_input_details_unknown_field")]
+    ImageInputDetailsUnknownField,
+    #[error("image_output_details_unknown_field")]
+    ImageOutputDetailsUnknownField,
+    #[error("image_settings_unknown_field")]
+    ImageSettingsUnknownField,
+    #[error("access_programs_unknown_field")]
+    AccessProgramsUnknownField,
     #[error("envelope_duplicate_field")]
     EnvelopeDuplicateField,
     #[error("envelope_metadata_type")]
@@ -284,15 +304,30 @@ fn classify_completion_error(
     let finish_null = detail.starts_with("invalid type: null,");
     let mut path = error.path().iter();
     if unknown {
-        return match (path.next(), path.next(), path.next(), path.next()) {
-            (Some(Map { key }), Some(Seq { .. }), Some(Map { key: message }), Some(_))
-                if key == "choices" && message == "message" =>
-            {
-                MessageUnknownField
-            }
-            (Some(Map { key }), Some(Seq { .. }), _, None) if key == "choices" => {
-                ChoiceUnknownField
-            }
+        // Drop the unknown leaf. Match only known parent sections; never
+        // format a peer-controlled key, index, or path into a diagnostic.
+        let parents: Vec<_> = path
+            .by_ref()
+            .take(error.path().iter().len().saturating_sub(1))
+            .map(|segment| match segment {
+                Map { key } => key.as_str(),
+                Seq { .. } => "[]",
+                _ => "",
+            })
+            .collect();
+        return match parents.as_slice() {
+            ["choices", "[]", "message"] => MessageUnknownField,
+            ["choices", "[]"] => ChoiceUnknownField,
+            ["usage"] => UsageUnknownField,
+            ["usage", "prompt_tokens_details"] => PromptDetailsUnknownField,
+            ["usage", "completion_tokens_details"] => CompletionDetailsUnknownField,
+            ["tool_usage"] => ToolUsageUnknownField,
+            ["tool_usage", "web_search"] => WebSearchUnknownField,
+            ["tool_usage", "image_gen"] => ImageGenUnknownField,
+            ["tool_usage", "image_gen", "input_tokens_details"] => ImageInputDetailsUnknownField,
+            ["tool_usage", "image_gen", "output_tokens_details"] => ImageOutputDetailsUnknownField,
+            ["image"] => ImageSettingsUnknownField,
+            ["access_programs"] => AccessProgramsUnknownField,
             _ => EnvelopeUnknownField,
         };
     }
@@ -704,6 +739,34 @@ mod tests {
 
         let check = |v: &Value| validate_completion(&serde_json::to_vec(v).unwrap(), KEY);
         assert_eq!(check(&body).unwrap(), "fixture");
+        for (section, code) in [
+            ("/usage", "usage_unknown_field"),
+            (
+                "/usage/prompt_tokens_details",
+                "prompt_details_unknown_field",
+            ),
+            (
+                "/usage/completion_tokens_details",
+                "completion_details_unknown_field",
+            ),
+            ("/tool_usage", "tool_usage_unknown_field"),
+            ("/tool_usage/web_search", "web_search_unknown_field"),
+            ("/tool_usage/image_gen", "image_gen_unknown_field"),
+            (
+                "/tool_usage/image_gen/input_tokens_details",
+                "image_input_details_unknown_field",
+            ),
+            (
+                "/tool_usage/image_gen/output_tokens_details",
+                "image_output_details_unknown_field",
+            ),
+            ("/image", "image_settings_unknown_field"),
+            ("/access_programs", "access_programs_unknown_field"),
+        ] {
+            let mut invalid = body.clone();
+            invalid.pointer_mut(section).unwrap()["private.peer/field"] = json!(KEY);
+            assert_eq!(check(&invalid).unwrap_err().to_string(), code, "{section}");
+        }
         for path in [
             "/usage",
             "/usage/prompt_tokens_details",
