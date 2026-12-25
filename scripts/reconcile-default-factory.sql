@@ -148,6 +148,24 @@ BEGIN
     END IF;
 
     SELECT count(*) INTO violations
+      FROM pg_constraint
+     WHERE connamespace = 'public'::regnamespace
+       AND conname LIKE 'af_path_%'
+       AND contype = 'f'
+       AND confdeltype = 'r'
+       AND NOT condeferrable
+       AND NOT condeferred;
+    IF violations <> 29 THEN
+        RAISE EXCEPTION 'Factory path foreign-key definitions are inconsistent: expected 29, found %',
+            violations;
+    END IF;
+
+    SELECT autofactum_factory_path_orphan_count() INTO violations;
+    IF violations <> 0 THEN
+        RAISE EXCEPTION 'orphaned declarative Factory paths: %', violations;
+    END IF;
+
+    SELECT count(*) INTO violations
       FROM (
         VALUES
           ('af_path_26', 'approval_attestations',

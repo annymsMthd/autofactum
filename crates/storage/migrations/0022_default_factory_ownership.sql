@@ -828,6 +828,60 @@ IMMUTABLE
 PARALLEL SAFE
 AS $$ SELECT 34 $$;
 
+CREATE FUNCTION autofactum_factory_path_orphan_count()
+RETURNS bigint
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+    path record;
+    orphaned bigint;
+    total bigint := 0;
+BEGIN
+    FOR path IN
+        SELECT constraint_state.conname,
+               constraint_state.conrelid::regclass AS child_table,
+               constraint_state.confrelid::regclass AS parent_table,
+               string_agg(
+                   format('child.%I = parent.%I', child_column.attname, parent_column.attname),
+                   ' AND ' ORDER BY key_column.ordinality
+               ) AS join_clause,
+               string_agg(
+                   format('child.%I IS NOT NULL', child_column.attname),
+                   ' AND ' ORDER BY key_column.ordinality
+               ) AS nonnull_clause
+          FROM pg_constraint constraint_state
+          CROSS JOIN LATERAL unnest(constraint_state.conkey, constraint_state.confkey)
+              WITH ORDINALITY AS key_column(child_number, parent_number, ordinality)
+          JOIN pg_attribute child_column
+            ON child_column.attrelid = constraint_state.conrelid
+           AND child_column.attnum = key_column.child_number
+          JOIN pg_attribute parent_column
+            ON parent_column.attrelid = constraint_state.confrelid
+           AND parent_column.attnum = key_column.parent_number
+         WHERE constraint_state.connamespace = 'public'::regnamespace
+           AND constraint_state.conname LIKE 'af_path_%'
+           AND constraint_state.contype = 'f'
+         GROUP BY constraint_state.conname, constraint_state.conrelid,
+                  constraint_state.confrelid
+    LOOP
+        EXECUTE format(
+            'SELECT count(*) FROM %s child
+              WHERE %s
+                AND NOT EXISTS (
+                    SELECT 1 FROM %s parent WHERE %s
+                )',
+            path.child_table,
+            path.nonnull_clause,
+            path.parent_table,
+            path.join_clause
+        ) INTO orphaned;
+        total := total + orphaned;
+    END LOOP;
+    RETURN total;
+END;
+$$;
+
 -- Uniqueness that identifies operational records is scoped to a Factory.
 ALTER TABLE approval_attestations
     DROP CONSTRAINT approval_attestations_source_adapter_provider_interaction_i_key,

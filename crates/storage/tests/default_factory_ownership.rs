@@ -554,6 +554,46 @@ async fn discord_lifecycle_registry_keys_are_immutable_across_stale_snapshots(po
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn reconciliation_counts_declarative_orphans_after_triggers_are_reenabled(pool: PgPool) {
+    let mut database = pool.acquire().await.unwrap();
+    let factory_id: Uuid = sqlx::query_scalar("SELECT autofactum_default_factory_id()")
+        .fetch_one(&mut *database)
+        .await
+        .unwrap();
+    let clean: i64 = sqlx::query_scalar("SELECT autofactum_factory_path_orphan_count()")
+        .fetch_one(&mut *database)
+        .await
+        .unwrap();
+    assert_eq!(clean, 0);
+
+    sqlx::query("SET session_replication_role = replica")
+        .execute(&mut *database)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO discord_connections
+            (id, application_id, public_key, bot_token_sha256, factory_id)
+         VALUES('orphaned-connection', '1', $1, $2, $3)",
+    )
+    .bind([1_u8; 32].as_slice())
+    .bind([2_u8; 32].as_slice())
+    .bind(factory_id)
+    .execute(&mut *database)
+    .await
+    .unwrap();
+    sqlx::query("SET session_replication_role = origin")
+        .execute(&mut *database)
+        .await
+        .unwrap();
+
+    let orphaned: i64 = sqlx::query_scalar("SELECT autofactum_factory_path_orphan_count()")
+        .fetch_one(&mut *database)
+        .await
+        .unwrap();
+    assert_eq!(orphaned, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn service_schema_verification_accepts_exact_set_and_refuses_pending(pool: PgPool) {
     autofactum_storage::verify_schema(&pool).await.unwrap();
 
