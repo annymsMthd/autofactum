@@ -42,11 +42,15 @@ impl DiscordApiState {
     }
 
     pub async fn readiness(&self) -> Result<Value, DiscordApiError> {
+        let factory_id = default_factory_id(&self.pool).await?;
         let rows = sqlx::query(
             "SELECT connection_id FROM discord_connection_lifecycle
+             WHERE factory_id = $1 AND quarantine_reason IS NULL
              UNION SELECT id AS connection_id FROM discord_connections
+             WHERE factory_id = $1
              ORDER BY connection_id",
         )
+        .bind(factory_id)
         .fetch_all(&self.pool)
         .await?;
         if rows.is_empty() {
@@ -112,11 +116,13 @@ pub fn router(state: DiscordApiState) -> Router {
 pub(super) async fn list_connections(
     State(state): State<DiscordApiState>,
 ) -> Result<Json<Value>, DiscordApiError> {
+    let factory_id = default_factory_id(&state.pool).await?;
     let rows = sqlx::query(
-        "SELECT connection_id FROM discord_connection_lifecycle
-         UNION SELECT id AS connection_id FROM discord_connections
+        "SELECT connection_id FROM discord_connection_lifecycle WHERE factory_id = $1
+         UNION SELECT id AS connection_id FROM discord_connections WHERE factory_id = $1
          ORDER BY connection_id",
     )
+    .bind(factory_id)
     .fetch_all(&state.pool)
     .await?;
 
@@ -157,34 +163,24 @@ async fn configure(
     request: ConfigureDiscordConnection,
     rotating: bool,
 ) -> Result<Json<Value>, DiscordApiError> {
+    let factory_id = default_factory_id(&state.pool).await?;
     let previous: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM discord_connection_lifecycle WHERE connection_id = $1",
+        "SELECT status FROM discord_connection_lifecycle
+         WHERE factory_id = $1 AND connection_id = $2 AND quarantine_reason IS NULL",
     )
+    .bind(factory_id)
     .bind(connection_id)
     .fetch_optional(&state.pool)
     .await?;
 
-    if rotating {
-        if previous.as_deref() != Some("ready") && previous.as_deref() != Some("invalid") {
-            return Err(DiscordApiError::Conflict(
-                "Discord connection is not available for rotation".into(),
-            ));
-        }
-        set_lifecycle(&state.pool, connection_id, "rotating").await?;
+    if rotating && previous.as_deref() != Some("ready") && previous.as_deref() != Some("invalid") {
+        return Err(DiscordApiError::Conflict(
+            "Discord connection is not available for rotation".into(),
+        ));
     }
 
-    match state.service.configure(connection_id, request).await {
-        Ok(_) => {
-            set_lifecycle(&state.pool, connection_id, "ready").await?;
-            Ok(Json(connection_settings(state, connection_id).await?))
-        }
-        Err(error) => {
-            if rotating && let Some(previous) = previous {
-                set_lifecycle(&state.pool, connection_id, &previous).await?;
-            }
-            Err(error.into())
-        }
-    }
+    state.service.configure(connection_id, request).await?;
+    Ok(Json(connection_settings(state, connection_id).await?))
 }
 
 async fn disconnect_connection(
@@ -192,7 +188,6 @@ async fn disconnect_connection(
     Path(connection_id): Path<String>,
 ) -> Result<Json<Value>, DiscordApiError> {
     state.service.disconnect(&connection_id).await?;
-    set_lifecycle(&state.pool, &connection_id, "disconnected").await?;
     Ok(Json(connection_settings(&state, &connection_id).await?))
 }
 
@@ -200,39 +195,42 @@ async fn connection_settings(
     state: &DiscordApiState,
     connection_id: &str,
 ) -> Result<Value, DiscordApiError> {
-    let lifecycle: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM discord_connection_lifecycle WHERE connection_id = $1",
+    let factory_id = default_factory_id(&state.pool).await?;
+    let lifecycle = sqlx::query(
+        "SELECT status, quarantine_reason FROM discord_connection_lifecycle
+         WHERE factory_id = $1 AND connection_id = $2",
     )
+    .bind(factory_id)
     .bind(connection_id)
     .fetch_optional(&state.pool)
     .await?;
+    if let Some(row) = lifecycle.as_ref() {
+        let quarantine_reason: Option<String> = row.try_get("quarantine_reason")?;
+        if quarantine_reason.is_some() {
+            return Ok(json!({
+                "id": connection_id,
+                "status": row.try_get::<String, _>("status")?,
+                "quarantined": true
+            }));
+        }
+    }
 
     let settings = state.service.settings(connection_id).await?;
     let mut value = serde_json::to_value(settings)?;
-    if matches!(lifecycle.as_deref(), Some("rotating" | "disconnected")) {
-        value["status"] = json!(lifecycle);
-    } else if value["status"] == "invalid" {
-        set_lifecycle(&state.pool, connection_id, "invalid").await?;
+    if let Some(row) = lifecycle {
+        let status: String = row.try_get("status")?;
+        if matches!(status.as_str(), "rotating" | "disconnected") {
+            value["status"] = json!(status);
+        }
     }
     Ok(value)
 }
 
-async fn set_lifecycle(
-    pool: &PgPool,
-    connection_id: &str,
-    status: &str,
-) -> Result<(), DiscordApiError> {
-    sqlx::query(
-        "INSERT INTO discord_connection_lifecycle (connection_id, status)
-         VALUES ($1, $2)
-         ON CONFLICT (connection_id) DO UPDATE SET
-            status = EXCLUDED.status, updated_at = now()",
-    )
-    .bind(connection_id)
-    .bind(status)
-    .execute(pool)
-    .await?;
-    Ok(())
+async fn default_factory_id(pool: &PgPool) -> Result<Uuid, DiscordApiError> {
+    sqlx::query_scalar("SELECT id FROM factories WHERE slug = 'default' AND is_default AND enabled")
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| DiscordApiError::Discord(DiscordError::FactoryScopeUnavailable))
 }
 
 #[derive(Debug, Deserialize)]
@@ -457,9 +455,16 @@ mod tests {
     async fn disconnected_tombstone_is_distinct_from_never_configured(pool: PgPool) {
         let directory = tempfile::tempdir().unwrap();
         let state = DiscordApiState::new(pool.clone(), directory.path().into()).unwrap();
-        set_lifecycle(&pool, "production", "disconnected")
-            .await
-            .unwrap();
+        let factory_id = default_factory_id(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO discord_connection_lifecycle
+                (connection_id, status, factory_id)
+             VALUES ('production', 'disconnected', $1)",
+        )
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
         let disconnected = connection_settings(&state, "production").await.unwrap();
         let absent = connection_settings(&state, "other").await.unwrap();
         assert_eq!(disconnected["status"], "disconnected");

@@ -1355,6 +1355,18 @@ mod tests {
             "Discord approval destination is not ready or allowlisted"
         );
 
+        let factory_id: uuid::Uuid = sqlx::query_scalar("SELECT autofactum_default_factory_id()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO discord_connection_lifecycle(connection_id, status, factory_id)
+             VALUES('production', 'disconnected', $1)",
+        )
+        .bind(factory_id)
+        .execute(&pool)
+        .await
+        .unwrap();
         let approval_scope = DiscordApprovalScopeRecord {
             connection: "production".into(),
             guild_id: "456".into(),

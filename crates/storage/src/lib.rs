@@ -2652,19 +2652,19 @@ mod tests {
     #[sqlx::test(migrations = "./migrations")]
     async fn automation_discord_scope_is_durable_and_must_remain_allowlisted(pool: PgPool) {
         sqlx::query(
+            "INSERT INTO discord_connection_lifecycle (connection_id, status)
+             VALUES ('production', 'ready')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
             "INSERT INTO discord_connections
                 (id, application_id, public_key, bot_token_sha256)
              VALUES ('production', '123', $1, $2)",
         )
         .bind(vec![1_u8; 32])
         .bind(vec![2_u8; 32])
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO discord_connection_lifecycle (connection_id, status)
-             VALUES ('production', 'ready')",
-        )
         .execute(&pool)
         .await
         .unwrap();

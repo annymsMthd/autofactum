@@ -55,7 +55,7 @@ BEGIN
         ) AS inventory(table_name, stable_order)
     LOOP
         EXECUTE format(
-            'SELECT count(*), md5(COALESCE(jsonb_agg(to_jsonb(t) - ''factory_id'' ORDER BY %s)::text, ''[]'')) FROM %I t',
+            'SELECT count(*), md5(COALESCE(jsonb_agg(to_jsonb(t) - ARRAY[''factory_id'', ''quarantine_reason''] ORDER BY %s)::text, ''[]'')) FROM %I t',
             item.stable_order,
             item.table_name
         ) INTO rows, digest;

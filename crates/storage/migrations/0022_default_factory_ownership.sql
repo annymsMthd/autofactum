@@ -291,16 +291,18 @@ WITH connection_sources(connection_id, credential_backed) AS (
     UNION ALL SELECT approval_connection_id, false FROM automation_settings
         WHERE approval_connection_id IS NOT NULL
     UNION ALL SELECT source_connection_id, false FROM approval_attestations
-        WHERE source_connection_id IS NOT NULL
+        WHERE source_connection_id IS NOT NULL AND source_adapter = 'discord'
     UNION ALL SELECT connection_id, false FROM discord_connection_destinations
     UNION ALL SELECT connection_id, false FROM discord_reaction_watches
     UNION ALL SELECT discord_connection_id, false FROM human_approval_gates
         WHERE discord_connection_id IS NOT NULL
     UNION ALL SELECT connection_id, false FROM provider_deliveries
+        WHERE provider = 'discord'
     UNION ALL SELECT connection_id, false FROM provider_identity_links
-        WHERE connection_id IS NOT NULL
+        WHERE connection_id IS NOT NULL AND provider = 'discord'
     UNION ALL SELECT connection_id, false FROM provider_identity_verifications
     UNION ALL SELECT connection_id, false FROM provider_interactions
+        WHERE provider = 'discord'
 ), classified AS (
     SELECT connection_id,
            bool_or(credential_backed) AS credential_backed,
@@ -329,7 +331,18 @@ ON CONFLICT (connection_id) DO UPDATE SET
         discord_connection_lifecycle.quarantine_reason
     ),
     factory_id = EXCLUDED.factory_id,
-    updated_at = now();
+    updated_at = CASE
+        WHEN (
+            EXCLUDED.quarantine_reason IS NOT NULL
+            AND discord_connection_lifecycle.status IN ('ready', 'rotating')
+        ) OR discord_connection_lifecycle.quarantine_reason IS DISTINCT FROM
+             COALESCE(
+                 EXCLUDED.quarantine_reason,
+                 discord_connection_lifecycle.quarantine_reason
+             )
+        THEN now()
+        ELSE discord_connection_lifecycle.updated_at
+    END;
 
 ALTER TABLE approval_attestations
     ALTER COLUMN factory_id SET NOT NULL,
@@ -644,9 +657,6 @@ ALTER TABLE workflow_runs
         REFERENCES blueprint_versions(factory_id, id) ON DELETE RESTRICT;
 
 
-ALTER TABLE approval_attestations
-    ADD CONSTRAINT af_path_26 FOREIGN KEY (factory_id, source_connection_id)
-        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
 ALTER TABLE automation_settings
     ADD CONSTRAINT af_path_27 FOREIGN KEY (factory_id, approval_connection_id)
         REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
@@ -656,17 +666,8 @@ ALTER TABLE discord_reaction_watches
 ALTER TABLE human_approval_gates
     ADD CONSTRAINT af_path_29 FOREIGN KEY (factory_id, discord_connection_id)
         REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
-ALTER TABLE provider_deliveries
-    ADD CONSTRAINT af_path_30 FOREIGN KEY (factory_id, connection_id)
-        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
-ALTER TABLE provider_identity_links
-    ADD CONSTRAINT af_path_31 FOREIGN KEY (factory_id, connection_id)
-        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
 ALTER TABLE provider_identity_verifications
     ADD CONSTRAINT af_path_32 FOREIGN KEY (factory_id, connection_id)
-        REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
-ALTER TABLE provider_interactions
-    ADD CONSTRAINT af_path_33 FOREIGN KEY (factory_id, connection_id)
         REFERENCES discord_connection_lifecycle(factory_id, connection_id) ON DELETE RESTRICT;
 -- Uniqueness that identifies operational records is scoped to a Factory.
 ALTER TABLE approval_attestations
