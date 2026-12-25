@@ -55,8 +55,10 @@ def hashed(token):
 
 def grant(token, repository, lifetime):
     assert sql(f"""INSERT INTO candidate_evidence_read_grants
-        (token_sha256, run_id, repository, expires_at)
-        VALUES (decode('{hashed(token)}','hex'), '{run}', '{repository}', now() + interval '{lifetime}')
+        (token_sha256, run_id, repository, expires_at, factory_id)
+        SELECT decode('{hashed(token)}','hex'), id, '{repository}',
+               now() + interval '{lifetime}', factory_id
+        FROM workflow_runs WHERE id = '{run}'
         RETURNING 1;""") == "1"
 
 def check_private(path, token, expected):
@@ -174,9 +176,13 @@ try:
     browser_input(browser, "restored")
     browser_checkpoint(browser, "browser-restored-opened")
 
-    assert sql(f"""DELETE FROM candidate_evidence_read_grants
-        WHERE token_sha256 = decode('{hashed(reviewer)}','hex')
-        AND run_id = '{run}' AND repository = 'fixture/repo' RETURNING 1;""") == "1"
+    assert sql(f"""DELETE FROM candidate_evidence_read_grants grant_row
+        USING workflow_runs run_row
+        WHERE grant_row.factory_id = run_row.factory_id
+        AND grant_row.run_id = run_row.id
+        AND grant_row.token_sha256 = decode('{hashed(reviewer)}','hex')
+        AND run_row.id = '{run}' AND grant_row.repository = 'fixture/repo'
+        RETURNING 1;""") == "1"
     browser_input(browser, "revoked")
     for path in (catalog, image, legacy):
         check_private(path, reviewer, 404)
