@@ -5,6 +5,7 @@ pub(super) use publication::candidate_pr_node;
 
 mod litellm;
 mod provision;
+mod validation_scope;
 pub(crate) use provision::CandidateProvision;
 
 use super::*;

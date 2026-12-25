@@ -237,6 +237,9 @@ impl CandidateProvision {
             || (marked && file.text_paths.len() != 1)
             || !file.profile.is_admitted()
             || docker_review_workflow(bundle) != file.docker_review.is_some()
+            || (file.docker_review.is_some()
+                && !super::validation_scope::Scope::Frontend
+                    .covers(file.text_paths.iter().map(String::as_str)))
             || file.docker_review.as_ref().is_some_and(|docker| {
                 docker.grant_id.is_nil()
                     || !docker.slot.is_absolute()
