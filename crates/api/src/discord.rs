@@ -4,6 +4,7 @@ use autofactum_discord_adapter::{
     ConfigureDiscordConnection, DiscordConnectionService, DiscordError, DiscordReactionService,
     HttpDiscordApi, MessageDestination, TrustError,
 };
+use autofactum_storage::PgRunRepository;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -19,30 +20,38 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct DiscordApiState {
     pool: PgPool,
+    repository: PgRunRepository,
     service: Arc<DiscordConnectionService<HttpDiscordApi>>,
     trust: Arc<DiscordReactionService<HttpDiscordApi>>,
 }
 
 impl DiscordApiState {
-    pub fn new(pool: PgPool, secret_directory: PathBuf) -> anyhow::Result<Self> {
+    pub fn new(
+        pool: PgPool,
+        secret_directory: PathBuf,
+        repository: PgRunRepository,
+    ) -> anyhow::Result<Self> {
         let api = HttpDiscordApi::new().map_err(anyhow::Error::msg)?;
         Ok(Self {
-            service: Arc::new(DiscordConnectionService::new(
+            service: Arc::new(DiscordConnectionService::new_with_repository(
                 pool.clone(),
                 api.clone(),
                 secret_directory.clone(),
+                repository.clone(),
             )),
-            trust: Arc::new(DiscordReactionService::new(
+            trust: Arc::new(DiscordReactionService::new_with_repository(
                 pool.clone(),
                 api,
                 secret_directory,
+                repository.clone(),
             )),
+            repository,
             pool,
         })
     }
 
     pub async fn readiness(&self) -> Result<Value, DiscordApiError> {
-        let factory_id = default_factory_id(&self.pool).await?;
+        let factory_id = default_factory_id(&self.repository).await?;
         let rows = sqlx::query(
             "SELECT connection_id FROM discord_connection_lifecycle
              WHERE factory_id = $1 AND quarantine_reason IS NULL
@@ -119,7 +128,7 @@ pub fn router(state: DiscordApiState) -> Router {
 pub(super) async fn list_connections(
     State(state): State<DiscordApiState>,
 ) -> Result<Json<Value>, DiscordApiError> {
-    let factory_id = default_factory_id(&state.pool).await?;
+    let factory_id = default_factory_id(&state.repository).await?;
     let rows = sqlx::query(
         "SELECT connection_id FROM discord_connection_lifecycle WHERE factory_id = $1
          UNION SELECT id AS connection_id FROM discord_connections WHERE factory_id = $1
@@ -166,7 +175,7 @@ async fn configure(
     request: ConfigureDiscordConnection,
     rotating: bool,
 ) -> Result<Json<Value>, DiscordApiError> {
-    let factory_id = default_factory_id(&state.pool).await?;
+    let factory_id = default_factory_id(&state.repository).await?;
     let previous: Option<String> = sqlx::query_scalar(
         "SELECT status FROM discord_connection_lifecycle
          WHERE factory_id = $1 AND connection_id = $2 AND quarantine_reason IS NULL",
@@ -198,7 +207,7 @@ async fn connection_settings(
     state: &DiscordApiState,
     connection_id: &str,
 ) -> Result<Value, DiscordApiError> {
-    let factory_id = default_factory_id(&state.pool).await?;
+    let factory_id = default_factory_id(&state.repository).await?;
     let lifecycle = sqlx::query(
         "SELECT status, quarantine_reason FROM discord_connection_lifecycle
          WHERE factory_id = $1 AND connection_id = $2",
@@ -229,11 +238,12 @@ async fn connection_settings(
     Ok(value)
 }
 
-async fn default_factory_id(pool: &PgPool) -> Result<Uuid, DiscordApiError> {
-    sqlx::query_scalar("SELECT id FROM factories WHERE slug = 'default' AND is_default AND enabled")
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| DiscordApiError::Discord(DiscordError::FactoryScopeUnavailable))
+async fn default_factory_id(repository: &PgRunRepository) -> Result<Uuid, DiscordApiError> {
+    repository
+        .factory_id()
+        .await
+        .map(|id| id.into_uuid())
+        .map_err(|_| DiscordApiError::Discord(DiscordError::FactoryScopeUnavailable))
 }
 
 #[derive(Debug, Deserialize)]
@@ -356,7 +366,7 @@ async fn run_deliveries(
 ) -> Result<Json<Value>, DiscordApiError> {
     let run_id = Uuid::parse_str(&run_id)
         .map_err(|_| DiscordApiError::BadRequest("run identifier is invalid".into()))?;
-    let factory_id = default_factory_id(&state.pool).await?;
+    let factory_id = default_factory_id(&state.repository).await?;
     let rows = sqlx::query(
         "SELECT node_id, provider, connection_id, destination, request_sha256,
                 status, provider_message_id, created_at, updated_at
@@ -460,8 +470,13 @@ mod tests {
     #[sqlx::test(migrations = "../storage/migrations")]
     async fn disconnected_tombstone_is_distinct_from_never_configured(pool: PgPool) {
         let directory = tempfile::tempdir().unwrap();
-        let state = DiscordApiState::new(pool.clone(), directory.path().into()).unwrap();
-        let factory_id = default_factory_id(&pool).await.unwrap();
+        let state = DiscordApiState::new(
+            pool.clone(),
+            directory.path().into(),
+            PgRunRepository::new(pool.clone()),
+        )
+        .unwrap();
+        let factory_id = default_factory_id(&state.repository).await.unwrap();
         sqlx::query(
             "INSERT INTO discord_connection_lifecycle
                 (connection_id, status, factory_id)

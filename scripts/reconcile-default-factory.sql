@@ -162,7 +162,7 @@ BEGIN
     END IF;
 
     SELECT md5(string_agg(
-               conname || ':' || pg_get_constraintdef(oid, true),
+               conrelid::regclass::text || ':' || conname || ':' || pg_get_constraintdef(oid, true),
                E'\n' ORDER BY conname
            ))
       INTO path_definition_digest
@@ -170,7 +170,7 @@ BEGIN
      WHERE connamespace = 'public'::regnamespace
        AND conname LIKE 'af_path_%'
        AND contype = 'f';
-    IF path_definition_digest <> '33810e963c65626a35cde12d91c4b355' THEN
+    IF path_definition_digest <> '5e4c83af15c7bbf48808217e1b3281b9' THEN
         RAISE EXCEPTION 'Factory path foreign-key definition digest is inconsistent';
     END IF;
 

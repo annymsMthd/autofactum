@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use autofactum_storage::PgRunRepository;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -276,6 +277,7 @@ pub enum ReactionPollOutcome {
 #[derive(Clone)]
 pub struct DiscordReactionService<A> {
     pool: PgPool,
+    repository: PgRunRepository,
     api: A,
     connections: DiscordConnectionService<A>,
 }
@@ -285,21 +287,36 @@ where
     A: Clone + DiscordControlPort + DiscordReactionPort,
 {
     pub fn new(pool: PgPool, api: A, secret_directory: PathBuf) -> Self {
+        let repository = PgRunRepository::new(pool.clone());
+        Self::new_with_repository(pool, api, secret_directory, repository)
+    }
+
+    #[must_use]
+    pub fn new_with_repository(
+        pool: PgPool,
+        api: A,
+        secret_directory: PathBuf,
+        repository: PgRunRepository,
+    ) -> Self {
         Self {
             pool: pool.clone(),
-            connections: DiscordConnectionService::new(pool, api.clone(), secret_directory),
+            repository: repository.clone(),
+            connections: DiscordConnectionService::new_with_repository(
+                pool,
+                api.clone(),
+                secret_directory,
+                repository,
+            ),
             api,
         }
     }
 
     async fn factory_id(&self) -> Result<Uuid, TrustError> {
-        sqlx::query_scalar(
-            "SELECT id FROM factories
-             WHERE slug = 'default' AND is_default AND enabled",
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(TrustError::FactoryScopeUnavailable)
+        self.repository
+            .factory_id()
+            .await
+            .map(|id| id.into_uuid())
+            .map_err(|_| TrustError::FactoryScopeUnavailable)
     }
 
     pub async fn create_human(&self, display_name: &str) -> Result<Uuid, TrustError> {

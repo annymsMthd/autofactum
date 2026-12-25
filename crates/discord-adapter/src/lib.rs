@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use autofactum_storage::PgRunRepository;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -284,6 +285,7 @@ pub struct ConfigureDiscordConnection {
 #[derive(Clone)]
 pub struct DiscordConnectionService<A> {
     pool: PgPool,
+    repository: PgRunRepository,
     api: A,
     secret_directory: PathBuf,
 }
@@ -291,8 +293,20 @@ pub struct DiscordConnectionService<A> {
 impl<A: DiscordControlPort> DiscordConnectionService<A> {
     #[must_use]
     pub fn new(pool: PgPool, api: A, secret_directory: PathBuf) -> Self {
+        let repository = PgRunRepository::new(pool.clone());
+        Self::new_with_repository(pool, api, secret_directory, repository)
+    }
+
+    #[must_use]
+    pub fn new_with_repository(
+        pool: PgPool,
+        api: A,
+        secret_directory: PathBuf,
+        repository: PgRunRepository,
+    ) -> Self {
         Self {
             pool,
+            repository,
             api,
             secret_directory,
         }
@@ -724,13 +738,11 @@ impl<A: DiscordControlPort> DiscordConnectionService<A> {
     }
 
     async fn factory_id(&self) -> Result<uuid::Uuid, DiscordError> {
-        sqlx::query_scalar(
-            "SELECT id FROM factories
-             WHERE slug = 'default' AND is_default AND enabled",
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(DiscordError::FactoryScopeUnavailable)
+        self.repository
+            .factory_id()
+            .await
+            .map(|id| id.into_uuid())
+            .map_err(|_| DiscordError::FactoryScopeUnavailable)
     }
 
     fn secret_path(&self, connection_id: &str) -> PathBuf {

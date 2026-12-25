@@ -94,6 +94,7 @@ impl ApiState {
         let discord = discord::DiscordApiState::new(
             pool.clone(),
             PathBuf::from("/var/lib/autofactum/secrets"),
+            repository.clone(),
         )
         .expect("Discord HTTP client must initialize");
         Self {
