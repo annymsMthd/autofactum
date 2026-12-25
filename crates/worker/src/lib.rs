@@ -75,8 +75,17 @@ pub fn candidate_workflow(bundle: &WorkflowBundle) -> bool {
             .contains_key(CANDIDATE_TEST_ANNOTATION)
 }
 
-fn validate_merge_boundary(isolated_pr_only: bool, workflow: &Workflow) -> Result<(), HarnessError> {
-    if isolated_pr_only && workflow.spec.nodes.iter().any(|node| node.machine == "github.merge") {
+fn validate_merge_boundary(
+    isolated_pr_only: bool,
+    workflow: &Workflow,
+) -> Result<(), HarnessError> {
+    if isolated_pr_only
+        && workflow
+            .spec
+            .nodes
+            .iter()
+            .any(|node| node.machine == "github.merge")
+    {
         return Err(HarnessError::MergeOutsidePrOnlyBoundary);
     }
     Ok(())

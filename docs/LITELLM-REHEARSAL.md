@@ -282,3 +282,15 @@ but stopped at the pending private diff assertion inherited from 88bd675
 even for a LiteLLM-generated description. Both the changed path and exact
 producer-specific replacement should be checked. No combined approval,
 restart recovery or simulated PR success is claimed.
+
+### Combined private review pass — eb632d0
+
+The private diff assertion now checks both file headers and the exact
+removed and added lines for the selected producer. The mock rehearsal
+passed in 118.48 s. One isolated PR-only LiteLLM run stopped at the exact
+OCR check; a fresh isolated run passed unchanged in 124.17 s, including
+one generation, pinned patch, Docker OCR, private inspection, certificate
+denials and approval, one simulated PR write sequence and restart without
+resubmission. Screenshot SHA-256:
+5bd0638864cdf6fe691e1dc1f7cc2373415a78f34141120305a2154247074dda.
+Disposable resources were removed. This is not live GitHub acceptance.
