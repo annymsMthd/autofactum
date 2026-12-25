@@ -31,6 +31,26 @@ catalog = run_path + "/review-evidence"
 image = catalog + f"/80/{head}/review.png"
 legacy = catalog + "/review.png"
 changed_head = "f" * 40
+foreign_branch = (
+    f"autofactum/artifact-{uuid.UUID(foreign_run).hex}-"
+    f"{hashlib.sha256(b'pr').hexdigest()}"
+)
+foreign_pull = root / "pr" / "foreign-pull.json"
+foreign_pull.write_text(json.dumps({
+    "number": 81,
+    "state": "open",
+    "head": {
+        "sha": head,
+        "ref": foreign_branch,
+        "repo": {"full_name": "fixture/repo"},
+    },
+    "base": {
+        "sha": "c" * 40,
+        "ref": "main",
+        "repo": {"full_name": "fixture/repo"},
+    },
+}))
+foreign_pull.chmod(0o600)
 
 def request(path, token=None, context=tls):
     headers = {} if token is None else {"Authorization": f"Bearer {token}"}
