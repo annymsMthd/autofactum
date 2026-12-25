@@ -22,7 +22,7 @@ Immediately before submission, the executor reloads the immutable approve attest
 - an eligible human approver distinct from the pull-request author; and
 - a merge identity distinct from both the author and approver.
 
-The provider request uses GitHub's `sha` merge precondition. Autofactum never force-pushes, updates the branch, overrides reviews or checks, or bypasses branch protection.
+The provider request uses GitHub's `sha` merge precondition. The github.merge executor never updates the branch or grants revision authority. A distinct revision executor requires explicit, scoped authorization and an atomic expected-head, fast-forward-only update of the existing PR branch. Autofactum never force-pushes, overrides reviews or checks, or bypasses branch protection.
 
 Before the provider request, PostgreSQL records a unique reservation and transitions it to `submitting`. Only the worker that performs that transition may submit. Autofactum does not assume GitHub supports an idempotency key for this endpoint.
 
