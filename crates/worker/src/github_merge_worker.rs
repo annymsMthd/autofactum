@@ -231,7 +231,7 @@ where
                      expected_head_sha, approval_attestation_id, idempotency_key,
                      required_checks, observed_head_sha, merge_identity_subject)
                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-                 ON CONFLICT (run_id, node_id) DO NOTHING RETURNING id",
+                 ON CONFLICT (factory_id, run_id, node_id) DO NOTHING RETURNING id",
             )
             .bind(execution_id)
             .bind(run.id.into_uuid())

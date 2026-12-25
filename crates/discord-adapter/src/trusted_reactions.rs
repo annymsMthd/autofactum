@@ -543,7 +543,7 @@ where
             "INSERT INTO discord_reaction_watches
              (id, connection_id, guild_id, channel_id, thread_id, provider_message_id)
              VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (connection_id, provider_message_id) DO UPDATE
+             ON CONFLICT (factory_id, connection_id, provider_message_id) DO UPDATE
              SET updated_at = discord_reaction_watches.updated_at
              RETURNING id, guild_id, channel_id, thread_id",
         )
@@ -678,7 +678,7 @@ where
               provider_subject, kind, outcome, emoji, human_identity_id, trusted)
              VALUES ($1, 'discord', $2, $3, $4, $5, $6, $7, $8,
                      'reaction', $9, $10, $11, $12)
-             ON CONFLICT (provider, connection_id, provider_interaction_id) DO NOTHING",
+             ON CONFLICT (factory_id, provider, connection_id, provider_interaction_id) DO NOTHING",
         )
         .bind(Uuid::now_v7())
         .bind(connection_id)

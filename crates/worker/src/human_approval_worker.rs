@@ -391,7 +391,7 @@ where
                 (id, run_id, node_id, provider, connection_id, idempotency_key,
                  destination, request_sha256)
              VALUES ($1, $2, $3, 'discord', $4, $5, $6, $7)
-             ON CONFLICT (provider, idempotency_key) DO NOTHING
+             ON CONFLICT (factory_id, provider, idempotency_key) DO NOTHING
              RETURNING id",
         )
         .bind(Uuid::now_v7())
