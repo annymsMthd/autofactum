@@ -252,3 +252,14 @@ ephemeral_5m_input_tokens and ephemeral_1h_input_tokens; FastAPI can keep
 them as null. Only those null placeholders are permitted. Cache aliases
 remain paired and zero when present. Malformed objects still report the
 fixed rejection code. This is offline evidence only.
+
+### Usage diagnostics after a14786f
+
+The isolated run returned usage_unknown_field. This identifies the first
+rejection's section only, not its name or whether the cache lifetime object
+was present. The cached gateway's synthetic Responses conversion and model
+dump forwarded cost, server_tool_use and additional provider extensions.
+For 15 fixed direct usage keys the parser now emits usage_rejected_<name>.
+Other extensions still emit usage_unknown_field. No extra fields are
+accepted, and arbitrary names, values and paths are not logged. PostgreSQL
+fixtures verify both the fixed server_tool_use code and the fallback.

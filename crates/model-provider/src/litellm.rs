@@ -46,6 +46,36 @@ pub enum CompletionRejection {
     EnvelopeUnknownField,
     #[error("usage_unknown_field")]
     UsageUnknownField,
+    #[error("usage_rejected_cost")]
+    UsageRejectedCost,
+    #[error("usage_rejected_server_tool_use")]
+    UsageRejectedServerToolUse,
+    #[error("usage_rejected_cache_creation_input_tokens")]
+    UsageRejectedCacheCreationInputTokens,
+    #[error("usage_rejected_cache_read_input_tokens")]
+    UsageRejectedCacheReadInputTokens,
+    #[error("usage_rejected_cache_creation")]
+    UsageRejectedCacheCreation,
+    #[error("usage_rejected_cache_write_tokens")]
+    UsageRejectedCacheWriteTokens,
+    #[error("usage_rejected_cache_creation_tokens")]
+    UsageRejectedCacheCreationTokens,
+    #[error("usage_rejected_cached_tokens")]
+    UsageRejectedCachedTokens,
+    #[error("usage_rejected_prompt_cache_hit_tokens")]
+    UsageRejectedPromptCacheHitTokens,
+    #[error("usage_rejected_prompt_cache_miss_tokens")]
+    UsageRejectedPromptCacheMissTokens,
+    #[error("usage_rejected_server_side_tool_usage_details")]
+    UsageRejectedServerSideToolUsageDetails,
+    #[error("usage_rejected_tool_usage")]
+    UsageRejectedToolUsage,
+    #[error("usage_rejected_cost_details")]
+    UsageRejectedCostDetails,
+    #[error("usage_rejected_input_tokens_cost")]
+    UsageRejectedInputTokensCost,
+    #[error("usage_rejected_output_tokens_cost")]
+    UsageRejectedOutputTokensCost,
     #[error("prompt_details_unknown_field")]
     PromptDetailsUnknownField,
     #[error("prompt_details_rejected_cache_creation_token_details")]
@@ -352,7 +382,28 @@ fn classify_completion_error(
         return match parents.as_slice() {
             ["choices", "[]", "message"] => MessageUnknownField,
             ["choices", "[]"] => ChoiceUnknownField,
-            ["usage"] => UsageUnknownField,
+            ["usage"] => match path.next() {
+                // Fixed codes only. Provider extensions can carry arbitrary key names.
+                Some(Map { key }) => match key.as_str() {
+                    "cost" => UsageRejectedCost,
+                    "server_tool_use" => UsageRejectedServerToolUse,
+                    "cache_creation_input_tokens" => UsageRejectedCacheCreationInputTokens,
+                    "cache_read_input_tokens" => UsageRejectedCacheReadInputTokens,
+                    "cache_creation" => UsageRejectedCacheCreation,
+                    "cache_write_tokens" => UsageRejectedCacheWriteTokens,
+                    "cache_creation_tokens" => UsageRejectedCacheCreationTokens,
+                    "cached_tokens" => UsageRejectedCachedTokens,
+                    "prompt_cache_hit_tokens" => UsageRejectedPromptCacheHitTokens,
+                    "prompt_cache_miss_tokens" => UsageRejectedPromptCacheMissTokens,
+                    "server_side_tool_usage_details" => UsageRejectedServerSideToolUsageDetails,
+                    "tool_usage" => UsageRejectedToolUsage,
+                    "cost_details" => UsageRejectedCostDetails,
+                    "input_tokens_cost" => UsageRejectedInputTokensCost,
+                    "output_tokens_cost" => UsageRejectedOutputTokensCost,
+                    _ => UsageUnknownField,
+                },
+                _ => UsageUnknownField,
+            },
             ["usage", "prompt_tokens_details"] => match path.next() {
                 // Diagnostic only: these fields remain forbidden. Never echo arbitrary keys.
                 Some(Map { key }) => match key.as_str() {
@@ -825,6 +876,62 @@ mod tests {
             r#""ephemeral_30m_input_tokens":0,"ephemeral_30m_input_tokens":0"#,
         );
         assert!(validate_completion(duplicate.as_bytes(), KEY).is_err());
+    }
+
+    #[test]
+    fn litellm_usage_diagnostics_reject_and_redact_extensions() {
+        let reject = |field: &str, value: Value| {
+            let mut body = completion("private peer details");
+            body["usage"] = json!({(field):value});
+            validate_completion(&serde_json::to_vec(&body).unwrap(), KEY).unwrap_err()
+        };
+        for field in [
+            "cost",
+            "server_tool_use",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation",
+            "cache_write_tokens",
+            "cache_creation_tokens",
+            "cached_tokens",
+            "prompt_cache_hit_tokens",
+            "prompt_cache_miss_tokens",
+            "server_side_tool_usage_details",
+            "tool_usage",
+            "cost_details",
+            "input_tokens_cost",
+            "output_tokens_cost",
+        ] {
+            for value in [
+                Value::Null,
+                json!(0),
+                json!(KEY),
+                json!({"private peer field":KEY}),
+            ] {
+                assert_eq!(
+                    reject(field, value).to_string(),
+                    format!("usage_rejected_{field}")
+                );
+            }
+        }
+        for field in [
+            KEY,
+            "cost.private",
+            "cost\nsecret",
+            "server_tool_use/secret",
+            "Cost",
+        ] {
+            assert_eq!(
+                reject(field, json!(KEY)),
+                CompletionRejection::UsageUnknownField
+            );
+        }
+        let mut body = completion("fixture");
+        body["usage"] = json!({"prompt_tokens_details":{"cost":0}});
+        assert_eq!(
+            validate_completion(&serde_json::to_vec(&body).unwrap(), KEY),
+            Err(CompletionRejection::PromptDetailsUnknownField)
+        );
     }
 
     #[test]

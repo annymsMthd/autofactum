@@ -20,6 +20,8 @@ enum Case {
     InvalidEnvelope,
     InvalidPromptDetails,
     KnownPromptField,
+    KnownUsageField,
+    UnknownUsageField,
     InvalidArtifact,
 }
 
@@ -145,6 +147,12 @@ async fn exercise(pool: PgPool, case: Case) {
             async move {
                 if matches!(case, Case::HttpStatus) {
                     (StatusCode::BAD_GATEWAY, Json(json!({"error":"mock-litellm-token: private peer details"})))
+                } else if matches!(case, Case::KnownUsageField | Case::UnknownUsageField) {
+                    let field = if matches!(case, Case::KnownUsageField) { "server_tool_use" } else { "private peer field" };
+                    (StatusCode::OK, Json(json!({
+                        "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"private peer details"}}],
+                        "usage":{(field):{"private peer field":"mock-litellm-token"}}
+                    })))
                 } else if matches!(case, Case::KnownPromptField) {
                     (StatusCode::OK, Json(json!({
                         "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"private peer details"}}],
@@ -279,6 +287,10 @@ async fn exercise(pool: PgPool, case: Case) {
                         "LiteLLM producer candidate patch rejected",
                     Case::InvalidSchema => "LiteLLM producer workflow output schema rejected",
                     Case::InvalidArtifact => "LiteLLM producer artifact format rejected",
+                    Case::KnownUsageField =>
+                        "LiteLLM producer completion envelope rejected: usage_rejected_server_tool_use",
+                    Case::UnknownUsageField =>
+                        "LiteLLM producer completion envelope rejected: usage_unknown_field",
                     Case::KnownPromptField =>
                         "LiteLLM producer completion envelope rejected: prompt_details_rejected_cached_tokens_details",
                     Case::InvalidPromptDetails =>
@@ -360,4 +372,14 @@ async fn litellm_invalid_prompt_details(pool: PgPool) {
 #[sqlx::test(migrations = "../storage/migrations")]
 async fn litellm_known_prompt_field_redacts_value(pool: PgPool) {
     exercise(pool, Case::KnownPromptField).await;
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn litellm_known_usage_field_redacts_value(pool: PgPool) {
+    exercise(pool, Case::KnownUsageField).await;
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn litellm_unknown_usage_field_redacts_key_and_value(pool: PgPool) {
+    exercise(pool, Case::UnknownUsageField).await;
 }
