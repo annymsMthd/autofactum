@@ -66,6 +66,15 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
             .verify_candidate_test_intake(run.id, &producer.id, &binding)
             .await?;
         let docker = grant.docker_review.is_some();
+        let offline = provision.isolated_validation(run.id, &grant.local_repository)?;
+        if offline.is_some()
+            && (bundle.workflow.spec.nodes.len() != 3
+                || grant.validation != validation_scope::Capability::RustSqlV1
+                || !isolated_docker_workflow(bundle))
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        let isolated = offline.is_some();
         let (candidate, test_receipt, prepared, linked) = if docker {
             let (candidate, receipt, prepared) = offline::recover_docker_review(
                 &self.repository,
@@ -73,6 +82,18 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
                 bundle,
                 &grant,
                 binding,
+                RunStatus::Running,
+            )
+            .await?;
+            (candidate, receipt, prepared, None)
+        } else if let Some(offline) = &offline {
+            let (candidate, receipt, prepared) = offline::recover_isolated_validation(
+                &self.repository,
+                provision,
+                bundle,
+                &grant,
+                binding,
+                offline,
                 RunStatus::Running,
             )
             .await?;
@@ -147,7 +168,7 @@ impl<A, C: GithubCredentialProvider> Harness<A, C> {
         bundle.validate_output(pr, &output)?;
         let schema = bundle.output_schema_digest(pr)?;
         if let Some(record_sha256) = receipt {
-            if docker || linked.is_some() {
+            if docker || isolated || linked.is_some() {
                 provider.verify(&action).await?;
             }
             let publication = CandidateEvidencePublication {
@@ -249,6 +270,33 @@ impl<C: GithubCredentialProvider> AuthorizedProvider<'_, C> {
                 self.bundle,
                 &grant,
                 binding,
+                RunStatus::Running,
+            )
+            .await
+            .map_err(|_| HandoffError::ApprovalMismatch)?;
+            if !action.matches_test_receipt(&receipt) {
+                return Err(HandoffError::ApprovalMismatch);
+            }
+            return Ok(());
+        }
+        if let Some(offline) = self
+            .provision
+            .isolated_validation(self.run.id, &grant.local_repository)
+            .map_err(|_| HandoffError::ApprovalMismatch)?
+        {
+            if self.bundle.workflow.spec.nodes.len() != 3
+                || grant.validation != validation_scope::Capability::RustSqlV1
+                || !isolated_docker_workflow(self.bundle)
+            {
+                return Err(HandoffError::ApprovalMismatch);
+            }
+            let (_, receipt, _) = offline::recover_isolated_validation(
+                self.database,
+                self.provision,
+                self.bundle,
+                &grant,
+                binding,
+                &offline,
                 RunStatus::Running,
             )
             .await

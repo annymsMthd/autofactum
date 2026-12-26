@@ -383,13 +383,36 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         mut run: autofactum_storage::RunRecord,
         bundle: &WorkflowBundle,
     ) -> Result<bool, HarnessError> {
-        // Offline-only blueprints must never enter normal dispatch, even
-        // before the private operator has reserved the SQL intake.
-        if isolated_docker_workflow(bundle) {
-            return Ok(false);
-        }
         #[cfg(unix)]
         let artifact_route = artifact_scheduler::route(bundle)?;
+        // Offline-only blueprints must never enter normal test dispatch. The
+        // sole bridge back into the scheduler is an already-succeeded private
+        // test in the exact, manually gated candidate-PR graph.
+        if isolated_docker_workflow(bundle) {
+            #[cfg(not(unix))]
+            return Ok(false);
+            #[cfg(unix)]
+            {
+                let Some((_, test)) = artifact_route else {
+                    return Ok(false);
+                };
+                if run.status != RunStatus::Running
+                    || bundle.workflow.spec.nodes.len() != 3
+                    || artifact_scheduler::candidate_pr_node(bundle, test).is_none()
+                    || !self
+                        .repository
+                        .load_node_executions(run.id)
+                        .await?
+                        .iter()
+                        .any(|entry| {
+                            entry.node_id == test.id
+                                && entry.status == NodeExecutionStatus::Succeeded
+                        })
+                {
+                    return Ok(false);
+                }
+            }
+        }
         #[cfg(not(unix))]
         if bundle
             .workflow

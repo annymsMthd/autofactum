@@ -294,9 +294,11 @@ async fn reconcile_with_provision_mode(
     }
     let bundle: WorkflowBundle = serde_json::from_value(pinned.definition)?;
     bundle.validate()?;
-    let Some((producer, _)) = route(&bundle)? else {
+    let Some((producer, test)) = route(&bundle)? else {
         return Err(HarnessError::ArtifactIntakeDenied);
     };
+    let exact_publication = bundle.workflow.spec.nodes.len() == 3
+        && publication::candidate_pr_node(&bundle, test).is_some();
     if bundle
         .workflow
         .metadata
@@ -304,7 +306,7 @@ async fn reconcile_with_provision_mode(
         .get(ISOLATED_DOCKER_ANNOTATION)
         .map(String::as_str)
         != Some("v1")
-        || bundle.workflow.spec.nodes.len() != 2
+        || (bundle.workflow.spec.nodes.len() != 2 && !exact_publication)
         || !producer.needs.is_empty()
     {
         return Err(HarnessError::ArtifactIntakeDenied);
@@ -416,6 +418,50 @@ pub(super) async fn recover_docker_review(
         },
     };
     let prepared = prepare_candidate(grant, pinned.manifest, vec![image]).await?;
+    Ok((candidate, test, prepared))
+}
+
+pub(super) async fn recover_isolated_validation(
+    repository: &PgRunRepository,
+    provision: &CandidateProvision,
+    bundle: &WorkflowBundle,
+    grant: &ArtifactTestGrant,
+    binding: [u8; 32],
+    offline: &provision::IsolatedValidationGrant,
+    required_status: RunStatus,
+) -> Result<
+    (
+        VerifiedCandidate,
+        CandidateTestReceipt,
+        Arc<PreparedImplementationArtifact>,
+    ),
+    HarnessError,
+> {
+    let (producer, _) = route(bundle)?.ok_or(HarnessError::ArtifactIntakeDenied)?;
+    repository
+        .verify_candidate_test_intake(grant.run_id, &producer.id, &binding)
+        .await?;
+    let outcome = reconcile_isolated_docker_test_in_state(
+        repository,
+        grant,
+        provision.staging.clone(),
+        IsolatedDockerTest {
+            slot: &offline.slot,
+            grant_id: offline.grant_id,
+            profile: OfflineDockerProfile::RustSql,
+            source_grant: Some(provision.source_grant_binding(grant.run_id, binding)),
+            verify_only: true,
+        },
+        required_status,
+        false,
+    )
+    .await?;
+    let (candidate, test) = outcome
+        .tested_candidate
+        .ok_or(HarnessError::ArtifactIntakeDenied)?;
+    let pinned =
+        inspect_artifact_test_in_state(repository, grant.run_id, grant, required_status).await?;
+    let prepared = prepare_candidate(grant, pinned.manifest, vec![]).await?;
     Ok((candidate, test, prepared))
 }
 
@@ -557,6 +603,8 @@ async fn reconcile_isolated_docker_test_in_state(
     let (_, test) = route(&bundle)?.ok_or(HarnessError::ArtifactIntakeDenied)?;
     // Only the separately authorized same-Run route can unlock a PR.
     let review = docker_review_workflow(&bundle);
+    let exact_publication = bundle.workflow.spec.nodes.len() == 3
+        && publication::candidate_pr_node(&bundle, test).is_some();
     let capture = config.profile == OfflineDockerProfile::BrowserEvidence;
     if (config.profile == OfflineDockerProfile::RustSql)
         != (grant.validation == validation_scope::Capability::RustSqlV1)
@@ -568,7 +616,7 @@ async fn reconcile_isolated_docker_test_in_state(
                 || grant.local_repository.starts_with(config.slot)))
         || review != grant.docker_review.is_some()
         || (review && (!capture || config.source_grant.is_none()))
-        || (!review && bundle.workflow.spec.nodes.len() != 2)
+        || (!review && bundle.workflow.spec.nodes.len() != 2 && !exact_publication)
         || capture != grant.evidence.is_some()
         || grant.evidence.as_ref().is_some_and(|evidence| {
             !evidence.allows_offline_capture(config.slot)
@@ -662,7 +710,7 @@ async fn reconcile_isolated_docker_test_in_state(
     let grant_id = config.grant_id;
     let profile = config.profile;
     let test_node = test.id.clone();
-    let verified_candidate = (review && config.verify_only).then(|| candidate.clone());
+    let verified_candidate = config.verify_only.then(|| candidate.clone());
     let (state, proof) = tokio::task::spawn_blocking(move || {
         let scan = |png: &[u8]| {
             evidence
@@ -758,36 +806,46 @@ async fn reconcile_isolated_docker_test_in_state(
             .source_grant
             .as_ref()
             .ok_or(HarnessError::ArtifactIntakeDenied)?;
-        let bytes = slot.read_screenshot().map_err(denied)?;
-        slot.check_grant(&approved).map_err(denied)?;
-        if receipt["handoff"]["screenshot"]
-            != json!({
-                "name": crate::offline_docker::SCREENSHOT_NAME, "mediaType": "image/png",
-                "sizeBytes": bytes.len(), "sha256": format!("{:x}", Sha256::digest(&bytes)),
-            })
-        {
-            return Err(HarnessError::ArtifactIntakeDenied);
-        }
         binding.verify()?;
-        if let Some(candidate) = verified_candidate {
-            let test_receipt = CandidateTestReceipt::from_docker_review(
+        if review {
+            let bytes = slot.read_screenshot().map_err(denied)?;
+            slot.check_grant(&approved).map_err(denied)?;
+            if receipt["handoff"]["screenshot"]
+                != json!({
+                    "name": crate::offline_docker::SCREENSHOT_NAME, "mediaType": "image/png",
+                    "sizeBytes": bytes.len(), "sha256": format!("{:x}", Sha256::digest(&bytes)),
+                })
+            {
+                return Err(HarnessError::ArtifactIntakeDenied);
+            }
+            if let Some(candidate) = verified_candidate {
+                let test_receipt = CandidateTestReceipt::from_docker_review(
+                    candidate.receipt().clone(),
+                    test.id.clone(),
+                    runtime,
+                    digest_json(&receipt)?,
+                    Sha256::digest(&bytes).into(),
+                );
+                outcome.tested_candidate = Some((candidate, test_receipt));
+            }
+            outcome.capture = Some(VerifiedCapture {
+                repository: grant.repository.clone(),
+                base: grant.inspected_base.clone(),
+                tree,
+                output: implementation_output_sha256,
+                grant_binding: binding.digest(),
+                receipt_digest: digest_json(&receipt)?,
+                bytes,
+            });
+        } else if let Some(candidate) = verified_candidate {
+            let test_receipt = CandidateTestReceipt::from_offline_validation(
                 candidate.receipt().clone(),
                 test.id.clone(),
                 runtime,
                 digest_json(&receipt)?,
-                Sha256::digest(&bytes).into(),
             );
             outcome.tested_candidate = Some((candidate, test_receipt));
         }
-        outcome.capture = Some(VerifiedCapture {
-            repository: grant.repository.clone(),
-            base: grant.inspected_base.clone(),
-            tree,
-            output: implementation_output_sha256,
-            grant_binding: binding.digest(),
-            receipt_digest: digest_json(&receipt)?,
-            bytes,
-        });
     }
     Ok(outcome)
 }
