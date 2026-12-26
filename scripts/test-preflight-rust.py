@@ -1,19 +1,30 @@
 from pathlib import Path
-import json, runpy, tempfile, unittest
-from unittest.mock import patch
+import json, runpy, subprocess, sys, tempfile, time, unittest
+from unittest.mock import Mock, patch
+
 M=runpy.run_path(str(Path(__file__).with_name("preflight-rust.py")))
+METRICS=(b"AUTOFACUM_METRIC memory_peak_bytes=100\n"
+         b"AUTOFACUM_METRIC pids_peak=4\n"
+         b"AUTOFACUM_METRIC cpu_throttled=2\n"
+         b"AUTOFACUM_METRIC oom_kill=0\n")
+
 class RustPreflightTest(unittest.TestCase):
     def test_policy_pins_offline_locked_commands_and_limits(self):
         p=M["policy"](); self.assertEqual(p["network"],"none"); self.assertEqual(p["swap_bytes"],0)
         self.assertEqual(p["source"],"read-only exact Git archive plus credential-free complete history bundle")
         self.assertEqual(p["command"][1][1:3],["clippy","--offline"])
         self.assertIn("--locked",p["command"][1]); self.assertIn("--locked",p["command"][2])
+        self.assertEqual(p["postgres_memory_bytes"],1073741824)
+        self.assertEqual(p["postgres_pids"],128)
+        self.assertGreater(p["output_limit_bytes"],0)
+
     def test_policy_rejects_command_drift(self):
         original=json.loads(M["POLICY_PATH"].read_text())
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"policy.json"; original["command"]=[["cargo","test"]]; path.write_text(json.dumps(original))
             with patch.dict(M["policy"].__globals__,POLICY_PATH=path):
                 with self.assertRaisesRegex(M["Denied"],"command drift"): M["policy"]()
+
     def test_snapshot_is_exact_tree_and_denies_other_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest=Path(tmp)/"snapshot"; dest.mkdir(); commit,tree=M["snapshot"](M["ROOT"],"HEAD",dest)
@@ -21,6 +32,7 @@ class RustPreflightTest(unittest.TestCase):
             self.assertEqual(tree,M["git"](M["ROOT"],"rev-parse","HEAD^{tree}").strip().decode())
             self.assertFalse((dest/".git").exists())
             with self.assertRaisesRegex(M["Denied"],"only this repository"): M["snapshot"](Path(tmp),"HEAD",dest)
+
     def test_history_bundle_is_complete_and_has_no_remote_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle=Path(tmp)/"history.bundle"
@@ -31,4 +43,70 @@ class RustPreflightTest(unittest.TestCase):
             M["subprocess"].run(["git","-C",str(checkout),"fetch","--quiet",str(bundle),"HEAD"],check=True)
             self.assertEqual(M["git"](checkout,"rev-parse","FETCH_HEAD").strip(),M["git"](M["ROOT"],"rev-parse","HEAD").strip())
             self.assertEqual(M["git"](checkout,"remote"),b"")
+
+    def test_bounded_runner_stops_output_overflow_before_process_exit(self):
+        command=[sys.executable,"-c","import sys,time; sys.stdout.write('x'*1000000); sys.stdout.flush(); time.sleep(5)"]
+        started=time.monotonic()
+        with self.assertRaisesRegex(M["Denied"],"output cap exceeded"):
+            M["run_bounded"](command,None,4096,5,0.1)
+        self.assertLess(time.monotonic()-started,2)
+
+    def test_bounded_runner_enforces_deadline_then_grace(self):
+        started=time.monotonic()
+        with self.assertRaisesRegex(M["Denied"],"timed out"):
+            M["run_bounded"]([sys.executable,"-c","import time; time.sleep(5)"],None,4096,0.05,0.05)
+        elapsed=time.monotonic()-started
+        self.assertGreaterEqual(elapsed,0.05); self.assertLess(elapsed,1)
+
+    def test_bounded_runner_returns_command_failure_and_bounded_output(self):
+        result=M["run_bounded"]([sys.executable,"-c","import sys; print('failed'); sys.exit(7)"],None,4096,2,0.1)
+        self.assertEqual(result.returncode,7); self.assertIn(b"failed",result.stdout)
+        self.assertLessEqual(len(result.stdout),4096)
+
+    def test_metrics_fail_closed_when_missing_duplicate_or_invalid(self):
+        self.assertEqual(M["parse_metrics"](METRICS)["memory_peak_bytes"],100)
+        for output in (b"",METRICS+METRICS.splitlines(keepends=True)[0],METRICS.replace(b"pids_peak=4",b"pids_peak=bad")):
+            with self.assertRaises(M["Denied"]): M["parse_metrics"](output)
+
+    def test_resource_breaches_and_oom_are_denied(self):
+        metrics=M["parse_metrics"](METRICS)
+        M["validate_metrics"](metrics,100,4,"test")
+        for changed,message in ((dict(metrics,memory_peak_bytes=101),"memory"),
+                                (dict(metrics,pids_peak=5),"PID"),
+                                (dict(metrics,oom_kill=1),"OOM")):
+            with self.assertRaisesRegex(M["Denied"],message):
+                M["validate_metrics"](changed,100,4,"test")
+
+    def test_missing_pinned_image_is_denied(self):
+        missing=subprocess.CompletedProcess([],1,"","not found")
+        with patch.object(M["subprocess"],"run",return_value=missing):
+            with self.assertRaisesRegex(M["Denied"],"pinned image unavailable"):
+                M["inspect"]("sha256:"+"0"*64)
+
+    def test_cleanup_removes_validator_sidecar_and_volume(self):
+        calls=[]
+        def record(command,**kwargs):
+            calls.append(command); return subprocess.CompletedProcess(command,0)
+        with patch.object(M["subprocess"],"run",side_effect=record):
+            M["cleanup_resources"]("validator","postgres","socket")
+        self.assertEqual(calls,[["docker","rm","-f","validator"],["docker","rm","-f","postgres"],
+                                ["docker","volume","rm","-f","socket"]])
+
+    def test_execute_cleans_resources_when_sidecar_setup_fails(self):
+        p=M["policy"](); cleanup=Mock()
+        def fake_snapshot(repo,commit,dest): return ("a"*40,"b"*40)
+        def fake_history(repo,commit,dest): dest.write_bytes(b"bundle"); return "c"*64
+        def fake_run(command,**kwargs):
+            if command[:3]==["docker","volume","create"]:
+                return subprocess.CompletedProcess(command,0)
+            if command[:3]==["docker","run","-d"]:
+                raise subprocess.CalledProcessError(1,command)
+            raise AssertionError(command)
+        replacements={"policy":lambda:p,"inspect":lambda image:None,"snapshot":fake_snapshot,
+                      "history_bundle":fake_history,"cleanup_resources":cleanup}
+        with patch.dict(M["execute"].__globals__,replacements), patch.object(M["subprocess"],"run",side_effect=fake_run):
+            with self.assertRaises(subprocess.CalledProcessError): M["execute"](M["ROOT"],"HEAD")
+        cleanup.assert_called_once()
+        self.assertEqual(len(cleanup.call_args.args),3)
+
 if __name__=="__main__": unittest.main()

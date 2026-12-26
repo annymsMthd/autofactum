@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run pinned Rust checks in a credential-free offline container."""
-import argparse, hashlib, json, os, re, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, re, selectors, subprocess, sys, tempfile, time
 from pathlib import Path
 from uuid import uuid4
 
@@ -60,6 +60,74 @@ def history_bundle(repo,commit,dest):
 def inspect(image):
     r=subprocess.run(["docker","image","inspect",image,"--format","{{.Id}}"],text=True,capture_output=True)
     require(r.returncode==0 and r.stdout.strip()==image, "pinned image unavailable")
+def stop_process(proc, container_name, grace_seconds):
+    if container_name:
+        action="stop" if grace_seconds else "kill"
+        command=["docker",action]
+        if grace_seconds: command += ["--time",str(grace_seconds)]
+        command.append(container_name)
+        try:
+            stopped=subprocess.run(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                   timeout=grace_seconds+5 if grace_seconds else 5)
+        except subprocess.TimeoutExpired:
+            stopped=None
+        if stopped is None or stopped.returncode!=0:
+            subprocess.run(["docker","kill",container_name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    else:
+        proc.terminate()
+        try: proc.wait(timeout=grace_seconds)
+        except subprocess.TimeoutExpired: proc.kill()
+    try: proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill(); proc.wait(timeout=5)
+def run_bounded(command, container_name, output_limit, deadline_seconds, kill_grace_seconds):
+    proc=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    output=bytearray(); started=time.monotonic(); selector=selectors.DefaultSelector()
+    selector.register(proc.stdout,selectors.EVENT_READ)
+    try:
+        while True:
+            elapsed=time.monotonic()-started
+            if elapsed>=deadline_seconds and proc.poll() is None:
+                stop_process(proc,container_name,kill_grace_seconds)
+                raise Denied("Rust validation timed out")
+            events=selector.select(timeout=min(.25,max(0,deadline_seconds-elapsed)))
+            for key,_ in events:
+                chunk=os.read(key.fileobj.fileno(),65536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                if len(output)+len(chunk)>output_limit:
+                    stop_process(proc,container_name,0)
+                    raise Denied("Rust validation output cap exceeded")
+                output.extend(chunk)
+            if proc.poll() is not None and not selector.get_map(): break
+        return subprocess.CompletedProcess(command,proc.returncode,bytes(output),b"")
+    finally:
+        selector.close()
+        if proc.poll() is None: stop_process(proc,container_name,0)
+        proc.stdout.close()
+def parse_metrics(output):
+    pairs=re.findall(rb"AUTOFACUM_METRIC ([a-z_]+)=([0-9]+)",output)
+    require(len(pairs)==4,"missing or duplicate resource metrics")
+    metrics={k.decode():int(v) for k,v in pairs}
+    require(set(metrics)=={"memory_peak_bytes","pids_peak","cpu_throttled","oom_kill"},"missing or invalid resource metrics")
+    return metrics
+def validate_metrics(metrics,memory_limit,pids_limit,label):
+    require(metrics["memory_peak_bytes"]<=memory_limit,label+" memory limit exceeded")
+    require(metrics["pids_peak"]<=pids_limit,label+" PID limit exceeded")
+    require(metrics["oom_kill"]==0,label+" OOM kill detected")
+def container_metrics(name):
+    script="""printf 'AUTOFACUM_METRIC memory_peak_bytes=%s\\n' "$(cat /sys/fs/cgroup/memory.peak)"
+printf 'AUTOFACUM_METRIC pids_peak=%s\\n' "$(cat /sys/fs/cgroup/pids.peak)"
+awk '/^nr_throttled / {printf "AUTOFACUM_METRIC cpu_throttled=%s\\n", $2}' /sys/fs/cgroup/cpu.stat
+awk '/^oom_kill / {printf "AUTOFACUM_METRIC oom_kill=%s\\n", $2}' /sys/fs/cgroup/memory.events"""
+    result=subprocess.run(["docker","exec",name,"sh","-c",script],capture_output=True)
+    require(result.returncode==0,"PostgreSQL resource metrics unavailable")
+    return parse_metrics(result.stdout)
+def cleanup_resources(name,pg,volume):
+    subprocess.run(["docker","rm","-f",name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    subprocess.run(["docker","rm","-f",pg],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    subprocess.run(["docker","volume","rm","-f",volume],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 def execute(repo,commit):
     p=policy(); inspect(p["image_id"]); inspect(p["postgres_image_id"])
     name="autofactum-rust-"+uuid4().hex[:12]; volume=name+"-socket"; pg=name+"-postgres"; started=time.monotonic()
@@ -73,6 +141,9 @@ def execute(repo,commit):
             subprocess.run(["docker","run","-d","--name",pg,"--network","none","--read-only",
               "--cap-drop","ALL","--cap-add","CHOWN","--cap-add","FOWNER","--cap-add","SETUID",
               "--cap-add","SETGID","--cap-add","DAC_OVERRIDE","--security-opt","no-new-privileges",
+              "--cpus",str(p["postgres_cpu_quota"]),"--memory",str(p["postgres_memory_bytes"]),
+              "--memory-swap",str(p["postgres_memory_bytes"]),"--pids-limit",str(p["postgres_pids"]),
+              "--shm-size",str(p["postgres_shm_bytes"]),
               "--tmpfs","/var/lib/postgresql/data:rw,nosuid,nodev,size=1073741824",
               "--tmpfs","/tmp:rw,nosuid,nodev,size=67108864","-v",volume+":/run/postgresql",
               "-e","POSTGRES_DB=autofactum_test","-e","POSTGRES_USER=postgres","-e","POSTGRES_PASSWORD=postgres",
@@ -93,27 +164,25 @@ def execute(repo,commit):
               "--tmpfs","/tmp:rw,exec,nosuid,nodev,size=67108864","-v",volume+":/postgres:ro"]
             for origin,target in mounts: cmd += ["--mount",f"type=bind,src={origin},dst={target},readonly"]
             cmd += ["--entrypoint","/bin/bash",p["image_id"],"/suite.sh"]
-            try: result=subprocess.run(cmd,capture_output=True,timeout=p["deadline_seconds"]+p["kill_grace_seconds"])
-            except subprocess.TimeoutExpired:
-                subprocess.run(["docker","kill",name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-                raise Denied("Rust validation timed out")
-            output=result.stdout+result.stderr
-            require(len(output)<=p["output_limit_bytes"],"Rust validation output cap exceeded")
+            result=run_bounded(cmd,name,p["output_limit_bytes"],p["deadline_seconds"],p["kill_grace_seconds"])
+            output=result.stdout
             if result.returncode!=0:
-                sys.stderr.buffer.write(b"--- validator stdout (tail) ---\n"+result.stdout[-65536:])
-                sys.stderr.buffer.write(b"\n--- validator stderr (tail) ---\n"+result.stderr[-65536:])
+                sys.stderr.buffer.write(b"--- validator output (tail) ---\n"+output[-65536:])
                 raise Denied("Rust validation failed")
-            metrics={k.decode():int(v) for k,v in re.findall(rb"AUTOFACUM_METRIC ([a-z_]+)=([0-9]+)",output)}
-            require(set(metrics)=={"memory_peak_bytes","pids_peak","cpu_throttled","oom_kill"},"missing resource metrics")
-            require(metrics["memory_peak_bytes"]<=p["memory_bytes"] and metrics["pids_peak"]<=p["pids"],"resource limit exceeded")
+            metrics=parse_metrics(output); postgres_metrics=container_metrics(pg)
+            validate_metrics(metrics,p["memory_bytes"],p["pids"],"Rust validator")
+            validate_metrics(postgres_metrics,p["postgres_memory_bytes"],p["postgres_pids"],"PostgreSQL sidecar")
             return {"version":"rust-validation-v1","status":"passed","commit":commit_sha,"treeSha":tree_sha,
               "profileSha256":hashlib.sha256(POLICY_PATH.read_bytes()).hexdigest(),"historySha256":history_sha,
               "commandSha256":hashlib.sha256(json.dumps(p["command"],separators=(",",":")).encode()).hexdigest(),
-              "memoryPeakBytes":metrics["memory_peak_bytes"],"pidsPeak":metrics["pids_peak"],
-              "cpuThrottled":metrics["cpu_throttled"],"oomKills":metrics["oom_kill"],"seconds":round(time.monotonic()-started,3)}
+              "memoryPeakBytes":metrics["memory_peak_bytes"]+postgres_metrics["memory_peak_bytes"],
+              "validatorMemoryPeakBytes":metrics["memory_peak_bytes"],"postgresMemoryPeakBytes":postgres_metrics["memory_peak_bytes"],
+              "pidsPeak":metrics["pids_peak"]+postgres_metrics["pids_peak"],
+              "validatorPidsPeak":metrics["pids_peak"],"postgresPidsPeak":postgres_metrics["pids_peak"],
+              "cpuThrottled":metrics["cpu_throttled"]+postgres_metrics["cpu_throttled"],
+              "oomKills":metrics["oom_kill"]+postgres_metrics["oom_kill"],"seconds":round(time.monotonic()-started,3)}
         finally:
-            subprocess.run(["docker","rm","-f",pg],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            subprocess.run(["docker","volume","rm","-f",volume],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            cleanup_resources(name,pg,volume)
 def main():
     ap=argparse.ArgumentParser(description=__doc__,allow_abbrev=False); sub=ap.add_subparsers(dest="command",required=True)
     sub.add_parser("profile",allow_abbrev=False); run=sub.add_parser("run",allow_abbrev=False)
