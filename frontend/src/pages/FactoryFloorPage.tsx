@@ -125,18 +125,12 @@ function GithubSettings({
     submitManifest(setup.action_url, setup.manifest);
   }
   async function saveRepositories() {
-    await api(
-      repositoriesPath,
-      jsonRequest('PUT', {repositories: selected})
-    );
+    await api(repositoriesPath, jsonRequest('PUT', {repositories: selected}));
     await reload();
   }
   async function disconnect() {
     if (!window.confirm(`Disconnect ${title}? Historical lineage remains.`)) return;
-    const result = await api<{uninstall_url?: string}>(
-      settingsPath,
-      {method: 'DELETE'}
-    );
+    const result = await api<{uninstall_url?: string}>(settingsPath, {method: 'DELETE'});
     await reload();
     if (
       !merge &&
@@ -149,7 +143,13 @@ function GithubSettings({
   const run = (action: () => Promise<void>) => () => action().catch(onError);
   return (
     <section
-      id={source ? 'github-workflow-source-settings' : merge ? 'github-merge-settings' : 'github-settings'}
+      id={
+        source
+          ? 'github-workflow-source-settings'
+          : merge
+            ? 'github-merge-settings'
+            : 'github-settings'
+      }
       className="wide"
       hidden={hidden}
     >
@@ -376,8 +376,7 @@ export function FactoryFloorPage({area}: {area: 'operations' | 'automation' | 'i
     []
   );
   const loadWorkflowSource = useCallback(
-    async () =>
-      setWorkflowSource(await api<StatusSettings>('/v1/github/workflow-source/settings')),
+    async () => setWorkflowSource(await api<StatusSettings>('/v1/github/workflow-source/settings')),
     []
   );
   const loadMerge = useCallback(
@@ -609,9 +608,7 @@ export function FactoryFloorPage({area}: {area: 'operations' | 'automation' | 'i
                 <div>
                   <div className="row">
                     <strong>Issue-to-PR workflow</strong>
-                    <Status
-                      value={automation.status === 'not_configured' ? 'not_configured' : 'ready'}
-                    />
+                    <Status value={automation.status ?? 'not_ready'} />
                   </div>
                   <p className="muted">Import ready issues and run a pinned workflow bundle.</p>
                 </div>

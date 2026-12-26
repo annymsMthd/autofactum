@@ -21,6 +21,36 @@ use crate::{
 const SETUP_STATE_LIFETIME_SECONDS: i32 = 10 * 60;
 const WORKFLOW_SOURCE_ROLE: GithubAppRole = GithubAppRole::WorkflowSource;
 
+pub(crate) fn workflow_source_secret_path(base: &Path, digest: &[u8; 32]) -> PathBuf {
+    let suffix = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let file_name = base
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("github-workflow-source-app.pem");
+    base.with_file_name(format!("{file_name}.{suffix}"))
+}
+
+fn selected_workflow_source_secret_path(
+    base: &Path,
+    connection: &GithubWorkflowSourceAppConnectionRecord,
+) -> Result<PathBuf, GithubSetupError> {
+    let selected = workflow_source_secret_path(base, &connection.pem_sha256);
+    if selected.exists() {
+        return Ok(selected);
+    }
+    // Backward compatibility for the pre-content-addressed layout. Never accept
+    // the legacy key unless it matches the database-selected fingerprint.
+    let legacy = std::fs::read(base).map_err(|_| GithubSetupError::SecretStorage)?;
+    let fingerprint: [u8; 32] = Sha256::digest(&legacy).into();
+    if fingerprint != connection.pem_sha256 {
+        return Err(GithubSetupError::InvalidStoredConfig);
+    }
+    Ok(base.to_path_buf())
+}
+
 #[derive(Clone)]
 pub struct GithubWorkflowSourceSetupService {
     repository: PgRunRepository,
@@ -136,29 +166,23 @@ impl GithubWorkflowSourceSetupService {
             return Err(GithubSetupError::InvalidGithubResponse);
         }
 
-        let previous_secret = std::fs::read(&self.secret_path).ok();
-        write_secret_atomically(&self.secret_path, converted.pem.as_bytes())?;
+        let pem_sha256: [u8; 32] = Sha256::digest(converted.pem.as_bytes()).into();
+        let candidate_secret_path = workflow_source_secret_path(&self.secret_path, &pem_sha256);
+        write_secret_atomically(&candidate_secret_path, converted.pem.as_bytes())?;
         let connection = GithubWorkflowSourceAppConnectionRecord {
             app_id: i64::try_from(converted.id)
                 .map_err(|_| GithubSetupError::InvalidGithubResponse)?,
             app_slug: converted.slug.clone(),
             installation_id: None,
             repositories: Vec::new(),
-            pem_sha256: Sha256::digest(converted.pem.as_bytes()).into(),
+            pem_sha256,
         };
         if let Err(error) = self
             .repository
             .save_github_workflow_source_app_connection(&connection)
             .await
         {
-            match previous_secret {
-                Some(secret) => {
-                    let _ = write_secret_atomically(&self.secret_path, &secret);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&self.secret_path);
-                }
-            }
+            let _ = std::fs::remove_file(candidate_secret_path);
             return Err(error.into());
         }
 
@@ -178,8 +202,11 @@ impl GithubWorkflowSourceSetupService {
             .load_github_workflow_source_app_connection()
             .await?
             .ok_or(GithubSetupError::NotConfigured)?;
-        let private_key =
-            std::fs::read(&self.secret_path).map_err(|_| GithubSetupError::SecretStorage)?;
+        let private_key = std::fs::read(selected_workflow_source_secret_path(
+            &self.secret_path,
+            &connection,
+        )?)
+        .map_err(|_| GithubSetupError::SecretStorage)?;
         let app_id =
             u64::try_from(connection.app_id).map_err(|_| GithubSetupError::InvalidStoredConfig)?;
         let jwt = sign_app_jwt(app_id, &private_key, unix_timestamp()?)?;
@@ -336,6 +363,12 @@ impl GithubWorkflowSourceSetupService {
         self.repository
             .delete_github_workflow_source_app_connection()
             .await?;
+        if let Some(connection) = &connection {
+            let selected = workflow_source_secret_path(&self.secret_path, &connection.pem_sha256);
+            if selected.exists() {
+                std::fs::remove_file(selected).map_err(|_| GithubSetupError::SecretStorage)?;
+            }
+        }
         if self.secret_path.exists() {
             std::fs::remove_file(&self.secret_path).map_err(|_| GithubSetupError::SecretStorage)?;
         }
@@ -356,8 +389,11 @@ impl GithubWorkflowSourceSetupService {
         let installation_id = connection
             .installation_id
             .ok_or(GithubSetupError::InstallationRequired)?;
-        let private_key =
-            std::fs::read(&self.secret_path).map_err(|_| GithubSetupError::SecretStorage)?;
+        let private_key = std::fs::read(selected_workflow_source_secret_path(
+            &self.secret_path,
+            &connection,
+        )?)
+        .map_err(|_| GithubSetupError::SecretStorage)?;
         let app_id =
             u64::try_from(connection.app_id).map_err(|_| GithubSetupError::InvalidStoredConfig)?;
         let jwt = sign_app_jwt(app_id, &private_key, unix_timestamp()?)?;
@@ -499,9 +535,11 @@ mod tests {
     use serde_json::{Value, json};
     use sqlx::PgPool;
 
-    use super::GithubWorkflowSourceSetupService;
+    use super::{
+        GithubWorkflowSourceSetupService, workflow_source_secret_path, write_secret_atomically,
+    };
     use crate::GithubSetupError;
-    use autofactum_storage::PgRunRepository;
+    use autofactum_storage::{GithubWorkflowSourceAppConnectionRecord, PgRunRepository};
 
     #[derive(Clone)]
     struct MockGithub {
@@ -629,7 +667,7 @@ mod tests {
             .complete_manifest(&state, "test-code")
             .await
             .unwrap();
-        assert!(source_secret.exists());
+        assert!(!source_secret.exists());
         assert!(!target_secret.exists());
         assert!(
             repository
@@ -645,6 +683,8 @@ mod tests {
             .unwrap();
         assert_eq!(source.app_slug, "autofactum-source-test");
         assert_eq!(source.repositories, Vec::<String>::new());
+        let selected_secret = workflow_source_secret_path(&source_secret, &source.pem_sha256);
+        assert!(selected_secret.exists());
         assert!(matches!(
             service.complete_manifest(&state, "test-code").await,
             Err(GithubSetupError::InvalidSetupState)
@@ -668,9 +708,79 @@ mod tests {
 
         service.disconnect().await.unwrap();
         assert!(!source_secret.exists());
+        assert!(!selected_secret.exists());
         assert_eq!(
             service.local_settings().await.unwrap().status,
             "not_configured"
+        );
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn candidate_keys_cannot_create_a_mixed_live_reconnect(pool: PgPool) {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory
+            .path()
+            .join("secrets/github-workflow-source-app.pem");
+        let repository = PgRunRepository::new(pool);
+        let first = GithubWorkflowSourceAppConnectionRecord {
+            app_id: 101,
+            app_slug: "first".into(),
+            installation_id: None,
+            repositories: Vec::new(),
+            pem_sha256: [1; 32],
+        };
+        let second = GithubWorkflowSourceAppConnectionRecord {
+            app_id: 202,
+            app_slug: "second".into(),
+            installation_id: None,
+            repositories: Vec::new(),
+            pem_sha256: [2; 32],
+        };
+        let first_path = workflow_source_secret_path(&base, &first.pem_sha256);
+        let second_path = workflow_source_secret_path(&base, &second.pem_sha256);
+        write_secret_atomically(&first_path, b"first-key").unwrap();
+        write_secret_atomically(&second_path, b"second-key").unwrap();
+
+        // A crash before activation leaves an unreferenced candidate and the
+        // prior database-selected key intact.
+        repository
+            .save_github_workflow_source_app_connection(&first)
+            .await
+            .unwrap();
+        let live = repository
+            .load_github_workflow_source_app_connection()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(workflow_source_secret_path(&base, &live.pem_sha256)).unwrap(),
+            b"first-key"
+        );
+
+        // Concurrent callbacks may choose either complete candidate, but a
+        // database digest always resolves to that candidate's matching key.
+        let left = repository.clone();
+        let right = repository.clone();
+        let (left_result, right_result) = tokio::join!(
+            left.save_github_workflow_source_app_connection(&first),
+            right.save_github_workflow_source_app_connection(&second)
+        );
+        left_result.unwrap();
+        right_result.unwrap();
+        let live = repository
+            .load_github_workflow_source_app_connection()
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = if live.pem_sha256 == first.pem_sha256 {
+            b"first-key".as_slice()
+        } else {
+            assert_eq!(live.pem_sha256, second.pem_sha256);
+            b"second-key".as_slice()
+        };
+        assert_eq!(
+            std::fs::read(workflow_source_secret_path(&base, &live.pem_sha256)).unwrap(),
+            expected
         );
     }
 

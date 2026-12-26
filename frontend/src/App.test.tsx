@@ -123,6 +123,37 @@ describe('application routes', () => {
     expect(source.queryByText(/token|private key|secret path/i)).not.toBeInTheDocument();
   });
 
+  it('shows configured automation as not ready when credential coverage is unsafe', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = String(input);
+        const body =
+          path === '/v1/automation/settings'
+            ? {
+                ...(responseFor(path) as Record<string, unknown>),
+                status: 'not_ready',
+                credential_roles: {
+                  workflow_source: {status: 'not_ready', repository: 'example/workflows'},
+                  target_publication: {status: 'ready', repository: 'example/project'},
+                  separated: true
+                }
+              }
+            : responseFor(path);
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: {'content-type': 'application/json'}
+        });
+      })
+    );
+    render(
+      <MemoryRouter initialEntries={['/automation']}>
+        <App />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText('not_ready')).toBeInTheDocument();
+  });
+
   it('preserves direct run query links on the operations route', async () => {
     render(
       <MemoryRouter initialEntries={['/?run=test-run']}>

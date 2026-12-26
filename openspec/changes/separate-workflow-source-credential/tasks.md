@@ -22,7 +22,7 @@
 
 - [x] 4.1 Document separate App permissions, repository selections, secret/state locations at a non-sensitive level, readiness errors, rollout ordering, and rollback behavior; verify every documented command and UI step against a disposable Factory.
 - [x] 4.2 Run focused adapter, storage, API/UI, worker, and disposable-PostgreSQL acceptance tests plus workspace formatting, strict Clippy, full tests, and strict OpenSpec validation; record evidence that a source-role write and arbitrary-repository read are denied while target PR publication remains gated and no merge path is added.
-  - Evidence (2026-12-26): the complete disposable-PostgreSQL workspace suite, formatting, strict Clippy, frontend lint/test/build (14 tests), and strict OpenSpec validation passed. Adapter and worker regressions prove the source role rejects broader installation permissions before token issuance, rejects repositories outside its allowlist, exposes no write API, preserves target publication approval gates, and leaves the existing separately credentialed merge path unchanged.
+  - Evidence (2026-12-26): the complete disposable-PostgreSQL workspace suite, formatting, strict Clippy, frontend lint/test/build (15 tests), and strict OpenSpec validation passed. Adapter, API, UI, and worker regressions prove the source role rejects broader installation permissions before token issuance and repositories outside its allowlist; content-addressed candidates keep crash/concurrent reconnects from mixing App metadata and keys; API/UI readiness rejects uncovered or colliding roles; the source type exposes no write API; target publication approval gates and the separately credentialed merge path remain unchanged.
 
 ## Workflow follow-up
 

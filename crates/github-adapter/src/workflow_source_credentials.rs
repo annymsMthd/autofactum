@@ -5,7 +5,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     GithubAppConfig, GithubAppCredentialProvider, GithubCredentialHealth, GithubCredentialProvider,
-    GithubOutputError, GithubToken,
+    GithubOutputError, GithubToken, workflow_source_setup::workflow_source_secret_path,
 };
 
 fn workflow_source_permissions() -> BTreeMap<String, String> {
@@ -88,7 +88,15 @@ impl StoredGithubWorkflowSourceCredentialProvider {
                 .map_err(|_| GithubOutputError::CredentialResolution)?,
             u64::try_from(installation_id).map_err(|_| GithubOutputError::CredentialResolution)?,
             connection.repositories.clone(),
-            self.secret_path.clone(),
+            {
+                let selected =
+                    workflow_source_secret_path(&self.secret_path, &connection.pem_sha256);
+                if selected.exists() {
+                    selected
+                } else {
+                    self.secret_path.clone()
+                }
+            },
         )
         .with_permissions(workflow_source_permissions())
         .requiring_exact_permissions();

@@ -117,7 +117,7 @@ pub struct Harness<A, S, T> {
     exact_output: artifact_staging::GithubArtifactPrProvider<T>,
 }
 
-fn stored_credential_roles_are_ready(
+pub fn stored_credential_roles_are_ready(
     source: &GithubWorkflowSourceAppConnectionRecord,
     target: &GithubAppConnectionRecord,
     settings: &AutomationSettingsRecord,

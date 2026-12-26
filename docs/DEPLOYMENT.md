@@ -83,10 +83,13 @@ hold workflow bundles, and granted exactly:
 
 Use **Create workflow source App** in Factory Floor. The manifest callback and
 installation verification are server-side; the browser receives no private key,
-token, setup secret, or filesystem path. The protected key is written to
-`/var/lib/autofactum/secrets/github-workflow-source-app.pem` with mode `0600`.
-PostgreSQL stores only App and installation metadata, repository coverage, and
-the key digest. Keep the target-publication App limited to target repositories;
+token, setup secret, or filesystem path. Protected keys are written with mode
+`0600` as content-addressed candidates beside
+`/var/lib/autofactum/secrets/github-workflow-source-app.pem`. PostgreSQL stores
+only App and installation metadata, repository coverage, and the selected key
+digest. Reconnect writes the candidate first and atomically selects its digest,
+so a crash or concurrent callback leaves either the complete prior connection
+or a complete replacement—never mixed App metadata and key material. Keep the target-publication App limited to target repositories;
 do not add workflow repositories to that write-capable installation.
 
 Roll out migration 0023 and the matching image while intake is idle. Before
