@@ -1,6 +1,6 @@
 ## 1. Admission
-- [ ] 1.1 Trace the pinned #83 workflow and reproduce the scope mismatch without a live Run.
-- [ ] 1.2 Implement trusted capability preflight and artifact scope recheck with negative tests.
+- [x] 1.1 Trace the pinned #83 workflow and reproduce the scope mismatch without a live Run.
+- [x] 1.2 Implement trusted capability preflight and artifact scope recheck with negative tests.
 
 ## 2. Validation
 - [ ] 2.1 Pin offline Rust formatting, Clippy and locked workspace tests with measured limits.

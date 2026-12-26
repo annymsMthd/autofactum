@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://autofactum.dev/schemas/outputs/pull-request-v1alpha1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["url", "number", "headSha"],
+  "properties": {
+    "url": {"type": "string", "format": "uri", "pattern": "^https://github\\.com/"},
+    "number": {"type": "integer", "minimum": 1},
+    "headSha": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+  }
+}

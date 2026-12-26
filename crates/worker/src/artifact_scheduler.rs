@@ -5,6 +5,7 @@ pub(super) use publication::candidate_pr_node;
 
 mod litellm;
 mod provision;
+mod validation_scope;
 pub(crate) use provision::CandidateProvision;
 
 use super::*;
@@ -32,6 +33,7 @@ pub(super) struct ArtifactTestGrant {
     pub repository: String,
     pub inspected_base: String,
     pub local_repository: PathBuf,
+    validation: validation_scope::Capability,
     pub litellm_path: Option<String>,
     pub guard: Arc<dyn ArtifactGuard + Send + Sync>,
     evidence: Option<Arc<provision::EvidenceGrant>>,
@@ -94,22 +96,45 @@ pub(super) fn route(
     if lite.is_some_and(|value| value != "v1" || !docker_review_workflow(bundle)) {
         return Err(HarnessError::ArtifactIntakeDenied);
     }
-    let Some(id) = bundle
+    let nodes = &bundle.workflow.spec.nodes;
+    let annotated = bundle
         .workflow
         .metadata
         .annotations
-        .get(CANDIDATE_TEST_ANNOTATION)
-    else {
-        if docker_review_workflow(bundle) {
-            return Err(HarnessError::ArtifactIntakeDenied);
+        .get(CANDIDATE_TEST_ANNOTATION);
+    if annotated.is_none() && docker_review_workflow(bundle) {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    let inferred = || {
+        if !historical_issue_to_pr(bundle) {
+            return None;
         }
+        let mut candidates = nodes.iter().filter(|test| {
+            matches!(test.machine.as_str(), "script.shell" | "script.python")
+                && test.needs.len() == 1
+                && nodes.iter().any(|producer| {
+                    producer.id == test.needs[0]
+                        && producer.machine == "openclaw.a2a"
+                        && producer.approval.is_none()
+                })
+                && nodes.iter().any(|pr| {
+                    pr.machine == "github.pull-request"
+                        && pr.needs.iter().any(|need| need == &test.id)
+                })
+        });
+        let candidate = candidates.next()?;
+        candidates.next().is_none().then_some(candidate)
+    };
+    let test = if let Some(id) = annotated {
+        nodes
+            .iter()
+            .find(|node| &node.id == id)
+            .ok_or(HarnessError::InvalidNode)?
+    } else if let Some(test) = inferred() {
+        test
+    } else {
         return Ok(None);
     };
-    let nodes = &bundle.workflow.spec.nodes;
-    let test = nodes
-        .iter()
-        .find(|node| &node.id == id)
-        .ok_or(HarnessError::InvalidNode)?;
     let [implementation] = test.needs.as_slice() else {
         return Err(HarnessError::InvalidNode);
     };
@@ -430,6 +455,7 @@ async fn prepare_candidate(
     let repository = grant.repository.clone();
     let guard = grant.guard.clone();
     let evidence = grant.evidence.clone();
+    let validation = grant.validation;
     tokio::task::spawn_blocking(move || -> Result<_, HarnessError> {
         let entries = inspect_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
         let base = InspectedArtifactBase {
@@ -442,9 +468,6 @@ async fn prepare_candidate(
             Manifest::Structured(artifact) => artifact,
             Manifest::Legacy(files) => ImplementationArtifact::from_legacy(&base, files),
         };
-        if let Some(evidence) = evidence {
-            return evidence.prepare(images, artifact, &base);
-        }
         struct Guard(Arc<dyn ArtifactGuard + Send + Sync>);
         impl ArtifactGuard for Guard {
             fn allows_repository(&self, repository: &str) -> bool {
@@ -457,12 +480,20 @@ async fn prepare_candidate(
                 self.0.scan_bytes(bytes)
             }
         }
-        Ok(prepare_implementation_artifact(
-            &artifact,
-            &base,
-            &ArtifactPolicy::default(),
-            &Guard(guard),
-        )?)
+        let prepared = if let Some(evidence) = evidence {
+            evidence.prepare(images, artifact, &base)?
+        } else {
+            prepare_implementation_artifact(
+                &artifact,
+                &base,
+                &ArtifactPolicy::default(),
+                &Guard(guard),
+            )?
+        };
+        if !validation.covers(prepared.changed_files().keys().map(String::as_str)) {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        Ok(prepared)
     })
     .await
     .map_err(|_| HarnessError::ArtifactIntakeDenied)?
@@ -506,6 +537,7 @@ async fn stage_candidate(
 
 #[cfg(test)]
 mod tests {
+    mod historical_workflow;
     mod isolated_docker;
     mod litellm_fixture;
     mod publication_fixture;
@@ -736,6 +768,7 @@ spec:
                 repository: REPOSITORY.into(),
                 inspected_base: base,
                 local_repository: source,
+                validation: validation_scope::Capability::LegacyV1,
                 guard: policy.clone(),
             };
             Self {
@@ -1004,15 +1037,9 @@ spec:
             ("inspectedBase", json!("c".repeat(40))),
             ("secretPatterns", json!([])),
             ("profile", json!(null)),
-            ("profile", json!(CandidateProfile::Build.identity())),
-            ("profile", json!(CandidateProfile::Browser.identity())),
             (
                 "profile",
                 json!({"name": "unknown", "version": 1, "policySha256": "a".repeat(64)}),
-            ),
-            (
-                "profile",
-                json!({"name": "lightweight", "version": 1, "policySha256": "a".repeat(64)}),
             ),
         ] {
             let mut invalid = grant.clone();
@@ -1072,6 +1099,163 @@ spec:
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn validation_capability_mismatch_is_recorded_before_producer_dispatch(pool: PgPool) {
+        let mut fixture = Fixture::new(pool.clone()).await;
+        fixture
+            .bundle
+            .workflow
+            .metadata
+            .annotations
+            .remove(CANDIDATE_TEST_ANNOTATION);
+        fixture.bundle.source.repository = "annymsMthd/autofactum-workflows".into();
+        fixture.bundle.source.path = "workflows/issue-to-pr.yaml".into();
+        fixture.bundle.source.commit = "4b004a631bc4fa85c568739a16912ce2e3b3463d".into();
+        fixture.bundle.workflow.metadata.annotations.insert(
+            "autofactum.dev/candidate-validation".into(),
+            "rust-sql-v1".into(),
+        );
+        let (producer, test) = route(&fixture.bundle).unwrap().unwrap();
+        assert_eq!(
+            (producer.id.as_str(), test.id.as_str()),
+            ("implement", "test")
+        );
+        fixture.grant.blueprint_sha256 =
+            digest_json(&serde_json::to_value(&fixture.bundle).unwrap()).unwrap();
+        fixture.init_pending().await;
+        let db = &fixture.database;
+        db.save_automation_settings(&AutomationSettingsRecord {
+            target_repository: REPOSITORY.into(),
+            workflow_repository: fixture.bundle.source.repository.clone(),
+            workflow_path: fixture.bundle.source.path.clone(),
+            workflow_ref: "main".into(),
+            approval_scope: None,
+        })
+        .await
+        .unwrap();
+        db.save_github_app_connection(1, "fixture", &[0; 32])
+            .await
+            .unwrap();
+        db.set_github_installation(1).await.unwrap();
+        db.set_github_repositories(&[REPOSITORY.into()])
+            .await
+            .unwrap();
+
+        let producer_calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/a2a/v1",
+            post({
+                let producer_calls = producer_calls.clone();
+                move || {
+                    let producer_calls = producer_calls.clone();
+                    async move {
+                        producer_calls.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"unreachable": true}))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/a2a/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = "scope-mismatch-token";
+        db.save_model_provider_connection(
+            "openclaw-a2a",
+            &endpoint,
+            "fixture",
+            &Sha256::digest(token).into(),
+        )
+        .await
+        .unwrap();
+
+        let root = fixture.root.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["grants", "scratch"] {
+            fs::DirBuilder::new().create(root.join(name)).unwrap();
+            fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let id = fixture.grant.run_id;
+        let run = db.load_run(id).await.unwrap();
+        let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let grant = json!({
+            "runId": id,
+            "profile": CandidateProfile::Build.identity(),
+            "runInputSha256": hex(run.input_sha256),
+            "blueprintSha256": hex(fixture.grant.blueprint_sha256),
+            "repository": REPOSITORY,
+            "inspectedBase": fixture.grant.inspected_base,
+            "localRepository": fixture.grant.local_repository,
+            "textPaths": [
+                "docs/change.md",
+                "crates/api/src/lib.rs",
+                "crates/storage/migrations/0022.sql"
+            ],
+            "secretPatterns": ["FIXTURE_SECRET"],
+            "validation": "rust-sql-v1"
+        });
+        let grant_path = root.join("grants").join(format!("{}.json", id.into_uuid()));
+        let write_grant = |grant: &Value| {
+            fs::write(&grant_path, serde_json::to_vec(grant).unwrap()).unwrap();
+            fs::set_permissions(&grant_path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let mut stale = grant.clone();
+        stale["runInputSha256"] = json!("a".repeat(64));
+        write_grant(&stale);
+
+        let harness = Harness::new(
+            fixture.database.clone(),
+            root,
+            "http://factory.invalid".into(),
+            "http://127.0.0.1:1".into(),
+        )
+        .unwrap()
+        .with_candidate_provision(root)
+        .unwrap();
+        assert!(matches!(
+            harness.advance_run(run.clone(), &fixture.bundle).await,
+            Err(HarnessError::ArtifactIntakeDenied)
+        ));
+        assert_eq!(producer_calls.load(Ordering::SeqCst), 0);
+        let pending = db
+            .load_node_executions(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|node| node.node_id == "implement")
+            .unwrap();
+        assert_eq!(pending.status, NodeExecutionStatus::Pending);
+        assert_eq!(pending.attempt, 0);
+
+        write_grant(&grant);
+        assert!(matches!(
+            harness.advance_run(run, &fixture.bundle).await,
+            Err(HarnessError::ValidationCapabilityMismatch)
+        ));
+        assert_eq!(producer_calls.load(Ordering::SeqCst), 0);
+        let implement = db
+            .load_node_executions(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|node| node.node_id == "implement")
+            .unwrap();
+        assert_eq!(implement.status, NodeExecutionStatus::Failed);
+        assert_eq!(implement.attempt, 0);
+        let error: String = sqlx::query_scalar(
+            "SELECT payload->>'error' FROM run_events
+             WHERE run_id = $1 AND kind = 'node.failed'
+               AND payload->>'node_id' = 'implement'",
+        )
+        .bind(id.into_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            error,
+            "candidate validation capability does not cover the authorized scope"
         );
     }
 

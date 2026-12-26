@@ -1,0 +1,134 @@
+apiVersion: autofactum.dev/v1alpha1
+kind: Workflow
+metadata:
+  name: issue-to-pr
+  labels:
+    autofactum.dev/purpose: dogfood
+spec:
+  description: Investigate a GitHub issue and deliver a tested, Discord-approved pull request.
+  inputs:
+    repository:
+      type: string
+      description: GitHub repository in owner/name form.
+      required: true
+    issueNumber:
+      type: integer
+      description: GitHub issue number to implement.
+      required: true
+    approvalScope:
+      type: object
+      description: Deployment-selected Discord approval destination for this immutable run.
+      required: true
+  nodes:
+    - id: investigate
+      machine: openclaw.a2a
+      prompt:
+        file: prompts/investigate.md
+      output:
+        schema:
+          file: schemas/outputs/investigation.schema.json
+      with:
+        repository: ${{ inputs.repository }}
+        issueNumber: ${{ inputs.issueNumber }}
+
+    - id: plan
+      machine: openclaw.a2a
+      needs: [investigate]
+      prompt:
+        file: prompts/plan.md
+      output:
+        schema:
+          file: schemas/outputs/plan.schema.json
+      with:
+        investigation: ${{ nodes.investigate.output }}
+
+    - id: implement
+      machine: openclaw.a2a
+      needs: [plan]
+      prompt:
+        file: prompts/implement.md
+      output:
+        schema:
+          file: schemas/outputs/change-set.schema.json
+      with:
+        plan: ${{ nodes.plan.output }}
+
+    - id: test
+      machine: script.python
+      needs: [implement]
+      script:
+        source:
+          file: scripts/validate-change-set.py
+        workspaceAccess: readOnly
+        network: none
+      output:
+        schema:
+          file: schemas/outputs/test-report.schema.json
+      with:
+        change: ${{ nodes.implement.output }}
+
+    - id: propose-pull-request
+      machine: github.pull-request
+      needs: [implement, test]
+      output:
+        schema:
+          file: schemas/outputs/pull-request.schema.json
+      with:
+        repository: ${{ inputs.repository }}
+        change: ${{ nodes.implement.output }}
+        verification: ${{ nodes.test.output }}
+
+    - id: prepare-discord-approval
+      machine: script.python
+      needs: [propose-pull-request]
+      script:
+        source:
+          file: scripts/prepare-discord-approval.py
+        workspaceAccess: readOnly
+        network: none
+      output:
+        schema:
+          file: schemas/outputs/human-approval-config.schema.json
+      with:
+        repository: ${{ inputs.repository }}
+        approvalScope: ${{ inputs.approvalScope }}
+        pullRequest: ${{ nodes.propose-pull-request.output }}
+
+    - id: discord-approval
+      machine: gate.human-approval
+      needs: [prepare-discord-approval]
+      output:
+        schema:
+          inline:
+            type: object
+      with: ${{ nodes.prepare-discord-approval.output }}
+
+    - id: prepare-merge
+      machine: script.python
+      needs: [propose-pull-request, discord-approval]
+      script:
+        source:
+          file: scripts/prepare-github-merge.py
+        workspaceAccess: readOnly
+        network: none
+      output:
+        schema:
+          file: schemas/outputs/github-merge-config.schema.json
+      with:
+        repository: ${{ inputs.repository }}
+        pullRequest: ${{ nodes.propose-pull-request.output }}
+
+    - id: merge
+      machine: github.merge
+      needs: [prepare-merge, discord-approval]
+      output:
+        schema:
+          file: schemas/outputs/github-merge-receipt.schema.json
+      with: ${{ nodes.prepare-merge.output }}
+
+    - id: inspect-lineage
+      machine: autofactum.lineage
+      needs: [merge]
+      output:
+        schema:
+          file: schemas/outputs/lineage.schema.json

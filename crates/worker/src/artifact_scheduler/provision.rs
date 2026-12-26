@@ -32,6 +32,8 @@ struct GrantFile {
     local_repository: PathBuf,
     text_paths: BTreeSet<String>,
     secret_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    validation: Option<super::validation_scope::Capability>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     allow_litellm: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -233,9 +235,18 @@ impl CandidateProvision {
             .metadata
             .annotations
             .contains_key(LITELLM_PRODUCER_ANNOTATION);
+        let docker_validation = file.docker_review.is_some() || isolated_docker_workflow(bundle);
+        let validation = file.validation.unwrap_or_else(|| {
+            super::validation_scope::Capability::default_grant(bundle, docker_validation)
+        });
+        let validation_mismatch = !validation.preflight(
+            bundle,
+            docker_validation,
+            &file.profile,
+            file.text_paths.iter().map(String::as_str),
+        );
         if file.allow_litellm != marked
             || (marked && file.text_paths.len() != 1)
-            || !file.profile.is_admitted()
             || docker_review_workflow(bundle) != file.docker_review.is_some()
             || file.docker_review.as_ref().is_some_and(|docker| {
                 docker.grant_id.is_nil()
@@ -337,7 +348,13 @@ impl CandidateProvision {
                 (false, _) => {
                     check_source(&local_repository, &file.inspected_base).map_err(denied)?;
                 }
+                (true, true) if validation_mismatch => {
+                    check_source(&local_repository, &file.inspected_base).map_err(denied)?;
+                }
                 (true, true) => {}
+            }
+            if validation_mismatch {
+                return Err(HarnessError::ValidationCapabilityMismatch);
             }
             Ok(Some((
                 ArtifactTestGrant {
@@ -351,6 +368,7 @@ impl CandidateProvision {
                     evidence,
                     docker_review: file.docker_review,
                     litellm_path,
+                    validation,
                 },
                 binding,
             )))
