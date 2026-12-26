@@ -1137,6 +1137,35 @@ AUTOFACTUM_PREFLIGHT_NODE="$d" AUTOFACTUM_PREFLIGHT_CACHE=/path/to/local/content
   cargo test --locked -p autofactum-worker --lib offline_scheduler_real_docker -- --ignored --nocapture
 ```
 
+#### Pinned Rust and SQL candidate validation (operator only)
+
+From the exact candidate checkout, the trusted operator can validate the
+checked-out commit without exposing the Docker socket or host credentials to
+the candidate:
+
+```sh
+scripts/preflight-rust.py run --repository "$PWD" --commit "$(git rev-parse HEAD)"
+scripts/preflight-sql.py run --repository "$PWD" --commit "$(git rev-parse HEAD)"
+```
+
+Both commands require the locally installed image IDs and complete Rust
+toolchain pinned by their checked-in profiles. They archive the exact HEAD and
+mount only that read-only snapshot, a credential-free history bundle, the
+verified suite, toolchain and Cargo registry. Containers have no network, no
+Docker socket, a read-only root, no capabilities, no new privileges, zero swap,
+and measured CPU, memory and PID limits. A different checkout, policy, suite,
+lockfile, toolchain file or toolchain tree fails closed.
+
+The SQL validator uses only its disposable PostgreSQL 17 sidecar. It runs the
+empty-schema and populated-upgrade migration suites twice, including atomic
+failure rollback fixtures, then requires all per-test databases to be gone. It
+removes and verifies the validator container, sidecar and socket volume on
+success or failure. A pass is candidate-bound local evidence only; it does not
+create a Factory receipt, approve publication, migrate the live database or
+grant a runner capability. A timeout, capped-output failure or uncertain
+cleanup blocks publication and requires operator investigation rather than
+automatic redispatch.
+
 #### Durable scheduler completion with the normal worker binary (offline only)
 
 The normal executable has a one-shot operator mode, disabled unless the CLI
