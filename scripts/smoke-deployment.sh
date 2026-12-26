@@ -140,7 +140,10 @@ curl --fail --silent "http://127.0.0.1:$PORT/v1/automation/settings" | jq -e \
 
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" restart api worker script-runner
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --wait --wait-timeout 120
-curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.github_merge.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "ready") and (.discord.status == "ready")' >/dev/null
+curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.github_workflow_source.status == "not_configured") and (.github_merge.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_ready") and (.discord.status == "ready")' >/dev/null
+WORKER_CONTAINER=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" ps --quiet worker)
+sleep 2
+test "$(docker inspect "$WORKER_CONTAINER" --format '{{.State.Running}} {{.RestartCount}}')" = "true 0"
 curl --fail --silent "http://127.0.0.1:$PORT/v1/discord/connections" | jq -e '.connections[0].id == "production" and .connections[0].status == "ready"' >/dev/null
 curl --fail --silent "http://127.0.0.1:$PORT/v1/production-lines/$LINE_ID/versions" | jq -e '.versions | length == 1' >/dev/null
 
@@ -150,7 +153,10 @@ docker tag autofactum-api:smoke-candidate autofactum-api:smoke-known-good
 docker tag autofactum-worker:smoke-candidate autofactum-worker:smoke-known-good
 docker tag autofactum-script-runner:smoke-candidate autofactum-script-runner:smoke-known-good
 docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" up -d --no-build --wait --wait-timeout 120
-curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.github_merge.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "ready") and (.discord.status == "ready")' >/dev/null
+curl --fail --silent "http://127.0.0.1:$PORT/ready" | jq -e '(.status == "ready") and (.github.status == "not_configured") and (.github_workflow_source.status == "not_configured") and (.github_merge.status == "not_configured") and (.openclaw.status == "not_configured") and (.model_provider.status == "not_configured") and (.automation.status == "not_ready") and (.discord.status == "ready")' >/dev/null
+WORKER_CONTAINER=$(docker compose --project-directory "$ROOT" --env-file "$ENV_FILE" ps --quiet worker)
+sleep 2
+test "$(docker inspect "$WORKER_CONTAINER" --format '{{.State.Running}} {{.RestartCount}}')" = "true 0"
 curl --fail --silent "http://127.0.0.1:$PORT/v1/automation/settings" | jq -e '.approval_scope.channel_id == "789"' >/dev/null
 curl --fail --silent "http://127.0.0.1:$PORT/v1/production-lines/$LINE_ID/versions/1" | jq -e '.version == 1 and (.content_sha256 | length == 64)' >/dev/null
 

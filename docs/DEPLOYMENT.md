@@ -71,6 +71,59 @@ Disconnecting removes the local key and connection record. Complete the
 uninstall in GitHub using the link shown by Factory Floor if the App should also
 lose its GitHub-side installation grant.
 
+### Separate workflow-source identity
+
+Factory Floor exposes three independent GitHub roles: **GitHub target
+publication**, **GitHub workflow source**, and **GitHub merge identity**. The
+workflow-source App must be private, installed only on the repositories that
+hold workflow bundles, and granted exactly:
+
+- Contents: read
+- Metadata: read
+
+Use **Create workflow source App** in Factory Floor. The manifest callback and
+installation verification are server-side; the browser receives no private key,
+token, setup secret, or filesystem path. Protected keys are written with mode
+`0600` as content-addressed candidates beside
+`/var/lib/autofactum/secrets/github-workflow-source-app.pem`. PostgreSQL stores
+only App and installation metadata, repository coverage, and the selected key
+digest. Reconnect writes the candidate first and atomically selects its digest,
+so a crash or concurrent callback leaves either the complete prior connection
+or a complete replacement—never mixed App metadata and key material. Unselected
+candidates may remain after a failed callback and are safe because no database
+record references them; reconnect/disconnect maintenance may remove them later. Keep the target-publication App limited to target repositories;
+do not add workflow repositories to that write-capable installation.
+
+The service `/ready` probe reports API/process availability separately from the
+nested automation credential-role status. This permits restore and private App
+onboarding to complete while credentials are absent. A nested automation status
+of `not_ready` still keeps the worker in its guarded retry loop before issue
+intake, comments, Run creation, or Run advancement; it is not permission to
+process work. Saving automation settings never widens either App installation's
+repository selection: choose target and workflow-source repositories explicitly
+in their separate Factory Floor cards first.
+
+Roll out migration 0023 and the matching image while intake is idle. Before
+resuming polling, verify the workflow-source card is `ready`, covers the exact
+configured workflow repository, the target-publication card covers the target
+repository, and Factory Floor reports that the two roles use distinct Apps and protected keys. A
+missing installation, missing repository, role collision, broader token
+permission response, or unreadable key produces the sanitized readiness error
+`GitHub workflow-source and target credential roles are not ready` before issue
+intake or Run advancement.
+
+Migration 0023 is additive and does not copy existing target or merge
+credentials. For rollback, keep intake stopped and restore both the pre-migration
+database backup and the previous immutable image; replace the database before
+`pg_restore` rather than using an in-place `--clean` restore, because migration
+0023 adds foreign-key dependencies absent from the older dump. The previous
+binary enforces its exact migration set and must not be started against a database
+whose ledger contains migration 0023. Preserve the protected source key for a later forward
+recovery. Do not resume an older image if it would reuse the target App for
+workflow reads; restore the newer image or keep the worker stopped. A lost state
+volume requires **Rotate / reconnect** because PostgreSQL cannot reconstruct the
+source private key.
+
 ## AI provider connections
 
 For a self-hosted installation running beside OpenClaw, the preferred provider
@@ -242,8 +295,10 @@ rollback, and removes the test environment.
 
 ## Automation worker
 
-Factory Floor owns the issue-to-PR automation settings. In **Automation**, select
-the target repository, the workflow repository, the bundle-relative workflow
+Factory Floor owns the issue-to-PR automation settings. Configure the separate
+workflow-source and target-publication identities first. In **Automation**, select
+the target repository from the target identity, the workflow repository from the
+source identity, and the bundle-relative workflow
 path, and a Git reference. The worker resolves that reference to an immutable
 commit before creating a run and stores the complete resolved bundle with the
 run's blueprint version.

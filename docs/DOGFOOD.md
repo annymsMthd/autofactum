@@ -52,6 +52,8 @@ same-Run fixture, use the [disposable Docker deployment rehearsal](#disposable-d
 
 ## Recover after interruption
 
+Before enabling issue intake, confirm the three GitHub cards in Factory Floor are distinct. **GitHub workflow source** must cover the pinned workflow repository with only Contents-read and Metadata-read; **GitHub target publication** must cover the issue/PR repository; **GitHub merge identity** remains separately gated. The source and target Apps and key digests must differ. If readiness reports that the credential roles are not ready, repair the missing installation, repository selection, key rotation, or permission scope before labeling any issue. Never copy a key between roles or widen the target App to the workflow repository.
+
 Runs are recovered from their persisted Factory Floor state. After a restart or interruption:
 
 1. Reopen the existing run rather than creating a duplicate.

@@ -28,7 +28,8 @@ mod review_evidence;
 use autofactum_domain::{BlueprintVersionId, RunId};
 use autofactum_github_adapter::{
     GithubMergeConfigure, GithubMergeSetupError, GithubMergeSetupService, GithubOutputError,
-    GithubSetupError, GithubSetupService, StoredGithubCredentialProvider,
+    GithubSetupError, GithubSetupService, GithubWorkflowSourceSetupService,
+    StoredGithubCredentialProvider, StoredGithubWorkflowSourceCredentialProvider,
 };
 use autofactum_model_provider::{
     ModelProviderError, ModelProviderService,
@@ -60,6 +61,8 @@ pub struct ApiState {
     pool: PgPool,
     github_setup: Arc<GithubSetupService>,
     github_credentials: Arc<StoredGithubCredentialProvider>,
+    github_workflow_source_setup: Arc<GithubWorkflowSourceSetupService>,
+    github_workflow_source_credentials: Arc<StoredGithubWorkflowSourceCredentialProvider>,
     github_merge_setup: Arc<GithubMergeSetupService>,
     model_providers: Arc<ModelProviderService>,
     openclaw_a2a: Arc<OpenClawA2aService>,
@@ -78,6 +81,17 @@ impl ApiState {
             .expect("GitHub setup HTTP client must initialize");
         let github_credentials =
             StoredGithubCredentialProvider::new(repository.clone(), secret_path);
+        let workflow_source_secret_path =
+            PathBuf::from("/var/lib/autofactum/secrets/github-workflow-source-app.pem");
+        let github_workflow_source_setup = GithubWorkflowSourceSetupService::new(
+            repository.clone(),
+            workflow_source_secret_path.clone(),
+        )
+        .expect("GitHub workflow-source setup HTTP client must initialize");
+        let github_workflow_source_credentials = StoredGithubWorkflowSourceCredentialProvider::new(
+            repository.clone(),
+            workflow_source_secret_path,
+        );
         let github_merge_setup = GithubMergeSetupService::new(
             repository.clone(),
             PathBuf::from("/var/lib/autofactum/secrets/github-merge-app.pem"),
@@ -102,6 +116,8 @@ impl ApiState {
             pool,
             github_setup: Arc::new(github_setup),
             github_credentials: Arc::new(github_credentials),
+            github_workflow_source_setup: Arc::new(github_workflow_source_setup),
+            github_workflow_source_credentials: Arc::new(github_workflow_source_credentials),
             github_merge_setup: Arc::new(github_merge_setup),
             model_providers: Arc::new(model_providers),
             openclaw_a2a: Arc::new(openclaw_a2a),
@@ -175,6 +191,17 @@ impl ApiState {
     }
 
     #[must_use]
+    pub fn with_github_workflow_source_services(
+        mut self,
+        setup: GithubWorkflowSourceSetupService,
+        credentials: StoredGithubWorkflowSourceCredentialProvider,
+    ) -> Self {
+        self.github_workflow_source_setup = Arc::new(setup);
+        self.github_workflow_source_credentials = Arc::new(credentials);
+        self
+    }
+
+    #[must_use]
     pub fn with_github_services(
         mut self,
         setup: GithubSetupService,
@@ -222,6 +249,26 @@ pub fn router(state: ApiState) -> Router {
             get(github_settings).delete(disconnect_github),
         )
         .route("/v1/github/repositories", put(set_github_repositories))
+        .route(
+            "/v1/github/workflow-source/settings",
+            get(github_workflow_source_settings).delete(disconnect_github_workflow_source),
+        )
+        .route(
+            "/v1/github/workflow-source/repositories",
+            put(set_github_workflow_source_repositories),
+        )
+        .route(
+            "/v1/github/workflow-source/setup/start",
+            post(start_github_workflow_source_setup),
+        )
+        .route(
+            "/v1/github/workflow-source/setup/callback",
+            get(complete_github_workflow_source_manifest),
+        )
+        .route(
+            "/v1/github/workflow-source/setup/install",
+            get(complete_github_workflow_source_installation),
+        )
         .route(
             "/v1/github/merge-settings",
             get(github_merge_settings)
@@ -297,6 +344,10 @@ pub async fn serve_docker_review_rehearsal(
         .route("/v1/approvals", get(list_approvals))
         .route("/v1/automation/settings", get(automation_settings))
         .route("/v1/github/settings", get(github_settings))
+        .route(
+            "/v1/github/workflow-source/settings",
+            get(github_workflow_source_settings),
+        )
         .route("/v1/github/merge-settings", get(github_merge_settings))
         .route("/v1/model-providers/openai", get(model_provider_settings))
         .route("/v1/model-providers/openclaw", get(openclaw_a2a_settings))
@@ -341,24 +392,123 @@ async fn api_not_found() -> impl IntoResponse {
     )
 }
 
+struct AutomationCredentialCoverage {
+    source_covers: bool,
+    target_covers: bool,
+    separated: bool,
+}
+
+fn ready_status(ready: bool) -> &'static str {
+    if ready { "ready" } else { "not_ready" }
+}
+
+impl AutomationCredentialCoverage {
+    fn status(
+        &self,
+        settings: &AutomationSettingsRecord,
+        source_healthy: bool,
+        target_healthy: bool,
+    ) -> (&'static str, Value) {
+        let source_ready = self.source_covers && source_healthy;
+        let target_ready = self.target_covers && target_healthy;
+        (
+            ready_status(source_ready && target_ready && self.separated),
+            json!({
+                "workflow_source": {
+                    "status": ready_status(source_ready),
+                    "repository": settings.workflow_repository,
+                },
+                "target_publication": {
+                    "status": ready_status(target_ready),
+                    "repository": settings.target_repository,
+                },
+                "separated": self.separated,
+            }),
+        )
+    }
+}
+
+async fn automation_credential_coverage(
+    repository: &PgRunRepository,
+    settings: &AutomationSettingsRecord,
+) -> Result<AutomationCredentialCoverage, StoreError> {
+    let source = repository
+        .load_github_workflow_source_app_connection()
+        .await?;
+    let target = repository.load_github_app_connection().await?;
+    let source_covers = source.as_ref().is_some_and(|connection| {
+        connection.installation_id.is_some()
+            && connection
+                .repositories
+                .contains(&settings.workflow_repository)
+    });
+    let target_covers = target.as_ref().is_some_and(|connection| {
+        connection.installation_id.is_some()
+            && connection
+                .repositories
+                .contains(&settings.target_repository)
+    });
+    let separated = source
+        .as_ref()
+        .zip(target.as_ref())
+        .is_some_and(|(source, target)| {
+            source.app_id != target.app_id && source.pem_sha256 != target.pem_sha256
+        });
+    Ok(AutomationCredentialCoverage {
+        source_covers,
+        target_covers,
+        separated,
+    })
+}
+
 async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> {
     sqlx::query("SELECT 1").execute(&state.pool).await?;
-    let settings = state.github_setup.local_settings().await?;
-    let github = if settings.status == "ready" {
-        serde_json::to_value(state.github_credentials.health().await?)?
-    } else {
-        json!({"status": settings.status})
+
+    let automation = state.repository.load_automation_settings().await?;
+    let target_repository = automation
+        .as_ref()
+        .map(|settings| settings.target_repository.as_str());
+    let (github, github_ready) = match state.github_setup.local_settings().await {
+        Ok(settings) if settings.status == "ready" => {
+            match state.github_credentials.health(target_repository).await {
+                Ok(health) => (serde_json::to_value(health)?, true),
+                Err(_) => (json!({"status": "invalid"}), false),
+            }
+        }
+        Ok(settings) => (json!({"status": settings.status}), false),
+        Err(_) => (json!({"status": "invalid"}), false),
     };
+    let (github_workflow_source, workflow_source_ready) =
+        match state.github_workflow_source_setup.local_settings().await {
+            Ok(settings) if settings.status == "ready" => {
+                match state.github_workflow_source_credentials.health().await {
+                    Ok(health) => (serde_json::to_value(health)?, true),
+                    Err(_) => (json!({"status": "invalid"}), false),
+                }
+            }
+            Ok(settings) => (json!({"status": settings.status}), false),
+            Err(_) => (json!({"status": "invalid"}), false),
+        };
     let github_merge = state.github_merge_setup.settings().await?;
     let model_provider = state.model_providers.settings().await?;
     let openclaw = state.openclaw_a2a.settings().await?;
-    let automation = state.repository.load_automation_settings().await?;
     let discord = state.discord.readiness().await?;
     let discord_status = discord["status"].as_str().unwrap_or("invalid");
-    let ready = model_provider.status != "invalid"
+    let process_ready = model_provider.status != "invalid"
         && openclaw.status != "invalid"
         && !matches!(discord_status, "invalid" | "rotating")
         && github_merge.status != "invalid";
+    let (automation_status, credential_roles) = match automation.as_ref() {
+        None => ("not_configured", json!({})),
+        Some(settings) => automation_credential_coverage(&state.repository, settings)
+            .await?
+            .status(settings, workflow_source_ready, github_ready),
+    };
+    // This endpoint is the container/service readiness probe. Credential-role
+    // readiness remains visible below and is enforced by the worker before any
+    // issue query or Run mutation, but it must not deadlock staged restore or
+    // credential onboarding by preventing the API from becoming available.
+    let ready = process_ready;
     let status = if ready {
         StatusCode::OK
     } else {
@@ -368,24 +518,51 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
         status,
         Json(json!({
             "status": if ready { "ready" } else { "not_ready" },
+            "process_status": if process_ready { "ready" } else { "not_ready" },
             "github": github,
+            "github_workflow_source": github_workflow_source,
             "github_merge": github_merge,
             "model_provider": model_provider,
             "openclaw": openclaw,
             "discord": discord,
-            "automation": if automation.is_some() { json!({"status": "ready"}) } else { json!({"status": "not_configured"}) },
+            "automation": {
+                "status": automation_status,
+                "credential_roles": credential_roles,
+            },
         })),
     )
         .into_response())
 }
 
 async fn automation_settings(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        match state.repository.load_automation_settings().await? {
-            Some(settings) => serde_json::to_value(settings)?,
-            None => json!({"status": "not_configured"}),
-        },
-    ))
+    let value = match state.repository.load_automation_settings().await? {
+        Some(settings) => {
+            let coverage = automation_credential_coverage(&state.repository, &settings).await?;
+            let source_healthy = coverage.source_covers
+                && state
+                    .github_workflow_source_credentials
+                    .health()
+                    .await
+                    .is_ok();
+            let target_healthy = coverage.target_covers
+                && state
+                    .github_credentials
+                    .health(Some(&settings.target_repository))
+                    .await
+                    .is_ok();
+            let (status, credential_roles) =
+                coverage.status(&settings, source_healthy, target_healthy);
+            let mut value = serde_json::to_value(settings)?;
+            let object = value
+                .as_object_mut()
+                .expect("automation settings serialize as an object");
+            object.insert("status".into(), json!(status));
+            object.insert("credential_roles".into(), credential_roles);
+            value
+        }
+        None => json!({"status": "not_configured"}),
+    };
+    Ok(Json(value))
 }
 
 #[derive(Debug, Deserialize)]
@@ -450,14 +627,21 @@ async fn save_automation_settings(
             "Discord approval destination is not ready or allowlisted".into(),
         ));
     }
-    let github = state.github_setup.settings().await?;
-    let mut selected = github.repositories;
-    for repository in [&request.target_repository, &request.workflow_repository] {
-        if !selected.contains(repository) {
-            selected.push(repository.clone());
-        }
+    let github = state.github_setup.local_settings().await?;
+    if !github.repositories.contains(&request.target_repository) {
+        return Err(ApiError::BadRequest(
+            "target repository must already be selected for publication".into(),
+        ));
     }
-    state.github_setup.set_repositories(selected).await?;
+    let workflow_source = state.github_workflow_source_setup.local_settings().await?;
+    if !workflow_source
+        .repositories
+        .contains(&request.workflow_repository)
+    {
+        return Err(ApiError::BadRequest(
+            "workflow repository must already be selected for read-only source access".into(),
+        ));
+    }
     state
         .repository
         .save_automation_settings(&AutomationSettingsRecord {
@@ -618,6 +802,96 @@ async fn set_github_repositories(
 
 async fn disconnect_github(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
     let uninstall_url = state.github_setup.disconnect().await?;
+    Ok(Json(json!({
+        "status": "not_configured",
+        "uninstall_url": uninstall_url
+    })))
+}
+
+async fn github_workflow_source_settings(
+    State(state): State<ApiState>,
+) -> Result<Json<Value>, ApiError> {
+    let mut settings = state.github_workflow_source_setup.local_settings().await?;
+    if !state
+        .github_workflow_source_setup
+        .selected_secret_is_valid()
+        .await?
+    {
+        settings.status = "invalid";
+    } else if settings.installation_id.is_some() {
+        match state.github_workflow_source_setup.settings().await {
+            Ok(remote) => settings = remote,
+            Err(_) => settings.status = "invalid",
+        }
+    }
+    if settings.status == "ready"
+        && state
+            .github_workflow_source_credentials
+            .health()
+            .await
+            .is_err()
+    {
+        settings.status = "invalid";
+    }
+    Ok(Json(serde_json::to_value(settings)?))
+}
+
+async fn start_github_workflow_source_setup(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let host = headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::BadRequest("Host header is required".into()))?;
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("http");
+    let start = state
+        .github_workflow_source_setup
+        .begin(&format!("{scheme}://{host}"))
+        .await?;
+    Ok(Json(serde_json::to_value(start)?))
+}
+
+async fn complete_github_workflow_source_manifest(
+    State(state): State<ApiState>,
+    Query(callback): Query<GithubManifestCallback>,
+) -> Result<Redirect, ApiError> {
+    let completion = state
+        .github_workflow_source_setup
+        .complete_manifest(&callback.state, &callback.code)
+        .await?;
+    Ok(Redirect::temporary(&completion.install_url))
+}
+
+async fn complete_github_workflow_source_installation(
+    State(state): State<ApiState>,
+    Query(callback): Query<GithubInstallationCallback>,
+) -> Result<Redirect, ApiError> {
+    state
+        .github_workflow_source_setup
+        .verify_installation(callback.installation_id)
+        .await?;
+    Ok(Redirect::temporary("/#github-workflow-source-settings"))
+}
+
+async fn set_github_workflow_source_repositories(
+    State(state): State<ApiState>,
+    Json(request): Json<GithubRepositoriesRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .github_workflow_source_setup
+        .set_repositories(request.repositories)
+        .await?;
+    github_workflow_source_settings(State(state)).await
+}
+
+async fn disconnect_github_workflow_source(
+    State(state): State<ApiState>,
+) -> Result<Json<Value>, ApiError> {
+    let uninstall_url = state.github_workflow_source_setup.disconnect().await?;
     Ok(Json(json!({
         "status": "not_configured",
         "uninstall_url": uninstall_url
@@ -1131,7 +1405,8 @@ fn is_commit_identifier(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use autofactum_storage::{
-        AutomationSettingsRecord, DiscordApprovalScopeRecord, PgRunRepository,
+        AutomationSettingsRecord, DiscordApprovalScopeRecord,
+        GithubWorkflowSourceAppConnectionRecord, PgRunRepository,
     };
     use axum::{
         body::Body,
@@ -1142,7 +1417,7 @@ mod tests {
     use sqlx::PgPool;
     use tower::ServiceExt;
 
-    use super::{ApiState, router};
+    use super::{ApiState, automation_credential_coverage, router};
 
     fn create_request() -> Value {
         json!({
@@ -1157,6 +1432,467 @@ mod tests {
     async fn response_json(response: axum::response::Response) -> Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn automation_coverage_rejects_uncovered_repositories(pool: PgPool) {
+        let repository = PgRunRepository::new(pool.clone());
+        let settings = AutomationSettingsRecord {
+            target_repository: "example/target".into(),
+            workflow_repository: "example/workflows".into(),
+            workflow_path: "workflow.yaml".into(),
+            workflow_ref: "main".into(),
+            approval_scope: None,
+        };
+        repository
+            .save_github_app_connection(10, "target", &[1; 32])
+            .await
+            .unwrap();
+        repository.set_github_installation(11).await.unwrap();
+        repository
+            .set_github_repositories(std::slice::from_ref(&settings.target_repository))
+            .await
+            .unwrap();
+        let mut source = GithubWorkflowSourceAppConnectionRecord {
+            app_id: 20,
+            app_slug: "source".into(),
+            installation_id: Some(21),
+            repositories: vec!["example/other".into()],
+            pem_sha256: [2; 32],
+        };
+        repository
+            .save_github_workflow_source_app_connection(&source)
+            .await
+            .unwrap();
+
+        let (status, coverage) = automation_credential_coverage(&repository, &settings)
+            .await
+            .unwrap()
+            .status(&settings, true, true);
+        assert_eq!(status, "not_ready");
+        assert_eq!(coverage["workflow_source"]["status"], "not_ready");
+        assert_eq!(coverage["target_publication"]["status"], "ready");
+        assert_eq!(coverage["separated"], true);
+
+        source.repositories = vec![settings.workflow_repository.clone()];
+        repository
+            .save_github_workflow_source_app_connection(&source)
+            .await
+            .unwrap();
+        let (status, coverage) = automation_credential_coverage(&repository, &settings)
+            .await
+            .unwrap()
+            .status(&settings, true, true);
+        assert_eq!(status, "ready");
+        assert_eq!(coverage["workflow_source"]["status"], "ready");
+
+        let app = router(ApiState::new(pool));
+        let rejected = app
+            .clone()
+            .oneshot(
+                Request::put("/v1/automation/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "target_repository": "example/new-target",
+                            "workflow_repository": "example/unselected-workflows",
+                            "workflow_path": "workflow.yaml",
+                            "workflow_ref": "main"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let target = repository
+            .load_github_app_connection()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            target.repositories,
+            vec![settings.target_repository.clone()]
+        );
+        let persisted_source = repository
+            .load_github_workflow_source_app_connection()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted_source.repositories,
+            vec![settings.workflow_repository.clone()]
+        );
+
+        let source_response = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/github/workflow-source/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(source_response.status(), StatusCode::OK);
+        let source_response = response_json(source_response).await;
+        assert_eq!(source_response["status"], "invalid");
+        assert!(!source_response.to_string().contains("pem"));
+
+        source.installation_id = None;
+        repository
+            .save_github_workflow_source_app_connection(&source)
+            .await
+            .unwrap();
+        let preinstallation_restore = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/github/workflow-source/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preinstallation_restore.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(preinstallation_restore).await["status"],
+            "invalid"
+        );
+
+        repository
+            .save_automation_settings(&settings)
+            .await
+            .unwrap();
+        let response = app
+            .oneshot(
+                Request::get("/v1/automation/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = response_json(response).await;
+        assert_eq!(response["status"], "not_ready");
+        assert_eq!(
+            response["credential_roles"]["workflow_source"]["status"],
+            "not_ready"
+        );
+        assert_eq!(
+            response["credential_roles"]["target_publication"]["status"],
+            "not_ready"
+        );
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn automation_endpoints_report_each_credential_role_independently(pool: PgPool) {
+        use super::{
+            GithubSetupService, GithubWorkflowSourceSetupService, StoredGithubCredentialProvider,
+            StoredGithubWorkflowSourceCredentialProvider,
+        };
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use rsa::{
+            RsaPrivateKey,
+            pkcs8::{EncodePrivateKey, LineEnding},
+        };
+        use sha2::{Digest, Sha256};
+
+        let repository = PgRunRepository::new(pool.clone());
+        let settings = AutomationSettingsRecord {
+            target_repository: "example/target".into(),
+            workflow_repository: "example/workflows".into(),
+            workflow_path: "workflow.yaml".into(),
+            workflow_ref: "main".into(),
+            approval_scope: None,
+        };
+        repository
+            .save_automation_settings(&settings)
+            .await
+            .unwrap();
+
+        // Ephemeral fixture keys; every credential request goes to loopback.
+        let directory = tempfile::tempdir().unwrap();
+        let target_path = directory.path().join("target.pem");
+        let source_path = directory.path().join("source.pem");
+        let fixture_key = || {
+            RsaPrivateKey::new(&mut rand::thread_rng(), 2048)
+                .unwrap()
+                .to_pkcs8_pem(LineEnding::LF)
+                .unwrap()
+        };
+        let target_key = fixture_key();
+        let source_key = fixture_key();
+        let target_digest: [u8; 32] = Sha256::digest(target_key.as_bytes()).into();
+        let source_digest: [u8; 32] = Sha256::digest(source_key.as_bytes()).into();
+        std::fs::write(&target_path, target_key.as_bytes()).unwrap();
+        for (key, digest) in [(&source_key, source_digest), (&target_key, target_digest)] {
+            std::fs::write(
+                directory
+                    .path()
+                    .join(format!("source.pem.{}", super::hex_digest(&digest))),
+                key.as_bytes(),
+            )
+            .unwrap();
+        }
+
+        repository
+            .save_github_app_connection(10, "target", &target_digest)
+            .await
+            .unwrap();
+        repository.set_github_installation(11).await.unwrap();
+
+        for (
+            case,
+            source_covers,
+            target_covers,
+            source_healthy,
+            target_healthy,
+            first_target_healthy,
+            app_collision,
+            key_collision,
+        ) in [
+            ("healthy", true, true, true, true, None, false, false),
+            (
+                "source uncovered",
+                false,
+                true,
+                true,
+                true,
+                None,
+                false,
+                false,
+            ),
+            (
+                "target uncovered",
+                true,
+                false,
+                true,
+                true,
+                None,
+                false,
+                false,
+            ),
+            (
+                "source unhealthy",
+                true,
+                true,
+                false,
+                true,
+                None,
+                false,
+                false,
+            ),
+            (
+                "target unhealthy",
+                true,
+                true,
+                true,
+                false,
+                None,
+                false,
+                false,
+            ),
+            (
+                "first target healthy, configured target unhealthy",
+                true,
+                true,
+                true,
+                false,
+                Some(true),
+                false,
+                false,
+            ),
+            (
+                "first target unhealthy, configured target healthy",
+                true,
+                true,
+                true,
+                true,
+                Some(false),
+                false,
+                false,
+            ),
+            ("shared App", true, true, true, true, None, true, false),
+            (
+                "shared key digest",
+                true,
+                true,
+                true,
+                true,
+                None,
+                false,
+                true,
+            ),
+        ] {
+            let source_app_id = if app_collision { 10 } else { 20 };
+            let source = GithubWorkflowSourceAppConnectionRecord {
+                app_id: source_app_id,
+                app_slug: "source".into(),
+                installation_id: Some(21),
+                repositories: vec![if source_covers {
+                    settings.workflow_repository.clone()
+                } else {
+                    "example/other".into()
+                }],
+                pem_sha256: if key_collision {
+                    target_digest
+                } else {
+                    source_digest
+                },
+            };
+            let mut target_repositories = vec![if target_covers {
+                settings.target_repository.clone()
+            } else {
+                "example/other".into()
+            }];
+            if first_target_healthy.is_some() {
+                // Sorts before example/target regardless of persisted order.
+                target_repositories.push("example/aaa".into());
+            }
+            repository
+                .set_github_repositories(&target_repositories)
+                .await
+                .unwrap();
+            if app_collision {
+                // Simulate inconsistent restored data in this test database only.
+                sqlx::query("ALTER TABLE github_workflow_source_app_connections DISABLE TRIGGER github_workflow_source_role_separation")
+                    .execute(&pool).await.unwrap();
+            }
+            repository
+                .save_github_workflow_source_app_connection(&source)
+                .await
+                .unwrap();
+
+            let read_permissions = || json!({"contents":"read","metadata":"read"});
+            let token_response = |healthy, permissions| {
+                if healthy {
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "token": "loopback-fixture-token",
+                            "expires_at": "2099-01-01T00:00:00Z",
+                            "permissions": permissions,
+                        })),
+                    )
+                } else {
+                    (StatusCode::FORBIDDEN, Json(json!({})))
+                }
+            };
+            let fixture = Router::new()
+                .route("/app/installations/21", get(move || async move {
+                    Json(json!({"id":21,"app_id":source_app_id,"permissions":read_permissions()}))
+                }))
+                .route("/app/installations/21/access_tokens", post(move || async move {
+                    token_response(source_healthy, read_permissions())
+                }))
+                .route("/app/installations/11/access_tokens", post(move |Json(body): Json<Value>| async move {
+                    let healthy = match body["repositories"] {
+                        ref repositories if *repositories == json!(["aaa"]) => {
+                            first_target_healthy.expect("unexpected first target probe")
+                        }
+                        ref repositories if *repositories == json!(["target"]) && target_covers => target_healthy,
+                        _ => panic!("unexpected target repository selection"),
+                    };
+                    token_response(healthy, json!({
+                        "contents":"write","issues":"write","metadata":"read","pull_requests":"write"
+                    }))
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+            for endpoint in ["/ready", "/v1/automation/settings"] {
+                let app = router(
+                    ApiState::new(pool.clone())
+                        .with_github_services(
+                            GithubSetupService::new(repository.clone(), target_path.clone())
+                                .unwrap(),
+                            StoredGithubCredentialProvider::new(
+                                repository.clone(),
+                                target_path.clone(),
+                            )
+                            .with_api_base_url(base_url.clone()),
+                        )
+                        .with_github_workflow_source_services(
+                            GithubWorkflowSourceSetupService::new(
+                                repository.clone(),
+                                source_path.clone(),
+                            )
+                            .unwrap(),
+                            StoredGithubWorkflowSourceCredentialProvider::new(
+                                repository.clone(),
+                                source_path.clone(),
+                            )
+                            .with_api_base_url(base_url.clone()),
+                        ),
+                );
+                let response = app
+                    .oneshot(Request::get(endpoint).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{case}: {endpoint}");
+                let body = response_json(response).await;
+                let automation = if endpoint == "/ready" {
+                    assert_eq!(body["status"], "ready", "{case}");
+                    assert_eq!(body["process_status"], "ready", "{case}");
+                    assert_eq!(
+                        body["github_workflow_source"]["status"],
+                        if source_healthy { "ready" } else { "invalid" },
+                        "{case}"
+                    );
+                    assert_eq!(
+                        body["github"]["status"],
+                        if target_covers && target_healthy {
+                            "ready"
+                        } else {
+                            "invalid"
+                        },
+                        "{case}"
+                    );
+                    &body["automation"]
+                } else {
+                    &body
+                };
+                let role_status = |ready| if ready { "ready" } else { "not_ready" };
+                assert_eq!(
+                    automation["status"],
+                    if source_covers
+                        && target_covers
+                        && source_healthy
+                        && target_healthy
+                        && !app_collision
+                        && !key_collision
+                    {
+                        "ready"
+                    } else {
+                        "not_ready"
+                    },
+                    "{case}: {endpoint}"
+                );
+                assert_eq!(
+                    automation["credential_roles"],
+                    json!({
+                        "workflow_source": {
+                            "status": role_status(source_covers && source_healthy),
+                            "repository": settings.workflow_repository,
+                        },
+                        "target_publication": {
+                            "status": role_status(target_covers && target_healthy),
+                            "repository": settings.target_repository,
+                        },
+                        "separated": !app_collision && !key_collision,
+                    }),
+                    "{case}: {endpoint}"
+                );
+                assert!(
+                    !body.to_string().contains("loopback-fixture-token"),
+                    "{case}: {endpoint}"
+                );
+            }
+            server.abort();
+        }
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]
@@ -1494,6 +2230,46 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("http://factory.local:8081/v1/github/setup/callback")
+        );
+
+        let workflow_source_settings = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/github/workflow-source/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(workflow_source_settings.status(), StatusCode::OK);
+        let workflow_source_settings = response_json(workflow_source_settings).await;
+        assert_eq!(workflow_source_settings["status"], "not_configured");
+        let sanitized = workflow_source_settings.to_string();
+        for forbidden in ["token", "private", "secret", "pem", "path"] {
+            assert!(!sanitized.contains(forbidden));
+        }
+
+        let workflow_source_start = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/github/workflow-source/setup/start")
+                    .header("host", "factory.local:8081")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(workflow_source_start.status(), StatusCode::OK);
+        let workflow_source_start = response_json(workflow_source_start).await;
+        let workflow_source_manifest: Value =
+            serde_json::from_str(workflow_source_start["manifest"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            workflow_source_manifest["default_permissions"],
+            json!({"contents": "read", "metadata": "read"})
+        );
+        assert_eq!(
+            workflow_source_manifest["redirect_url"],
+            "http://factory.local:8081/v1/github/workflow-source/setup/callback"
         );
 
         let created = app

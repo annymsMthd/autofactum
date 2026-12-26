@@ -4,6 +4,8 @@ mod merge;
 mod merge_setup;
 mod output;
 mod repository;
+mod workflow_source_credentials;
+mod workflow_source_setup;
 
 pub use github_app::*;
 pub use github_setup::*;
@@ -11,6 +13,8 @@ pub use merge::*;
 pub use merge_setup::*;
 pub use output::*;
 pub use repository::*;
+pub use workflow_source_credentials::*;
+pub use workflow_source_setup::*;
 
 use std::sync::Arc;
 

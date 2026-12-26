@@ -6,8 +6,9 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::{
-    GithubAdapterError, GithubCredentialProvider, GithubIssue, GithubIssueIntake,
-    GithubOutputError, HttpGithubApi, ImportOutcome,
+    GithubAdapterError, GithubIssue, GithubIssueIntake, GithubOutputError,
+    GithubTargetPublicationCredential, GithubWorkflowSourceCredential, HttpGithubApi,
+    ImportOutcome,
 };
 use autofactum_domain::RunId;
 use autofactum_storage::PgRunRepository;
@@ -21,7 +22,7 @@ pub struct CredentialedGithubIssueIntake<C> {
     base_url: Option<u16>,
 }
 
-impl<C: GithubCredentialProvider> CredentialedGithubIssueIntake<C> {
+impl<C: GithubTargetPublicationCredential> CredentialedGithubIssueIntake<C> {
     #[must_use]
     pub fn new(
         credentials: Arc<C>,
@@ -93,7 +94,7 @@ pub struct GithubRepositoryReader<C> {
     base_url: String,
 }
 
-impl<C: GithubCredentialProvider> GithubRepositoryReader<C> {
+impl<C: GithubWorkflowSourceCredential> GithubRepositoryReader<C> {
     pub fn new(credentials: Arc<C>) -> Result<Self, GithubRepositoryError> {
         Ok(Self {
             client: Client::builder().user_agent("autofactum/0.1").build()?,

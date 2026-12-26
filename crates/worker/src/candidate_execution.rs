@@ -16,7 +16,7 @@ pub struct LocalCandidateTest<'a> {
     pub resolved: &'a Value,
 }
 
-impl<A, C> Harness<A, C> {
+impl<A, S, T> Harness<A, S, T> {
     /// Opt-in local test handoff. The trusted caller supplies the bundle pinned
     /// for the run, its input and resolved test input. No scheduler state or
     /// approval is changed, and no provider is called by this method.
@@ -123,7 +123,7 @@ pub(super) struct CandidateTransport {
     client: Client,
 }
 
-impl<A, C> Harness<A, C> {
+impl<A, S, T> Harness<A, S, T> {
     /// Configure the dedicated candidate transport independently of the legacy
     /// runner. This neither enables a workflow producer nor grants Run access.
     pub fn with_candidate_runner(

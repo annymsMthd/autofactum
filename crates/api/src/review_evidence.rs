@@ -329,6 +329,8 @@ mod tests {
     const ACTION: [u8; 32] = [2; 32];
 
     struct FixtureToken;
+    impl autofactum_github_adapter::GithubTargetPublicationCredential for FixtureToken {}
+
     impl GithubCredentialProvider for FixtureToken {
         async fn resolve(&self, repository: &str) -> Result<GithubToken, GithubOutputError> {
             assert_eq!(repository, REPO);

@@ -24,14 +24,15 @@ use std::{
 
 use autofactum_domain::{BlueprintVersionId, RunId, RunStatus};
 use autofactum_github_adapter::{
-    CredentialedGithubIssueIntake, FileChange, GithubCredentialProvider,
-    GithubPullRequestReviewApi, GithubRepositoryReader, GithubWriteApi, GovernedGithubOutput,
-    HttpGithubWriteApi, PullRequestApprovalPolicy, PullRequestPlan, StoredGithubCredentialProvider,
+    CredentialedGithubIssueIntake, FileChange, GithubPullRequestReviewApi, GithubRepositoryReader,
+    GithubTargetPublicationCredential, GithubWorkflowSourceCredential, GithubWriteApi,
+    GovernedGithubOutput, HttpGithubWriteApi, PullRequestApprovalPolicy, PullRequestPlan,
+    StoredGithubCredentialProvider, StoredGithubWorkflowSourceCredentialProvider,
 };
 use autofactum_model_provider::openclaw_a2a::OpenClawA2aService;
 use autofactum_storage::{
-    AutomationSettingsRecord, NewBlueprintVersion, NewPullRequestApprovalGate, NewRun,
-    NodeExecutionStatus, PgRunRepository,
+    AutomationSettingsRecord, GithubAppConnectionRecord, GithubWorkflowSourceAppConnectionRecord,
+    NewBlueprintVersion, NewPullRequestApprovalGate, NewRun, NodeExecutionStatus, PgRunRepository,
 };
 use autofactum_workflow_schema::{Workflow, WorkflowBundle, WorkflowNode, WorkflowSource};
 use reqwest::Client;
@@ -100,11 +101,12 @@ fn validate_merge_boundary(
     Ok(())
 }
 
-pub struct Harness<A, C> {
+pub struct Harness<A, S, T> {
     repository: PgRunRepository,
-    reader: GithubRepositoryReader<C>,
-    intake: CredentialedGithubIssueIntake<C>,
-    output: GovernedGithubOutput<A, C>,
+    enforce_stored_credential_roles: bool,
+    reader: GithubRepositoryReader<S>,
+    intake: CredentialedGithubIssueIntake<T>,
+    output: GovernedGithubOutput<A, T>,
     openclaw: OpenClawA2aService,
     #[cfg(unix)]
     litellm: Option<autofactum_model_provider::litellm::LiteLlmProducer>,
@@ -112,10 +114,29 @@ pub struct Harness<A, C> {
     #[cfg(unix)]
     candidate_provision: Option<artifact_scheduler::CandidateProvision>,
     #[cfg(unix)]
-    exact_output: artifact_staging::GithubArtifactPrProvider<C>,
+    exact_output: artifact_staging::GithubArtifactPrProvider<T>,
 }
 
-impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
+pub fn stored_credential_roles_are_ready(
+    source: &GithubWorkflowSourceAppConnectionRecord,
+    target: &GithubAppConnectionRecord,
+    settings: &AutomationSettingsRecord,
+) -> bool {
+    source.installation_id.is_some()
+        && target.installation_id.is_some()
+        && source.repositories.contains(&settings.workflow_repository)
+        && target.repositories.contains(&settings.target_repository)
+        && source.app_id != target.app_id
+        && source.pem_sha256 != target.pem_sha256
+}
+
+impl
+    Harness<
+        HttpGithubWriteApi,
+        StoredGithubWorkflowSourceCredentialProvider,
+        StoredGithubCredentialProvider,
+    >
+{
     #[cfg(all(unix, feature = "docker-review-rehearsal"))]
     #[doc(hidden)]
     pub fn with_docker_review_rehearsal(
@@ -124,27 +145,36 @@ impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
         github_port: u16,
     ) -> Result<Self, HarnessError> {
         let url = format!("http://127.0.0.1:{github_port}");
-        let credentials = Arc::new(
+        let source_credentials = Arc::new(
+            StoredGithubWorkflowSourceCredentialProvider::new(
+                self.repository.clone(),
+                state_directory.join("secrets/github-workflow-source-app.pem"),
+            )
+            .with_api_base_url(url.clone()),
+        );
+        let target_credentials = Arc::new(
             StoredGithubCredentialProvider::new(
                 self.repository.clone(),
                 state_directory.join("secrets/github-app.pem"),
             )
             .with_api_base_url(url.clone()),
         );
-        self.reader = GithubRepositoryReader::new(credentials.clone())?.with_base_url(url.clone());
+        self.reader = GithubRepositoryReader::new(source_credentials)?.with_base_url(url.clone());
         self.intake = CredentialedGithubIssueIntake::new(
-            credentials.clone(),
+            target_credentials.clone(),
             self.repository.clone(),
             "https://factory.invalid".into(),
         )
         .with_loopback_fixture(github_port);
         self.output = GovernedGithubOutput::new(
             Arc::new(HttpGithubWriteApi::with_base_url(url.clone())?),
-            credentials.clone(),
+            target_credentials.clone(),
             self.repository.clone(),
         );
-        self.exact_output =
-            artifact_staging::GithubArtifactPrProvider::for_loopback_fixture(credentials, &url)?;
+        self.exact_output = artifact_staging::GithubArtifactPrProvider::for_loopback_fixture(
+            target_credentials,
+            &url,
+        )?;
         Ok(self)
     }
 
@@ -154,19 +184,23 @@ impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
         factory_floor_base_url: String,
         script_runner_url: String,
     ) -> Result<Self, HarnessError> {
-        let credentials = Arc::new(StoredGithubCredentialProvider::new(
+        let source_credentials = Arc::new(StoredGithubWorkflowSourceCredentialProvider::new(
+            repository.clone(),
+            state_directory.join("secrets/github-workflow-source-app.pem"),
+        ));
+        let target_credentials = Arc::new(StoredGithubCredentialProvider::new(
             repository.clone(),
             state_directory.join("secrets/github-app.pem"),
         ));
-        let reader = GithubRepositoryReader::new(credentials.clone())?;
+        let reader = GithubRepositoryReader::new(source_credentials)?;
         let intake = CredentialedGithubIssueIntake::new(
-            credentials.clone(),
+            target_credentials.clone(),
             repository.clone(),
             factory_floor_base_url,
         );
         let output = GovernedGithubOutput::new(
             Arc::new(HttpGithubWriteApi::new()?),
-            credentials.clone(),
+            target_credentials.clone(),
             repository.clone(),
         );
         let openclaw = OpenClawA2aService::new(
@@ -175,6 +209,7 @@ impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
         );
         Ok(Self {
             repository,
+            enforce_stored_credential_roles: true,
             reader,
             intake,
             output,
@@ -185,13 +220,13 @@ impl Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
             #[cfg(unix)]
             candidate_provision: None,
             #[cfg(unix)]
-            exact_output: artifact_staging::GithubArtifactPrProvider::new(credentials.clone())?,
+            exact_output: artifact_staging::GithubArtifactPrProvider::new(target_credentials)?,
         })
     }
 }
 
 #[cfg(unix)]
-impl<A, C> Harness<A, C> {
+impl<A, S, T> Harness<A, S, T> {
     /// Configure a fixed worker-only route; does not authorize any Run.
     pub fn with_litellm_producer(
         mut self,
@@ -231,7 +266,27 @@ impl<A, C> Harness<A, C> {
     }
 }
 
-impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider> Harness<A, C> {
+impl<
+    A: GithubWriteApi + GithubPullRequestReviewApi,
+    S: GithubWorkflowSourceCredential,
+    T: GithubTargetPublicationCredential,
+> Harness<A, S, T>
+{
+    pub async fn verify_startup_readiness(&self) -> Result<(), HarnessError> {
+        let Some(settings) = self.repository.load_automation_settings().await? else {
+            return Ok(());
+        };
+        if !self.enforce_stored_credential_roles {
+            return Ok(());
+        }
+        self.verify_stored_credential_roles(&settings).await?;
+        self.reader
+            .resolve_commit(&settings.workflow_repository, &settings.workflow_ref)
+            .await
+            .map_err(|_| HarnessError::GithubCredentialRolesNotReady)?;
+        Ok(())
+    }
+
     pub async fn tick(&self) -> Result<TickOutcome, HarnessError> {
         self.tick_with_merge_boundary(false).await
     }
@@ -248,6 +303,9 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         let Some(settings) = self.repository.load_automation_settings().await? else {
             return Ok(TickOutcome::NotConfigured);
         };
+        if self.enforce_stored_credential_roles {
+            self.verify_stored_credential_roles(&settings).await?;
+        }
         let bundle = self
             .load_bundle(
                 &settings.workflow_repository,
@@ -321,6 +379,26 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             }
         }
         Ok(TickOutcome::Idle)
+    }
+
+    async fn verify_stored_credential_roles(
+        &self,
+        settings: &AutomationSettingsRecord,
+    ) -> Result<(), HarnessError> {
+        let source = self
+            .repository
+            .load_github_workflow_source_app_connection()
+            .await?
+            .ok_or(HarnessError::GithubCredentialRolesNotReady)?;
+        let target = self
+            .repository
+            .load_github_app_connection()
+            .await?
+            .ok_or(HarnessError::GithubCredentialRolesNotReady)?;
+        if !stored_credential_roles_are_ready(&source, &target, settings) {
+            return Err(HarnessError::GithubCredentialRolesNotReady);
+        }
+        Ok(())
     }
 
     async fn load_bundle(
@@ -1122,6 +1200,8 @@ pub enum HarnessError {
     RunInputConflict,
     #[error("Discord approval scope is not ready or allowlisted")]
     ApprovalScopeNotReady,
+    #[error("GitHub workflow-source and target credential roles are not ready")]
+    GithubCredentialRolesNotReady,
     #[error("isolated PR-only worker refuses workflows containing github.merge")]
     MergeOutsidePrOnlyBoundary,
     #[error("workflow node configuration is invalid")]
@@ -1196,6 +1276,9 @@ impl HarnessError {
             }
             Self::ApprovalScopeNotReady => {
                 "Discord approval scope is not ready or allowlisted".into()
+            }
+            Self::GithubCredentialRolesNotReady => {
+                "GitHub workflow-source and target credential roles are not ready".into()
             }
             Self::InvalidRuntimeDigest => "script runner runtime digest is invalid".into(),
             Self::UnsupportedMachine(_) => "workflow machine is unsupported".into(),
@@ -1361,10 +1444,16 @@ spec:
         assert!(bundle_file_path("/absolute.md").is_err());
     }
 
-    #[derive(Clone)]
-    struct TestCredentials;
+    #[derive(Clone, Default)]
+    struct TestCredentials {
+        calls: Arc<AtomicUsize>,
+    }
+    impl autofactum_github_adapter::GithubWorkflowSourceCredential for TestCredentials {}
+    impl autofactum_github_adapter::GithubTargetPublicationCredential for TestCredentials {}
+
     impl GithubCredentialProvider for TestCredentials {
         async fn resolve(&self, _: &str) -> Result<GithubToken, GithubOutputError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(GithubToken::new("test-token".into()))
         }
     }
@@ -1583,8 +1672,9 @@ spec:
         github: Arc<TestGithub>,
         openclaw: OpenClawA2aService,
         runner_url: &str,
-    ) -> Harness<TestGithub, TestCredentials> {
+    ) -> Harness<TestGithub, TestCredentials, TestCredentials> {
         Harness {
+            enforce_stored_credential_roles: false,
             reader: GithubRepositoryReader::new(credentials.clone()).unwrap(),
             intake: CredentialedGithubIssueIntake::new(
                 credentials.clone(),
@@ -1602,6 +1692,211 @@ spec:
             #[cfg(unix)]
             exact_output: artifact_staging::GithubArtifactPrProvider::new(credentials).unwrap(),
         }
+    }
+
+    #[test]
+    fn credential_role_readiness_rejects_every_missing_or_unsafe_shape() {
+        let settings = AutomationSettingsRecord {
+            target_repository: "example/project".into(),
+            workflow_repository: "example/workflows".into(),
+            workflow_path: "workflows/test.yaml".into(),
+            workflow_ref: "main".into(),
+            approval_scope: None,
+        };
+        let source = GithubWorkflowSourceAppConnectionRecord {
+            app_id: 1,
+            app_slug: "source".into(),
+            installation_id: Some(11),
+            repositories: vec![settings.workflow_repository.clone()],
+            pem_sha256: [1; 32],
+        };
+        let target = GithubAppConnectionRecord {
+            app_id: 2,
+            app_slug: "target".into(),
+            installation_id: Some(22),
+            repositories: vec![settings.target_repository.clone()],
+            pem_sha256: [2; 32],
+        };
+        assert!(stored_credential_roles_are_ready(
+            &source, &target, &settings
+        ));
+        let mut unsafe_source = source.clone();
+        unsafe_source.installation_id = None;
+        assert!(!stored_credential_roles_are_ready(
+            &unsafe_source,
+            &target,
+            &settings
+        ));
+        unsafe_source = source.clone();
+        unsafe_source.repositories.clear();
+        assert!(!stored_credential_roles_are_ready(
+            &unsafe_source,
+            &target,
+            &settings
+        ));
+        unsafe_source = source.clone();
+        unsafe_source.app_id = target.app_id;
+        assert!(!stored_credential_roles_are_ready(
+            &unsafe_source,
+            &target,
+            &settings
+        ));
+        unsafe_source = source.clone();
+        unsafe_source.pem_sha256 = target.pem_sha256;
+        assert!(!stored_credential_roles_are_ready(
+            &unsafe_source,
+            &target,
+            &settings
+        ));
+        let mut unsafe_target = target.clone();
+        unsafe_target.installation_id = None;
+        assert!(!stored_credential_roles_are_ready(
+            &source,
+            &unsafe_target,
+            &settings
+        ));
+        unsafe_target = target.clone();
+        unsafe_target.repositories.clear();
+        assert!(!stored_credential_roles_are_ready(
+            &source,
+            &unsafe_target,
+            &settings
+        ));
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn moved_source_ref_does_not_rebind_an_existing_run(pool: PgPool) {
+        let repository = PgRunRepository::new(pool);
+        let original = bundle();
+        let mut moved = original.clone();
+        moved.source.commit = "d".repeat(40);
+        let original_definition = serde_json::to_value(&original).unwrap();
+        let moved_definition = serde_json::to_value(&moved).unwrap();
+        let original_id = BlueprintVersionId::new();
+        let moved_id = BlueprintVersionId::new();
+        repository
+            .insert_blueprint_version(&NewBlueprintVersion {
+                id: original_id,
+                name: "pinned-source".into(),
+                version: original.source.commit.clone(),
+                definition: original_definition.clone(),
+                content_sha256: digest_json(&original_definition).unwrap(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::new();
+        repository
+            .create_run(&NewRun {
+                id: run_id,
+                blueprint_version_id: original_id,
+                input: json!({}),
+                input_sha256: digest_json(&json!({})).unwrap(),
+            })
+            .await
+            .unwrap();
+        repository
+            .insert_blueprint_version(&NewBlueprintVersion {
+                id: moved_id,
+                name: "pinned-source".into(),
+                version: moved.source.commit.clone(),
+                definition: moved_definition.clone(),
+                content_sha256: digest_json(&moved_definition).unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let run = repository.load_run(run_id).await.unwrap();
+        assert_eq!(run.blueprint_version_id, original_id);
+        let pinned = repository
+            .load_blueprint_version(run.blueprint_version_id)
+            .await
+            .unwrap();
+        assert_eq!(pinned.definition, original_definition);
+        assert_ne!(pinned.definition, moved_definition);
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn missing_source_role_stops_before_provider_calls_or_run_changes(pool: PgPool) {
+        let repository = PgRunRepository::new(pool.clone());
+        repository
+            .save_automation_settings(&AutomationSettingsRecord {
+                target_repository: "example/project".into(),
+                workflow_repository: "example/workflows".into(),
+                workflow_path: "workflows/test.yaml".into(),
+                workflow_ref: "main".into(),
+                approval_scope: None,
+            })
+            .await
+            .unwrap();
+        let pinned = bundle();
+        let blueprint = BlueprintVersionId::new();
+        repository
+            .insert_blueprint_version(&NewBlueprintVersion {
+                id: blueprint,
+                name: "pinned".into(),
+                version: pinned.source.commit.clone(),
+                definition: serde_json::to_value(&pinned).unwrap(),
+                content_sha256: digest_json(&serde_json::to_value(&pinned).unwrap()).unwrap(),
+            })
+            .await
+            .unwrap();
+        let existing_run = RunId::new();
+        repository
+            .create_run(&NewRun {
+                id: existing_run,
+                blueprint_version_id: blueprint,
+                input: json!({}),
+                input_sha256: digest_json(&json!({})).unwrap(),
+            })
+            .await
+            .unwrap();
+        let before = repository.load_run(existing_run).await.unwrap();
+
+        let (a2a_url, runner_url, a2a_calls) = mock_services().await;
+        let directory = tempfile::tempdir().unwrap();
+        let openclaw =
+            OpenClawA2aService::new(repository.clone(), directory.path().join("a2a-token"));
+        openclaw
+            .configure(a2a_url, "restricted".into(), "test-peer-token".into())
+            .await
+            .unwrap();
+        let a2a_calls_before_tick = a2a_calls.load(Ordering::SeqCst);
+        let credentials = Arc::new(TestCredentials::default());
+        let provider_calls = credentials.calls.clone();
+        let github_calls = Arc::new(AtomicUsize::new(0));
+        let mut harness = harness(
+            repository.clone(),
+            credentials,
+            Arc::new(TestGithub {
+                calls: github_calls.clone(),
+                approved: Arc::new(AtomicBool::new(false)),
+            }),
+            openclaw,
+            &runner_url,
+        );
+        harness.enforce_stored_credential_roles = true;
+        assert!(matches!(
+            harness.tick().await,
+            Err(HarnessError::GithubCredentialRolesNotReady)
+        ));
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(github_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(a2a_calls.load(Ordering::SeqCst), a2a_calls_before_tick);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM external_work_items")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM workflow_runs")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(repository.load_run(existing_run).await.unwrap(), before);
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]
@@ -1642,7 +1937,7 @@ spec:
             .configure(a2a_url, "restricted".into(), "test-peer-token".into())
             .await
             .unwrap();
-        let credentials = Arc::new(TestCredentials);
+        let credentials = Arc::new(TestCredentials::default());
         let github_calls = Arc::new(AtomicUsize::new(0));
         let approved = Arc::new(AtomicBool::new(false));
         let github = Arc::new(TestGithub {

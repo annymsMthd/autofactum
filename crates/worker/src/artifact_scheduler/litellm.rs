@@ -8,7 +8,7 @@ const MAX_ISSUE: usize = 16 * 1024;
 const MAX_PROMPT: usize = 16 * 1024;
 const MAX_SCHEMA: usize = 16 * 1024;
 
-impl<A, C> Harness<A, C> {
+impl<A, S, T> Harness<A, S, T> {
     pub(crate) async fn execute_litellm_producer(
         &self,
         run: &RunRecord,

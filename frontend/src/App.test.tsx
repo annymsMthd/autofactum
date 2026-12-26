@@ -1,4 +1,4 @@
-import {cleanup, render, screen, waitFor} from '@testing-library/react';
+import {cleanup, render, screen, waitFor, within} from '@testing-library/react';
 import {axe} from 'jest-axe';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {MemoryRouter} from 'react-router-dom';
@@ -21,6 +21,14 @@ function responseFor(path: string): unknown {
   if (path === '/v1/model-providers/openclaw') return {status: 'not_configured'};
   if (path === '/v1/model-providers/openai')
     return {status: 'not_configured', available_models: []};
+  if (path === '/v1/github/workflow-source/settings')
+    return {
+      status: 'ready',
+      app_slug: 'autofactum-workflow-source',
+      installation_id: 42,
+      repositories: ['example/workflows'],
+      available_repositories: ['example/workflows']
+    };
   if (path === '/v1/github/settings' || path === '/v1/github/merge-settings')
     return {status: 'not_configured', repositories: [], available_repositories: []};
   if (path === '/v1/discord/connections')
@@ -96,6 +104,54 @@ describe('application routes', () => {
     expect(screen.getByRole('link', {name: 'Operations'})).toBeInTheDocument();
     expect(screen.getByRole('link', {name: 'Automation'})).toBeInTheDocument();
     expect(screen.getByRole('link', {name: 'Discord'})).toBeInTheDocument();
+  });
+
+  it('shows workflow source separately with only sanitized repository coverage', async () => {
+    render(
+      <MemoryRouter initialEntries={['/integrations']}>
+        <App />
+      </MemoryRouter>
+    );
+    const heading = await screen.findByRole('heading', {
+      name: 'GitHub workflow source',
+      level: 2
+    });
+    const source = within(heading.closest('section') as HTMLElement);
+    expect(source.getByText('autofactum-workflow-source')).toBeInTheDocument();
+    expect(source.getByText('Installation 42')).toBeInTheDocument();
+    expect(source.getByText('example/workflows')).toBeInTheDocument();
+    expect(source.queryByText(/token|private key|secret path/i)).not.toBeInTheDocument();
+  });
+
+  it('shows configured automation as not ready when credential coverage is unsafe', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = String(input);
+        const body =
+          path === '/v1/automation/settings'
+            ? {
+                ...(responseFor(path) as Record<string, unknown>),
+                status: 'not_ready',
+                credential_roles: {
+                  workflow_source: {status: 'not_ready', repository: 'example/workflows'},
+                  target_publication: {status: 'ready', repository: 'example/project'},
+                  separated: true
+                }
+              }
+            : responseFor(path);
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: {'content-type': 'application/json'}
+        });
+      })
+    );
+    render(
+      <MemoryRouter initialEntries={['/automation']}>
+        <App />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText('not_ready')).toBeInTheDocument();
   });
 
   it('preserves direct run query links on the operations route', async () => {

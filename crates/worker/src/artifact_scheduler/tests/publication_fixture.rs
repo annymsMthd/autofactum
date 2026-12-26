@@ -1,4 +1,5 @@
 use super::{isolated_docker::Trial, *};
+use autofactum_github_adapter::GithubCredentialProvider;
 use autofactum_github_adapter::{GithubOutputError, GithubToken};
 use axum::{
     body::to_bytes,
@@ -16,6 +17,9 @@ const BLOBS: [&str; 2] = [
 ];
 
 struct Credentials;
+impl autofactum_github_adapter::GithubWorkflowSourceCredential for Credentials {}
+impl autofactum_github_adapter::GithubTargetPublicationCredential for Credentials {}
+
 impl GithubCredentialProvider for Credentials {
     async fn resolve(&self, repository: &str) -> Result<GithubToken, GithubOutputError> {
         assert_eq!(repository, REPOSITORY);
@@ -246,6 +250,7 @@ async fn artifact_scheduler_rust_sql_v1_to_simulated_pr(pool: PgPool) {
     });
     let new_harness = || {
         Harness {
+            enforce_stored_credential_roles: false,
             repository: db.clone(),
             reader: GithubRepositoryReader::new(credentials.clone()).unwrap(),
             intake: CredentialedGithubIssueIntake::new(
@@ -585,6 +590,7 @@ async fn exact_publication(
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let new_harness = || {
         let harness = Harness {
+            enforce_stored_credential_roles: false,
             repository: db.clone(),
             reader: GithubRepositoryReader::new(credentials.clone()).unwrap(),
             intake: CredentialedGithubIssueIntake::new(
@@ -671,7 +677,7 @@ async fn exact_publication(
     } else {
         body.clone()
     };
-    let advance = |h: Harness<HttpGithubWriteApi, Credentials>| {
+    let advance = |h: Harness<HttpGithubWriteApi, Credentials, Credentials>| {
         let bundle = &fixture.bundle;
         async move { h.advance_run(db.load_run(id).await.unwrap(), bundle).await }
     };
@@ -1506,6 +1512,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool, real_litellm: bool
         let credentials = Arc::new(Credentials);
         // No script runner or Docker client exists in this Harness.
         let harness = Harness {
+            enforce_stored_credential_roles: false,
             repository: db.clone(),
             reader: GithubRepositoryReader::new(credentials.clone()).unwrap(),
             intake: CredentialedGithubIssueIntake::new(

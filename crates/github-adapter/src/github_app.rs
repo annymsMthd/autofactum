@@ -8,6 +8,7 @@ use std::{
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Mutex;
@@ -23,8 +24,10 @@ pub struct GithubAppConfig {
     pub installation_id: u64,
     pub repositories: BTreeSet<String>,
     pub private_key_path: PathBuf,
+    pub private_key_sha256: Option<[u8; 32]>,
     pub api_base_url: String,
     pub requested_permissions: Option<BTreeMap<String, String>>,
+    pub require_exact_permissions: bool,
 }
 
 impl GithubAppConfig {
@@ -39,14 +42,28 @@ impl GithubAppConfig {
             installation_id,
             repositories: repositories.into_iter().collect(),
             private_key_path,
+            private_key_sha256: None,
             api_base_url: "https://api.github.com".into(),
             requested_permissions: None,
+            require_exact_permissions: false,
         }
     }
 
     #[must_use]
     pub fn with_permissions(mut self, permissions: BTreeMap<String, String>) -> Self {
         self.requested_permissions = Some(permissions);
+        self
+    }
+
+    #[must_use]
+    pub fn requiring_exact_permissions(mut self) -> Self {
+        self.require_exact_permissions = true;
+        self
+    }
+
+    #[must_use]
+    pub fn requiring_private_key_sha256(mut self, digest: [u8; 32]) -> Self {
+        self.private_key_sha256 = Some(digest);
         self
     }
 
@@ -127,6 +144,9 @@ impl GithubAppCredentialProvider {
         }
 
         let now = unix_timestamp()?;
+        if self.config.require_exact_permissions {
+            self.verify_installation_grant(now).await?;
+        }
         let mut cache = self.cache.lock().await;
         if let Some(cached) = cache.get(repository)
             && cached.expires_at - TOKEN_REFRESH_MARGIN_SECONDS > now
@@ -162,13 +182,64 @@ impl GithubAppCredentialProvider {
             .expect("validated GitHub App configuration has a repository")
     }
 
+    fn private_key(&self) -> Result<Vec<u8>, GithubAppCredentialError> {
+        let private_key = std::fs::read(&self.config.private_key_path)
+            .map_err(|_| GithubAppCredentialError::PrivateKey)?;
+        if let Some(expected) = self.config.private_key_sha256 {
+            let actual: [u8; 32] = Sha256::digest(&private_key).into();
+            if actual != expected {
+                return Err(GithubAppCredentialError::PrivateKey);
+            }
+        }
+        Ok(private_key)
+    }
+
+    async fn verify_installation_grant(&self, now: i64) -> Result<(), GithubAppCredentialError> {
+        let private_key = self.private_key()?;
+        let jwt = sign_app_jwt(self.config.app_id, &private_key, now)?;
+        let response = self
+            .client
+            .get(format!(
+                "{}/app/installations/{}",
+                self.config.api_base_url.trim_end_matches('/'),
+                self.config.installation_id
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .bearer_auth(jwt)
+            .send()
+            .await
+            .map_err(|_| GithubAppCredentialError::Http)?;
+        if response.status() != StatusCode::OK {
+            return Err(GithubAppCredentialError::InstallationRejected(
+                response.status(),
+            ));
+        }
+        let installation = response
+            .json::<InstallationGrantResponse>()
+            .await
+            .map_err(|_| GithubAppCredentialError::InvalidResponse)?;
+        if installation.id != self.config.installation_id
+            || installation.app_id != self.config.app_id
+        {
+            return Err(GithubAppCredentialError::InvalidResponse);
+        }
+        validate_permissions(
+            &installation.permissions,
+            self.config
+                .requested_permissions
+                .as_ref()
+                .unwrap_or(&required_permissions()),
+            true,
+        )
+    }
+
     async fn issue_token(
         &self,
         repository: &str,
         now: i64,
     ) -> Result<CachedToken, GithubAppCredentialError> {
-        let private_key = std::fs::read(&self.config.private_key_path)
-            .map_err(|_| GithubAppCredentialError::PrivateKey)?;
+        let private_key = self.private_key()?;
         let jwt = sign_app_jwt(self.config.app_id, &private_key, now)?;
 
         let repository_name = repository
@@ -208,6 +279,7 @@ impl GithubAppCredentialProvider {
                 .requested_permissions
                 .as_ref()
                 .unwrap_or(&required_permissions()),
+            self.config.require_exact_permissions,
         )?;
         let expires_at = OffsetDateTime::parse(&issued.expires_at, &Rfc3339)
             .map_err(|_| GithubAppCredentialError::InvalidResponse)?
@@ -254,12 +326,16 @@ pub enum GithubAppCredentialError {
     Jwt,
     #[error("GitHub App credential request failed")]
     Http,
+    #[error("GitHub rejected installation grant inspection with status {0}")]
+    InstallationRejected(StatusCode),
     #[error("GitHub rejected installation-token issuance with status {0}")]
     IssuanceRejected(StatusCode),
     #[error("GitHub installation-token response was invalid")]
     InvalidResponse,
     #[error("GitHub installation token has insufficient permissions")]
     InsufficientPermissions,
+    #[error("GitHub installation token has permissions outside its credential role")]
+    UnexpectedPermissions,
     #[error("system clock is before the Unix epoch")]
     SystemClock,
 }
@@ -276,6 +352,14 @@ struct InstallationTokenRequest<'a> {
     repositories: [&'a str; 1],
     #[serde(skip_serializing_if = "Option::is_none")]
     permissions: Option<&'a BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+struct InstallationGrantResponse {
+    id: u64,
+    app_id: u64,
+    #[serde(default)]
+    permissions: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -298,7 +382,11 @@ fn required_permissions() -> BTreeMap<String, String> {
 fn validate_permissions(
     actual: &BTreeMap<String, String>,
     required_permissions: &BTreeMap<String, String>,
+    exact: bool,
 ) -> Result<(), GithubAppCredentialError> {
+    if exact && actual != required_permissions {
+        return Err(GithubAppCredentialError::UnexpectedPermissions);
+    }
     for (permission, required) in required_permissions {
         let actual = actual.get(permission).map(String::as_str).unwrap_or("none");
         let sufficient = matches!(

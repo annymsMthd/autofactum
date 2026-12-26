@@ -36,6 +36,8 @@ uuid.workspace = true
 autofactum-worker = { path = "../worker" }
 
 [dev-dependencies]
+rand.workspace = true
+rsa = { version = "0.9", features = ["pem"] }
 tempfile = "3"
 
 [lints.rust]

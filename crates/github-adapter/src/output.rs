@@ -36,6 +36,26 @@ pub trait GithubCredentialProvider: Send + Sync {
     async fn resolve(&self, repository: &str) -> Result<GithubToken, GithubOutputError>;
 }
 
+/// Credential role accepted only for immutable workflow-source reads.
+///
+/// Target-publication credentials cannot be wired into the source slot:
+/// ```compile_fail
+/// use autofactum_github_adapter::{GithubWorkflowSourceCredential, StoredGithubCredentialProvider};
+/// fn source<C: GithubWorkflowSourceCredential>() {}
+/// source::<StoredGithubCredentialProvider>();
+/// ```
+pub trait GithubWorkflowSourceCredential: GithubCredentialProvider {}
+
+/// Credential role accepted for target issue intake and publication writes.
+///
+/// Source credentials cannot be wired into a target write slot:
+/// ```compile_fail
+/// use autofactum_github_adapter::{GithubTargetPublicationCredential, StoredGithubWorkflowSourceCredentialProvider};
+/// fn target<C: GithubTargetPublicationCredential>() {}
+/// target::<StoredGithubWorkflowSourceCredentialProvider>();
+/// ```
+pub trait GithubTargetPublicationCredential: GithubCredentialProvider {}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileChange {
     pub path: String,
@@ -195,7 +215,7 @@ pub struct GovernedGithubOutput<A, C> {
     repository: PgRunRepository,
 }
 
-impl<A: GithubWriteApi, C: GithubCredentialProvider> GovernedGithubOutput<A, C> {
+impl<A: GithubWriteApi, C: GithubTargetPublicationCredential> GovernedGithubOutput<A, C> {
     #[must_use]
     pub fn new(api: Arc<A>, credentials: Arc<C>, repository: PgRunRepository) -> Self {
         Self {
@@ -912,6 +932,8 @@ mod tests {
     struct FakeCredentials {
         resolutions: AtomicUsize,
     }
+
+    impl super::GithubTargetPublicationCredential for FakeCredentials {}
 
     impl GithubCredentialProvider for FakeCredentials {
         async fn resolve(&self, _repository: &str) -> Result<GithubToken, GithubOutputError> {
