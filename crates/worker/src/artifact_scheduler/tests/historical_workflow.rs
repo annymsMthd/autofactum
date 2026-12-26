@@ -1,4 +1,5 @@
 use super::*;
+use axum::http::{HeaderMap, StatusCode};
 use std::{io::Write, process::Stdio};
 
 const SOURCE: &str = "workflows/issue-to-pr.yaml";
@@ -86,15 +87,33 @@ fn historical_docs_capability_is_narrow_and_bound_to_the_full_pin() {
 
 #[sqlx::test(migrations = "../storage/migrations")]
 async fn historical_mixed_scope_fails_at_implementation_without_generation(pool: PgPool) {
-    rehearse(pool, true).await;
+    rehearse(pool, Case::MixedScope).await;
 }
 
 #[sqlx::test(migrations = "../storage/migrations")]
 async fn historical_docs_pass_test_but_explicitly_fail_at_ungated_pr(pool: PgPool) {
-    rehearse(pool, false).await;
+    rehearse(pool, Case::MatchingRunner).await;
 }
 
-async fn rehearse(pool: PgPool, mixed: bool) {
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn historical_unavailable_runner_fails_before_implementation_dispatch(pool: PgPool) {
+    rehearse(pool, Case::UnavailableRunner).await;
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+async fn historical_wrong_runner_profile_fails_before_implementation_dispatch(pool: PgPool) {
+    rehearse(pool, Case::WrongProfile).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    MixedScope,
+    UnavailableRunner,
+    WrongProfile,
+    MatchingRunner,
+}
+
+async fn rehearse(pool: PgPool, case: Case) {
     let mut fixture = Fixture::setup(pool.clone(), None).await;
     fixture.bundle = historical_bundle();
     fixture.grant.blueprint_sha256 =
@@ -127,7 +146,7 @@ async fn rehearse(pool: PgPool, mixed: bool) {
     let id = fixture.grant.run_id;
     let run = db.load_run(id).await.unwrap();
     let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let paths = if mixed {
+    let paths = if case == Case::MixedScope {
         vec![
             "docs/change.md",
             "crates/api/src/lib.rs",
@@ -153,12 +172,15 @@ async fn rehearse(pool: PgPool, mixed: bool) {
     fs::set_permissions(&grant_path, fs::Permissions::from_mode(0o600)).unwrap();
 
     let a2a_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let identity_calls = Arc::new(AtomicUsize::new(0));
     let test_calls = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route("/a2a/v1", post({
             let calls = a2a_calls.clone();
+            let identities = identity_calls.clone();
             move |Json(body): Json<Value>| {
                 let calls = calls.clone();
+                let identities = identities.clone();
                 async move {
                     let msg = &body["params"]["message"];
                     let mid = msg["messageId"].as_str().unwrap();
@@ -169,6 +191,7 @@ async fn rehearse(pool: PgPool, mixed: bool) {
                         let node = mid.rsplit('-').next().unwrap();
                         calls.lock().unwrap().push(node.to_owned());
                         assert_eq!(text.starts_with("Trusted candidate context:"), node == "implement");
+                        assert_eq!(identities.load(Ordering::SeqCst), usize::from(node == "implement"));
                         match node {
                             "investigate" => json!({"summary":"investigated","findings":["fixture"],"constraints":["fixture"],"acceptanceCriteria":["fixture"]}),
                             "plan" => {
@@ -191,9 +214,12 @@ async fn rehearse(pool: PgPool, mixed: bool) {
         }))
         .route("/execute-candidate", post({
             let calls = test_calls.clone();
+            let identities = identity_calls.clone();
             move |Json(request): Json<CandidateRequest>| {
                 let calls = calls.clone();
+                let identities = identities.clone();
                 async move {
+                    assert_eq!(identities.load(Ordering::SeqCst), 2);
                     calls.fetch_add(1, Ordering::SeqCst);
                     assert_eq!(request.machine, "script.python");
                     // Only execute the checked-in, byte-for-byte pinned script
@@ -220,11 +246,26 @@ async fn rehearse(pool: PgPool, mixed: bool) {
                     })
                 }
             }
-        }).get(|| async {
-            Json(CandidateRunnerIdentity {
-                profile: CandidateProfile::Lightweight.identity(),
-                runtime_sha256: "c".repeat(64),
-            })
+        }).get({
+            let calls = identity_calls.clone();
+            move |headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], format!("Bearer {}", "a".repeat(64)));
+                calls.fetch_add(1, Ordering::SeqCst);
+                let status = if case == Case::UnavailableRunner {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::OK
+                };
+                let profile = if case == Case::WrongProfile {
+                    CandidateProfile::Build
+                } else {
+                    CandidateProfile::Lightweight
+                };
+                (status, Json(CandidateRunnerIdentity {
+                    profile: profile.identity(),
+                    runtime_sha256: "c".repeat(64),
+                }))
+            }
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     fixture.address = format!("http://{}", listener.local_addr().unwrap());
@@ -247,13 +288,24 @@ async fn rehearse(pool: PgPool, mixed: bool) {
     };
     assert!(advance().await.unwrap()); // investigate
     assert!(advance().await.unwrap()); // plan
-    let failed = if mixed {
+    let failed = if case != Case::MatchingRunner {
         assert!(matches!(
             advance().await,
             Err(HarnessError::ValidationCapabilityMismatch)
         ));
         assert_eq!(*a2a_calls.lock().unwrap(), ["investigate", "plan"]);
+        assert_eq!(
+            identity_calls.load(Ordering::SeqCst),
+            usize::from(case != Case::MixedScope)
+        );
         assert_eq!(test_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            db.load_candidate_test_receipt(id, "test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!advance().await.unwrap()); // durable failure prevents redispatch
         "implement"
     } else {
         assert!(advance().await.unwrap()); // implement
@@ -272,6 +324,7 @@ async fn rehearse(pool: PgPool, mixed: bool) {
             *a2a_calls.lock().unwrap(),
             ["investigate", "plan", "implement"]
         );
+        assert_eq!(identity_calls.load(Ordering::SeqCst), 2);
         assert_eq!(test_calls.load(Ordering::SeqCst), 1);
         "propose-pull-request"
     };
@@ -296,7 +349,7 @@ async fn rehearse(pool: PgPool, mixed: bool) {
     .unwrap();
     assert_eq!(
         error,
-        if mixed {
+        if case != Case::MatchingRunner {
             HarnessError::ValidationCapabilityMismatch
         } else {
             HarnessError::HistoricalPublicationIncompatible
