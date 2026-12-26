@@ -113,9 +113,11 @@ permission response, or unreadable key produces the sanitized readiness error
 intake or Run advancement.
 
 Migration 0023 is additive and does not copy existing target or merge
-credentials. Database rollback leaves those credentials unchanged. During an
-application-image rollback, stop intake and keep the source tables and protected
-key in place. Do not resume an older image if it would reuse the target App for
+credentials. For rollback, keep intake stopped and restore both the pre-migration
+database backup and the previous immutable image; the previous binary enforces
+its exact migration set and must not be started against a database whose ledger
+contains migration 0023. Preserve the protected source key for a later forward
+recovery. Do not resume an older image if it would reuse the target App for
 workflow reads; restore the newer image or keep the worker stopped. A lost state
 volume requires **Rotate / reconnect** because PostgreSQL cannot reconstruct the
 source private key.

@@ -810,7 +810,13 @@ async fn github_workflow_source_settings(
     State(state): State<ApiState>,
 ) -> Result<Json<Value>, ApiError> {
     let mut settings = state.github_workflow_source_setup.local_settings().await?;
-    if settings.installation_id.is_some() {
+    if !state
+        .github_workflow_source_setup
+        .selected_secret_is_valid()
+        .await?
+    {
+        settings.status = "invalid";
+    } else if settings.installation_id.is_some() {
         match state.github_workflow_source_setup.settings().await {
             Ok(remote) => settings = remote,
             Err(_) => settings.status = "invalid",
@@ -1528,6 +1534,26 @@ mod tests {
         let source_response = response_json(source_response).await;
         assert_eq!(source_response["status"], "invalid");
         assert!(!source_response.to_string().contains("pem"));
+
+        source.installation_id = None;
+        repository
+            .save_github_workflow_source_app_connection(&source)
+            .await
+            .unwrap();
+        let preinstallation_restore = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/github/workflow-source/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preinstallation_restore.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(preinstallation_restore).await["status"],
+            "invalid"
+        );
 
         repository
             .save_automation_settings(&settings)

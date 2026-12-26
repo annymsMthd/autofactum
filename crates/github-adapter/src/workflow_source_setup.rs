@@ -244,6 +244,18 @@ impl GithubWorkflowSourceSetupService {
     }
 
     pub async fn available_repositories(&self) -> Result<Vec<String>, GithubSetupError> {
+        let connection = self
+            .repository
+            .load_github_workflow_source_app_connection()
+            .await?
+            .ok_or(GithubSetupError::NotConfigured)?;
+        let installation_id = connection
+            .installation_id
+            .ok_or(GithubSetupError::InstallationRequired)?;
+        self.verify_installation(
+            u64::try_from(installation_id).map_err(|_| GithubSetupError::InvalidStoredConfig)?,
+        )
+        .await?;
         let token = self.management_token().await?;
         let response = self
             .client
@@ -338,6 +350,17 @@ impl GithubWorkflowSourceSetupService {
             repositories: connection.repositories,
             available_repositories: Vec::new(),
         })
+    }
+
+    pub async fn selected_secret_is_valid(&self) -> Result<bool, GithubSetupError> {
+        let Some(connection) = self
+            .repository
+            .load_github_workflow_source_app_connection()
+            .await?
+        else {
+            return Ok(true);
+        };
+        Ok(read_selected_workflow_source_secret(&self.secret_path, &connection).is_ok())
     }
 
     pub async fn settings(&self) -> Result<GithubConnectionSettings, GithubSetupError> {
@@ -511,7 +534,7 @@ fn random_bytes() -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::BTreeMap, sync::Arc};
 
     use axum::{
         Json, Router,
@@ -526,6 +549,7 @@ mod tests {
     };
     use serde_json::{Value, json};
     use sqlx::PgPool;
+    use tokio::sync::RwLock;
 
     use super::{
         GithubWorkflowSourceSetupService, workflow_source_secret_path, write_secret_atomically,
@@ -536,6 +560,7 @@ mod tests {
     #[derive(Clone)]
     struct MockGithub {
         pem: Arc<String>,
+        permissions: Arc<RwLock<BTreeMap<String, String>>>,
     }
 
     async fn convert_manifest(State(state): State<MockGithub>) -> (StatusCode, Json<Value>) {
@@ -549,12 +574,12 @@ mod tests {
         )
     }
 
-    async fn installation(headers: HeaderMap) -> Json<Value> {
+    async fn installation(State(state): State<MockGithub>, headers: HeaderMap) -> Json<Value> {
         assert_bearer_jwt(&headers);
         Json(json!({
             "id": 789,
             "app_id": 123,
-            "permissions": {"contents": "read", "metadata": "read"}
+            "permissions": state.permissions.read().await.clone()
         }))
     }
 
@@ -598,12 +623,19 @@ mod tests {
         assert_eq!(jwt.split('.').count(), 3);
     }
 
-    async fn mock_github() -> String {
+    async fn mock_github() -> (String, MockGithub) {
         let pem = RsaPrivateKey::new(&mut thread_rng(), 2048)
             .unwrap()
             .to_pkcs8_pem(LineEnding::LF)
             .unwrap()
             .to_string();
+        let state = MockGithub {
+            pem: Arc::new(pem),
+            permissions: Arc::new(RwLock::new(BTreeMap::from([
+                ("contents".into(), "read".into()),
+                ("metadata".into(), "read".into()),
+            ]))),
+        };
         let app = Router::new()
             .route(
                 "/app-manifests/test-code/conversions",
@@ -612,16 +644,16 @@ mod tests {
             .route("/app/installations/789", get(installation))
             .route("/app/installations/789/access_tokens", post(token))
             .route("/installation/repositories", get(repositories))
-            .with_state(MockGithub { pem: Arc::new(pem) });
+            .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{address}")
+        (format!("http://{address}"), state)
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]
     async fn manifest_callback_and_repository_selection_are_read_only_and_role_bound(pool: PgPool) {
-        let base_url = mock_github().await;
+        let (base_url, mock) = mock_github().await;
         let directory = tempfile::tempdir().unwrap();
         let source_secret = directory
             .path()
@@ -683,6 +715,19 @@ mod tests {
         ));
 
         service.verify_installation(789).await.unwrap();
+        *mock.permissions.write().await = BTreeMap::from([
+            ("contents".into(), "write".into()),
+            ("issues".into(), "write".into()),
+            ("metadata".into(), "read".into()),
+        ]);
+        assert!(
+            service.settings().await.is_err(),
+            "repository discovery must reject a broadened installation grant"
+        );
+        *mock.permissions.write().await = BTreeMap::from([
+            ("contents".into(), "read".into()),
+            ("metadata".into(), "read".into()),
+        ]);
         let settings = service.settings().await.unwrap();
         assert_eq!(settings.status, "repository_selection_required");
         assert_eq!(settings.available_repositories.len(), 2);
@@ -778,7 +823,7 @@ mod tests {
 
     #[sqlx::test(migrations = "../storage/migrations")]
     async fn callback_failures_do_not_disclose_state_code_or_response_body(pool: PgPool) {
-        let base_url = mock_github().await;
+        let (base_url, _) = mock_github().await;
         let directory = tempfile::tempdir().unwrap();
         let service = GithubWorkflowSourceSetupService::new(
             PgRunRepository::new(pool),
