@@ -45,6 +45,8 @@ pub struct CandidateTestReceipt {
     execution: Option<TestExecutionBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     docker_review: Option<DockerReviewBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offline_validation: Option<OfflineValidationBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +54,12 @@ pub struct CandidateTestReceipt {
 struct DockerReviewBinding {
     receipt_sha256: [u8; 32],
     screenshot_sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OfflineValidationBinding {
+    receipt_sha256: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +86,23 @@ impl CandidateTestReceipt {
                 receipt_sha256,
                 screenshot_sha256,
             }),
+            offline_validation: None,
+        }
+    }
+
+    pub(crate) fn from_offline_validation(
+        candidate: CandidateReceipt,
+        test_node: String,
+        runtime_sha256: [u8; 32],
+        receipt_sha256: [u8; 32],
+    ) -> Self {
+        Self {
+            candidate,
+            test_node,
+            runtime_sha256,
+            execution: None,
+            docker_review: None,
+            offline_validation: Some(OfflineValidationBinding { receipt_sha256 }),
         }
     }
 
@@ -101,6 +126,7 @@ impl CandidateTestReceipt {
         runtime_sha256: &[u8; 32],
     ) -> bool {
         self.docker_review.is_none()
+            && self.offline_validation.is_none()
             && &self.candidate == candidate
             && self.test_node == node
             && &self.runtime_sha256 == runtime_sha256
@@ -292,6 +318,7 @@ impl VerifiedCandidate {
             runtime_sha256,
             execution: None,
             docker_review: None,
+            offline_validation: None,
         })
     }
 

@@ -10,5 +10,5 @@
   - Mixed RustSqlV1 acceptance is recorded in `receipt-binding-evidence.md`: real pinned Docker checks on one authorized disposable Run/tree, durable reuse on restart, and denial of incompatible, foreign, revoked, or interrupted evidence.
 
 ## 3. Delivery proof
-- [ ] 3.1 Rehearse with simulated GitHub, verify no writes on failure, and document recovery.
+- [x] 3.1 Rehearse with simulated GitHub, verify no writes on failure, and document recovery.
 - [ ] 3.2 Record a reviewed Factory Run through the matching PR under existing approval gates.
