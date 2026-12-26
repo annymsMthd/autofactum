@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run pinned Rust checks in a credential-free offline container."""
-import argparse, hashlib, json, os, re, selectors, stat, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, re, selectors, shlex, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 from uuid import uuid4
 
@@ -32,19 +32,29 @@ def tree_digest(root):
         else: raise Denied("unsupported toolchain entry")
         h.update(relative+b"\0"+str(mode).encode()+b"\0"+payload+b"\0")
     return h.hexdigest()
-def policy():
-    p=json.loads(POLICY_PATH.read_text())
+def load_policy():
+    raw=POLICY_PATH.read_bytes()
+    p=json.loads(raw)
     require(p["image_id"].startswith("sha256:") and p["postgres_image_id"].startswith("sha256:"), "unpinned image")
     for key,path in TOOLS.items(): require(path.is_file() and digest(path)==p[key], key+" drift")
     require(REGISTRY.is_dir() and TOOLCHAIN.is_dir(), "offline Rust inputs unavailable")
     require(tree_digest(TOOLCHAIN)==p["toolchain_tree_sha256"], "complete Rust toolchain drift")
-    require(digest(ROOT/"Cargo.lock")==p["cargo_lock_sha256"], "Cargo.lock drift")
-    require(digest(ROOT/"rust-toolchain.toml")==p["rust_toolchain_sha256"], "Rust toolchain declaration drift")
     expected=[["cargo","fmt","--check"],
       ["cargo","clippy","--offline","--locked","--workspace","--all-targets","--all-features","--","-D","warnings"],
       ["cargo","test","--offline","--locked","--workspace","--all-features"]]
     require(p["command"]==expected, "Rust command drift")
-    return p
+    suite=SUITE.read_bytes()
+    suite_sha=hashlib.sha256(suite).hexdigest()
+    require(suite_sha==p["suite_sha256"], "Rust suite drift")
+    commands="".join(shlex.join(["/toolchain/bin/"+argv[0],*argv[1:]])+"\n" for argv in p["command"])
+    require(suite.endswith(("cd /work/source\n"+commands).encode()), "Rust suite command drift")
+    return p,hashlib.sha256(raw).hexdigest(),suite,suite_sha
+def policy():
+    return load_policy()[0]
+def validate_snapshot(source,p):
+    for filename,key in (("Cargo.lock","cargo_lock_sha256"),("rust-toolchain.toml","rust_toolchain_sha256")):
+        path=source/filename
+        require(path.is_file() and digest(path)==p[key], "archived "+filename+" drift or missing")
 def git(repo,*args): return subprocess.check_output(["/usr/bin/git","-C",str(repo),*args])
 def snapshot(repo,commit,dest):
     require(repo.resolve()==ROOT.resolve(), "only this repository is admitted")
@@ -62,6 +72,8 @@ def history_bundle(repo,commit,dest):
     verify=subprocess.run(["/usr/bin/git","bundle","verify",str(dest)],capture_output=True)
     require(verify.returncode==0,"source history bundle failed verification")
     require(dest.is_file() and dest.stat().st_size>0,"source history bundle missing")
+    require(git(repo,"bundle","list-heads",str(dest),"HEAD").split()==[sha.encode(),b"HEAD"],
+            "source history bundle HEAD drift")
     return digest(dest)
 def operation_timeout(deadline, reserve=0, cap=30):
     remaining=deadline-time.monotonic()-reserve
@@ -163,14 +175,17 @@ def cleanup_resources(name,pg,volume,deadline):
             elif removed is None: failures.append("cleanup command timed out without confirmed removal: "+resource)
     require(not failures,"; ".join(failures))
 def execute(repo,commit):
-    p=policy(); started=time.monotonic(); deadline=started+p["deadline_seconds"]; reserve=p["cleanup_seconds"]
-    inspect(p["image_id"],deadline); inspect(p["postgres_image_id"],deadline)
+    p,profile_sha,suite_bytes,suite_sha=load_policy()
+    started=time.monotonic(); deadline=started+p["deadline_seconds"]; reserve=p["cleanup_seconds"]
     name="autofactum-rust-"+uuid4().hex[:12]; volume=name+"-socket"; pg=name+"-postgres"
     with tempfile.TemporaryDirectory(prefix="autofactum-rust-") as tmp:
         source=Path(tmp)/"source"; source.mkdir(mode=0o700)
         commit_sha,tree_sha=snapshot(repo,commit,source)
+        validate_snapshot(source,p)
         history=Path(tmp)/"history.bundle"; history_sha=history_bundle(repo,commit_sha,history)
-        os.chmod(source,0o555); os.chmod(history,0o444)
+        suite=Path(tmp)/"suite.sh"; suite.write_bytes(suite_bytes)
+        os.chmod(source,0o555); os.chmod(history,0o444); os.chmod(suite,0o444)
+        inspect(p["image_id"],deadline); inspect(p["postgres_image_id"],deadline)
         try:
             subprocess.run(["docker","volume","create",volume],check=True,stdout=subprocess.DEVNULL,
                            timeout=operation_timeout(deadline,reserve))
@@ -193,7 +208,7 @@ def execute(repo,commit):
                 if q.returncode==0: ready=True; break
                 time.sleep(.25)
             require(ready,"disposable PostgreSQL did not become ready")
-            mounts=[(source,"/source"),(history,"/history.bundle"),(TOOLCHAIN,"/toolchain"),(REGISTRY,"/registry"),(SUITE,"/suite.sh")]
+            mounts=[(source,"/source"),(history,"/history.bundle"),(TOOLCHAIN,"/toolchain"),(REGISTRY,"/registry"),(suite,"/suite.sh")]
             cmd=["docker","run","--rm","--name",name,"--network","none","--read-only","--user",p["user"],
               "--cap-drop","ALL","--security-opt","no-new-privileges","--cpus",str(p["cpu_quota"]),
               "--memory",str(p["memory_bytes"]),"--memory-swap",str(p["memory_bytes"]),"--pids-limit",str(p["pids"]),
@@ -212,7 +227,7 @@ def execute(repo,commit):
             validate_metrics(metrics,p["memory_bytes"],p["pids"],"Rust validator")
             validate_metrics(postgres_metrics,p["postgres_memory_bytes"],p["postgres_pids"],"PostgreSQL sidecar")
             return {"version":"rust-validation-v1","status":"passed","commit":commit_sha,"treeSha":tree_sha,
-              "profileSha256":hashlib.sha256(POLICY_PATH.read_bytes()).hexdigest(),"historySha256":history_sha,
+              "profileSha256":profile_sha,"suiteSha256":suite_sha,"historySha256":history_sha,
               "commandSha256":hashlib.sha256(json.dumps(p["command"],separators=(",",":")).encode()).hexdigest(),
               "memoryPeakBytes":metrics["memory_peak_bytes"]+postgres_metrics["memory_peak_bytes"],
               "validatorMemoryPeakBytes":metrics["memory_peak_bytes"],"postgresMemoryPeakBytes":postgres_metrics["memory_peak_bytes"],
