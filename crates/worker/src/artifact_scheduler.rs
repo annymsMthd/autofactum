@@ -1199,10 +1199,39 @@ spec:
             "validation": "rust-sql-v1"
         });
         let grant_path = root.join("grants").join(format!("{}.json", id.into_uuid()));
-        fs::write(&grant_path, serde_json::to_vec(&grant).unwrap()).unwrap();
-        fs::set_permissions(&grant_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let write_grant = |grant: &Value| {
+            fs::write(&grant_path, serde_json::to_vec(grant).unwrap()).unwrap();
+            fs::set_permissions(&grant_path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let mut stale = grant.clone();
+        stale["runInputSha256"] = json!("a".repeat(64));
+        write_grant(&stale);
 
-        let harness = fixture.harness().with_candidate_provision(root).unwrap();
+        let harness = Harness::new(
+            fixture.database.clone(),
+            root,
+            "http://factory.invalid".into(),
+            "http://127.0.0.1:1".into(),
+        )
+        .unwrap()
+        .with_candidate_provision(root)
+        .unwrap();
+        assert!(matches!(
+            harness.advance_run(run.clone(), &fixture.bundle).await,
+            Err(HarnessError::ArtifactIntakeDenied)
+        ));
+        assert_eq!(producer_calls.load(Ordering::SeqCst), 0);
+        let pending = db
+            .load_node_executions(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|node| node.node_id == "implement")
+            .unwrap();
+        assert_eq!(pending.status, NodeExecutionStatus::Pending);
+        assert_eq!(pending.attempt, 0);
+
+        write_grant(&grant);
         assert!(matches!(
             harness.advance_run(run, &fixture.bundle).await,
             Err(HarnessError::ValidationCapabilityMismatch)

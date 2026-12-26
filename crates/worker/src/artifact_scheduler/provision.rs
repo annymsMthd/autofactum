@@ -242,14 +242,12 @@ impl CandidateProvision {
                 super::validation_scope::Capability::LegacyV1
             }
         });
-        if !validation.preflight(
+        let validation_mismatch = !validation.preflight(
             bundle,
             file.docker_review.is_some() || isolated_docker_workflow(bundle),
             &file.profile,
             file.text_paths.iter().map(String::as_str),
-        ) {
-            return Err(HarnessError::ValidationCapabilityMismatch);
-        }
+        );
         if file.allow_litellm != marked
             || (marked && file.text_paths.len() != 1)
             || docker_review_workflow(bundle) != file.docker_review.is_some()
@@ -354,6 +352,9 @@ impl CandidateProvision {
                     check_source(&local_repository, &file.inspected_base).map_err(denied)?;
                 }
                 (true, true) => {}
+            }
+            if validation_mismatch {
+                return Err(HarnessError::ValidationCapabilityMismatch);
             }
             Ok(Some((
                 ArtifactTestGrant {
