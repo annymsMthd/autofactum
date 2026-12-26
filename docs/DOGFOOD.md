@@ -1137,6 +1137,49 @@ AUTOFACTUM_PREFLIGHT_NODE="$d" AUTOFACTUM_PREFLIGHT_CACHE=/path/to/local/content
   cargo test --locked -p autofactum-worker --lib offline_scheduler_real_docker -- --ignored --nocapture
 ```
 
+#### Pinned Rust and SQL candidate validation (operator only)
+
+Run Rust validation from the exact candidate checkout using the pinned
+operator workflow:
+
+```sh
+scripts/preflight-rust.py run --repository "$PWD" --commit "$(git rev-parse HEAD)"
+```
+
+For SQL validation, run the launcher **from a separate operator-controlled
+checkout at an independently reviewed full commit ID**. Do not run the
+candidate's copy of the launcher or let the candidate select the trusted
+checkout, pin, policy, suite or fixtures. The operator must control the
+checkout and its Git metadata outside the candidate producer's write access:
+
+```sh
+"$trusted/scripts/preflight-sql.py" run --trusted-commit "$trusted_commit" \
+  --repository "$candidate" --commit "$candidate_commit"
+```
+
+Both validators require the locally installed pinned image IDs and complete
+Rust toolchain. Containers have no network or Docker socket, a read-only root,
+no capabilities, no new privileges, zero swap, and measured CPU, memory and
+PID limits. SQL verifies the exact extracted candidate Git tree (paths, file
+modes and blob IDs) and lock/toolchain files, and the separately pinned trusted
+checkout. Only the candidate's migration SQL is mounted into the trusted
+offline Cargo build. Candidate Rust, manifests, fixtures and Git history are
+not executed or mounted by the SQL validator; Rust checking is separate.
+
+The disposable PostgreSQL 17 sidecar runs the fresh-schema and rollback
+fixtures and upgrades a populated database. The populated fixture reruns the
+full SQLx migrator on that **same** database and compares complete migration
+history and the seeded rows before and after the rerun. A zero exit and
+resource metrics are insufficient: the trusted test runner must report
+positive fresh, populated-upgrade, same-database-repeat and rollback results.
+Only fixed diagnostics are reported on denial; raw runner and database logs
+are not returned or persisted by Docker. The validator requires SQLx test
+databases to be gone and verifies removal of both containers and the socket
+volume. A pass is local evidence only; it does not create a Factory receipt,
+approve publication, migrate the live database or grant a runner capability.
+A timeout, capped-output failure or uncertain cleanup blocks publication and
+requires operator investigation rather than automatic redispatch.
+
 #### Durable scheduler completion with the normal worker binary (offline only)
 
 The normal executable has a one-shot operator mode, disabled unless the CLI
