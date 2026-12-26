@@ -199,7 +199,25 @@ impl GithubWorkflowSourceSetupService {
             .load_github_workflow_source_app_connection()
             .await?
             .ok_or(GithubSetupError::NotConfigured)?;
-        let private_key = read_selected_workflow_source_secret(&self.secret_path, &connection)?;
+        self.validate_installation_grant(&connection, installation_id)
+            .await?;
+        self.repository
+            .set_github_workflow_source_installation(
+                connection.app_id,
+                &connection.pem_sha256,
+                i64::try_from(installation_id)
+                    .map_err(|_| GithubSetupError::InvalidGithubResponse)?,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn validate_installation_grant(
+        &self,
+        connection: &GithubWorkflowSourceAppConnectionRecord,
+        installation_id: u64,
+    ) -> Result<(), GithubSetupError> {
+        let private_key = read_selected_workflow_source_secret(&self.secret_path, connection)?;
         let app_id =
             u64::try_from(connection.app_id).map_err(|_| GithubSetupError::InvalidStoredConfig)?;
         let jwt = sign_app_jwt(app_id, &private_key, unix_timestamp()?)?;
@@ -232,14 +250,6 @@ impl GithubWorkflowSourceSetupService {
         if installation.permissions != expected_permissions {
             return Err(GithubSetupError::UnexpectedTokenPermissions);
         }
-        self.repository
-            .set_github_workflow_source_installation(
-                connection.app_id,
-                &connection.pem_sha256,
-                i64::try_from(installation_id)
-                    .map_err(|_| GithubSetupError::InvalidGithubResponse)?,
-            )
-            .await?;
         Ok(())
     }
 
@@ -249,14 +259,22 @@ impl GithubWorkflowSourceSetupService {
             .load_github_workflow_source_app_connection()
             .await?
             .ok_or(GithubSetupError::NotConfigured)?;
+        self.available_repositories_for(&connection).await
+    }
+
+    async fn available_repositories_for(
+        &self,
+        connection: &GithubWorkflowSourceAppConnectionRecord,
+    ) -> Result<Vec<String>, GithubSetupError> {
         let installation_id = connection
             .installation_id
             .ok_or(GithubSetupError::InstallationRequired)?;
-        self.verify_installation(
+        self.validate_installation_grant(
+            connection,
             u64::try_from(installation_id).map_err(|_| GithubSetupError::InvalidStoredConfig)?,
         )
         .await?;
-        let token = self.management_token().await?;
+        let token = self.management_token_for(connection).await?;
         let response = self
             .client
             .get(format!(
@@ -305,7 +323,7 @@ impl GithubWorkflowSourceSetupService {
             .await?
             .ok_or(GithubSetupError::NotConfigured)?;
         let available = self
-            .available_repositories()
+            .available_repositories_for(&connection)
             .await?
             .into_iter()
             .collect::<BTreeSet<_>>();
@@ -396,16 +414,14 @@ impl GithubWorkflowSourceSetupService {
         }))
     }
 
-    async fn management_token(&self) -> Result<String, GithubSetupError> {
-        let connection = self
-            .repository
-            .load_github_workflow_source_app_connection()
-            .await?
-            .ok_or(GithubSetupError::NotConfigured)?;
+    async fn management_token_for(
+        &self,
+        connection: &GithubWorkflowSourceAppConnectionRecord,
+    ) -> Result<String, GithubSetupError> {
         let installation_id = connection
             .installation_id
             .ok_or(GithubSetupError::InstallationRequired)?;
-        let private_key = read_selected_workflow_source_secret(&self.secret_path, &connection)?;
+        let private_key = read_selected_workflow_source_secret(&self.secret_path, connection)?;
         let app_id =
             u64::try_from(connection.app_id).map_err(|_| GithubSetupError::InvalidStoredConfig)?;
         let jwt = sign_app_jwt(app_id, &private_key, unix_timestamp()?)?;
@@ -736,11 +752,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(service.local_settings().await.unwrap().status, "ready");
+        let settings_after_put = service.settings().await.unwrap();
+        assert_eq!(settings_after_put.status, "ready");
+        assert_eq!(
+            settings_after_put.repositories,
+            vec!["annymsMthd/autofactum-workflows"]
+        );
         assert!(
             service
                 .set_repositories(vec!["annymsMthd/not-installed".into()])
                 .await
                 .is_err()
+        );
+        let preserved = repository
+            .load_github_workflow_source_app_connection()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            preserved.repositories,
+            vec!["annymsMthd/autofactum-workflows"]
         );
 
         service.disconnect().await.unwrap();
