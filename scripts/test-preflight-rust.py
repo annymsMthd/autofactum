@@ -16,7 +16,17 @@ class RustPreflightTest(unittest.TestCase):
         self.assertIn("--locked",p["command"][1]); self.assertIn("--locked",p["command"][2])
         self.assertEqual(p["postgres_memory_bytes"],1073741824)
         self.assertEqual(p["postgres_pids"],128)
+        self.assertEqual(p["toolchain_tree_sha256"],M["tree_digest"](M["TOOLCHAIN"]))
         self.assertGreater(p["output_limit_bytes"],0)
+
+    def test_complete_toolchain_digest_detects_file_mode_and_symlink_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); binary=root/"rustdoc"; binary.write_bytes(b"one"); binary.chmod(0o755)
+            link=root/"current"; link.symlink_to("rustdoc")
+            original=M["tree_digest"](root)
+            binary.write_bytes(b"two"); self.assertNotEqual(original,M["tree_digest"](root))
+            changed=M["tree_digest"](root); binary.chmod(0o644); self.assertNotEqual(changed,M["tree_digest"](root))
+            changed=M["tree_digest"](root); link.unlink(); link.symlink_to("missing"); self.assertNotEqual(changed,M["tree_digest"](root))
 
     def test_policy_rejects_command_drift(self):
         original=json.loads(M["POLICY_PATH"].read_text())

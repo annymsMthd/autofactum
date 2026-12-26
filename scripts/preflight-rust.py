@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run pinned Rust checks in a credential-free offline container."""
-import argparse, hashlib, json, os, re, selectors, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, re, selectors, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 from uuid import uuid4
 
@@ -24,14 +24,20 @@ def digest(path):
     return h.hexdigest()
 def tree_digest(root):
     h=hashlib.sha256()
-    for path in sorted(p for p in root.rglob("*") if p.is_file()):
-        h.update(str(path.relative_to(root)).encode()+b"\0"); h.update(bytes.fromhex(digest(path)))
+    for path in sorted(root.rglob("*")):
+        relative=str(path.relative_to(root)).encode(); metadata=path.lstat(); mode=stat.S_IMODE(metadata.st_mode)
+        if path.is_symlink(): payload=b"L\0"+os.readlink(path).encode()
+        elif path.is_dir(): payload=b"D\0"
+        elif path.is_file(): payload=b"F\0"+bytes.fromhex(digest(path))
+        else: raise Denied("unsupported toolchain entry")
+        h.update(relative+b"\0"+str(mode).encode()+b"\0"+payload+b"\0")
     return h.hexdigest()
 def policy():
     p=json.loads(POLICY_PATH.read_text())
     require(p["image_id"].startswith("sha256:") and p["postgres_image_id"].startswith("sha256:"), "unpinned image")
     for key,path in TOOLS.items(): require(path.is_file() and digest(path)==p[key], key+" drift")
     require(REGISTRY.is_dir() and TOOLCHAIN.is_dir(), "offline Rust inputs unavailable")
+    require(tree_digest(TOOLCHAIN)==p["toolchain_tree_sha256"], "complete Rust toolchain drift")
     require(digest(ROOT/"Cargo.lock")==p["cargo_lock_sha256"], "Cargo.lock drift")
     require(digest(ROOT/"rust-toolchain.toml")==p["rust_toolchain_sha256"], "Rust toolchain declaration drift")
     expected=[["cargo","fmt","--check"],
