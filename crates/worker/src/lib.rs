@@ -551,9 +551,6 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             let Some(provision) = &self.candidate_provision else {
                 return Ok(false);
             };
-            if !docker_review_workflow(bundle) && self.runner.candidate.is_none() {
-                return Ok(false);
-            }
             let (grant, binding) = match provision
                 .grant(&self.repository, &run, bundle, node.id == producer.id)
                 .await
@@ -568,6 +565,9 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 }
                 Err(error) => return Err(error),
             };
+            if !docker_review_workflow(bundle) && self.runner.candidate.is_none() {
+                return Ok(false);
+            }
             if node.id == test.id {
                 self.repository
                     .verify_candidate_test_intake(run.id, &producer.id, &binding)

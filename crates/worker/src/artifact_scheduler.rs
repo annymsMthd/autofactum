@@ -96,22 +96,48 @@ pub(super) fn route(
     if lite.is_some_and(|value| value != "v1" || !docker_review_workflow(bundle)) {
         return Err(HarnessError::ArtifactIntakeDenied);
     }
-    let Some(id) = bundle
+    let nodes = &bundle.workflow.spec.nodes;
+    let annotated = bundle
         .workflow
         .metadata
         .annotations
-        .get(CANDIDATE_TEST_ANNOTATION)
-    else {
-        if docker_review_workflow(bundle) {
-            return Err(HarnessError::ArtifactIntakeDenied);
+        .get(CANDIDATE_TEST_ANNOTATION);
+    if annotated.is_none() && docker_review_workflow(bundle) {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    let inferred = || {
+        if bundle.source.repository != "annymsMthd/autofactum-workflows"
+            || bundle.source.path != "workflows/issue-to-pr.yaml"
+            || bundle.source.commit != "4b004a631bc4fa85c568739a16912ce2e3b3463d"
+        {
+            return None;
         }
+        let mut candidates = nodes.iter().filter(|test| {
+            matches!(test.machine.as_str(), "script.shell" | "script.python")
+                && test.needs.len() == 1
+                && nodes.iter().any(|producer| {
+                    producer.id == test.needs[0]
+                        && producer.machine == "openclaw.a2a"
+                        && producer.approval.is_none()
+                })
+                && nodes.iter().any(|pr| {
+                    pr.machine == "github.pull-request"
+                        && pr.needs.iter().any(|need| need == &test.id)
+                })
+        });
+        let candidate = candidates.next()?;
+        candidates.next().is_none().then_some(candidate)
+    };
+    let test = if let Some(id) = annotated {
+        nodes
+            .iter()
+            .find(|node| &node.id == id)
+            .ok_or(HarnessError::InvalidNode)?
+    } else if let Some(test) = inferred() {
+        test
+    } else {
         return Ok(None);
     };
-    let nodes = &bundle.workflow.spec.nodes;
-    let test = nodes
-        .iter()
-        .find(|node| &node.id == id)
-        .ok_or(HarnessError::InvalidNode)?;
     let [implementation] = test.needs.as_slice() else {
         return Err(HarnessError::InvalidNode);
     };
@@ -1081,9 +1107,23 @@ spec:
     #[sqlx::test(migrations = "../storage/migrations")]
     async fn validation_capability_mismatch_is_recorded_before_producer_dispatch(pool: PgPool) {
         let mut fixture = Fixture::new(pool.clone()).await;
+        fixture
+            .bundle
+            .workflow
+            .metadata
+            .annotations
+            .remove(CANDIDATE_TEST_ANNOTATION);
+        fixture.bundle.source.repository = "annymsMthd/autofactum-workflows".into();
+        fixture.bundle.source.path = "workflows/issue-to-pr.yaml".into();
+        fixture.bundle.source.commit = "4b004a631bc4fa85c568739a16912ce2e3b3463d".into();
         fixture.bundle.workflow.metadata.annotations.insert(
             "autofactum.dev/candidate-validation".into(),
             "rust-sql-v1".into(),
+        );
+        let (producer, test) = route(&fixture.bundle).unwrap().unwrap();
+        assert_eq!(
+            (producer.id.as_str(), test.id.as_str()),
+            ("implement", "test")
         );
         fixture.grant.blueprint_sha256 =
             digest_json(&serde_json::to_value(&fixture.bundle).unwrap()).unwrap();

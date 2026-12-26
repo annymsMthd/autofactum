@@ -112,6 +112,8 @@ fn category(path: &str) -> Category {
     if path.ends_with(".sql") {
         Category::Sql
     } else if path.ends_with(".rs")
+        || path.starts_with(".cargo/")
+        || path.contains("/.cargo/")
         || matches!(basename, "Cargo.toml" | "Cargo.lock")
         || basename.starts_with("rust-toolchain")
     {
@@ -196,5 +198,7 @@ mod tests {
         assert!(!Capability::FrontendV1.covers(["frontend/../db.sql"]));
         assert!(!Capability::LegacyV1.covers(["crates/api/Cargo.toml"]));
         assert!(!Capability::FrontendV1.covers(["frontend/schema.sql"]));
+        assert!(!Capability::FrontendV1.covers(["frontend/.cargo/config.toml"]));
+        assert!(!Capability::LegacyV1.covers(["crates/api/.cargo/config.toml"]));
     }
 }
