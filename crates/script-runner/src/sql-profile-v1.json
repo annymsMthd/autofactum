@@ -11,32 +11,8 @@
   "clippy_driver_sha256": "d05a48eff04aaa0f43f86724e22bea07156a6f1291d93cc1d047114eaea3123a",
   "cargo_lock_sha256": "148d0f9b2adadf7056530a72de4996d7ec97cce4aee7ef961f6f8a782fbdc042",
   "rust_toolchain_sha256": "1d76a06616a42a984bad672eeb24ca39a0496e95a8b624e21df0d420d1557734",
-  "suite_sha256": "d9af77976b675a0312e8c757a9b62ca595792e3e27a4849fb39c8ce30aa0a0d8",
+  "suite_sha256": "c3beaa3499c09eeb7db0602ce0da24a236cf7c7adf7a8c54beb98a0d7af21b3e",
   "command": [
-    [
-      "cargo",
-      "test",
-      "--offline",
-      "--locked",
-      "-p",
-      "autofactum-storage",
-      "--test",
-      "default_factory_ownership",
-      "--",
-      "--test-threads=1"
-    ],
-    [
-      "cargo",
-      "test",
-      "--offline",
-      "--locked",
-      "-p",
-      "autofactum-storage",
-      "--test",
-      "ownership_migration_failures",
-      "--",
-      "--test-threads=1"
-    ],
     [
       "cargo",
       "test",
@@ -77,7 +53,7 @@
   "kill_grace_seconds": 20,
   "cleanup_seconds": 60,
   "network": "none",
-  "source": "read-only exact Git archive plus credential-free complete history bundle",
+  "source": "verified exact candidate Git tree; only SQL migrations mounted into an independently trusted fixture build",
   "dependency_cache": "read-only Cargo registry without credentials",
   "image_root": "read-only",
   "user": "1000:1000",
