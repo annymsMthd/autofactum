@@ -24,8 +24,38 @@ impl Trial {
     }
 
     async fn prepare(pool: PgPool, profile: OfflineDockerProfile, binary: bool) -> Self {
+        Self::prepare_mode(pool, profile, binary, false).await
+    }
+
+    pub(super) async fn prepare_publication(pool: PgPool, profile: OfflineDockerProfile) -> Self {
+        Self::prepare_mode(pool, profile, true, true).await
+    }
+
+    async fn prepare_mode(
+        pool: PgPool,
+        profile: OfflineDockerProfile,
+        binary: bool,
+        publication: bool,
+    ) -> Self {
         let mut fixture = Fixture::new(pool).await;
-        fixture.bundle.workflow.spec.nodes.retain(|n| n.id != "pr");
+        if publication {
+            let pr = fixture
+                .bundle
+                .workflow
+                .spec
+                .nodes
+                .iter_mut()
+                .find(|node| node.id == "pr")
+                .unwrap();
+            pr.approval = Some(autofactum_workflow_schema::WorkflowApproval {
+                policy: "manual".into(),
+                required_approvals: 1,
+                require_status_checks: false,
+                allow_draft: false,
+            });
+        } else {
+            fixture.bundle.workflow.spec.nodes.retain(|n| n.id != "pr");
+        }
         fixture
             .bundle
             .workflow
@@ -162,6 +192,21 @@ impl Trial {
             },
         )
         .unwrap();
+        if publication && mixed {
+            let validations = fixture.root.path().join("validations");
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&validations)
+                .unwrap();
+            let file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(validations.join(format!("{}.json", fixture.grant.run_id.into_uuid())))
+                .unwrap();
+            serde_json::to_writer(&file, &json!({"slot": slot, "grantId": grant_id})).unwrap();
+            file.sync_all().unwrap();
+        }
         Self {
             fixture,
             slot,
@@ -175,7 +220,7 @@ impl Trial {
         }
     }
 
-    fn record(&self, name: &str, body: &impl Serialize) {
+    pub(super) fn record(&self, name: &str, body: &impl Serialize) {
         let file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -508,7 +553,12 @@ impl Trial {
         path
     }
 
-    async fn coordinate(&self, pool: &PgPool, profile: &str, real: bool) -> std::process::Output {
+    pub(super) async fn coordinate(
+        &self,
+        pool: &PgPool,
+        profile: &str,
+        real: bool,
+    ) -> std::process::Output {
         use sqlx::ConnectOptions;
         let mut command = tokio::process::Command::new("/usr/bin/python3");
         self.evidence_env(&mut command);
@@ -568,7 +618,12 @@ impl Trial {
             .await
     }
 
-    async fn binary_mode(&self, pool: &PgPool, profile: &str, mode: &str) -> std::process::Output {
+    pub(super) async fn binary_mode(
+        &self,
+        pool: &PgPool,
+        profile: &str,
+        mode: &str,
+    ) -> std::process::Output {
         use sqlx::ConnectOptions;
         let binary = std::env::var_os("AUTOFACTUM_TEST_WORKER_BINARY").unwrap();
         let mut command = tokio::process::Command::new(binary);

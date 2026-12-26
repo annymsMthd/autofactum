@@ -10,7 +10,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{os::unix::fs::OpenOptionsExt, sync::Mutex};
 
 const HEAD: &str = "dddddddddddddddddddddddddddddddddddddddd";
-const BLOB: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const BLOBS: [&str; 2] = [
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "ffffffffffffffffffffffffffffffffffffffff",
+];
 
 struct Credentials;
 impl GithubCredentialProvider for Credentials {
@@ -22,8 +25,7 @@ impl GithubCredentialProvider for Credentials {
 
 struct Remote {
     run_id: RunId,
-    changed_path: String,
-    changed_content_base64: String,
+    changes: Vec<(String, String, String)>,
     base: String,
     base_tree: String,
     tree: String,
@@ -45,7 +47,7 @@ async fn github(State(remote): State<Arc<Mutex<Remote>>>, request: Request) -> R
         .path()
         .strip_prefix("/repos/fixture/repo")
         .unwrap();
-    let bytes = to_bytes(body, 16384).await.unwrap();
+    let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
     let mut remote = remote.lock().unwrap();
     let reference = |name: &str, sha: &str| json!({"ref": format!("refs/heads/{name}"), "object": {"type": "commit", "sha": sha}});
     let head_path = format!("/git/ref/heads/{}", remote.branch);
@@ -89,18 +91,26 @@ async fn github(State(remote): State<Arc<Mutex<Remote>>>, request: Request) -> R
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     let result = match path {
         "/git/blobs" => {
-            assert_eq!(
-                body,
-                json!({"content": remote.changed_content_base64, "encoding": "base64"})
-            );
-            json!({"sha": BLOB})
+            let content = body["content"].as_str().unwrap();
+            assert_eq!(body["encoding"], "base64");
+            let (_, _, sha) = remote
+                .changes
+                .iter()
+                .find(|(_, expected, _)| expected == content)
+                .expect("unexpected blob content");
+            json!({"sha": sha})
         }
         "/git/trees" => {
+            let entries = remote
+                .changes
+                .iter()
+                .map(|(path, _, sha)| {
+                    json!({"path": path, "mode": "100644", "type": "blob", "sha": sha})
+                })
+                .collect::<Vec<_>>();
             assert_eq!(
                 body,
-                json!({"base_tree": remote.base_tree, "tree": [
-                    {"path": remote.changed_path, "mode": "100644", "type": "blob", "sha": BLOB}
-                ]})
+                json!({"base_tree": remote.base_tree, "tree": entries})
             );
             json!({"sha": remote.tree})
         }
@@ -158,6 +168,180 @@ async fn artifact_scheduler_exact_publication_approval_revocation_and_restart(po
 #[sqlx::test(migrations = "../storage/migrations")]
 async fn artifact_scheduler_private_evidence_approval_and_restart(pool: PgPool) {
     exact_publication(pool, true, None, None).await;
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+#[ignore = "requires the built worker, pinned local Docker validators and disposable PostgreSQL"]
+async fn artifact_scheduler_rust_sql_v1_to_simulated_pr(pool: PgPool) {
+    use crate::offline_docker::OfflineDockerProfile;
+
+    let trial = Trial::prepare_publication(pool.clone(), OfflineDockerProfile::RustSql).await;
+    let profile = "rust-sql-v1";
+    let proposed = trial
+        .binary_mode(&pool, profile, "--describe-mixed-validation")
+        .await;
+    assert!(
+        proposed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&proposed.stderr)
+    );
+    let grant: crate::offline_docker::OfflineDockerGrant =
+        serde_json::from_slice(&proposed.stdout).unwrap();
+    trial.record("grant.json", &grant);
+    let validated = trial.coordinate(&pool, profile, true).await;
+    assert!(
+        validated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&validated.stderr)
+    );
+    let receipt = trial.receipt().await.unwrap();
+    let grant_profile = serde_json::to_value(&grant).unwrap()["profile"].clone();
+    assert_eq!(receipt["handoff"]["request"]["profile"], grant_profile);
+
+    let fixture = &trial.fixture;
+    let db = &fixture.database;
+    let id = fixture.grant.run_id;
+    let source = &fixture.grant.local_repository;
+    let rust = b"fn main() {}\n".to_vec();
+    let sql = format!(
+        "{}\nCOMMENT ON FUNCTION autofactum_default_factory_id() IS 'Disposable mixed validation fixture';\n",
+        fs::read_to_string(source.join("crates/storage/migrations/0022_default_factory_ownership.sql")).unwrap()
+    ).into_bytes();
+    let credentials = Arc::new(Credentials);
+    let remote = Arc::new(Mutex::new(Remote {
+        run_id: id,
+        changes: vec![
+            (
+                "crates/domain/src/bin/mixed_validation_rehearsal.rs".into(),
+                STANDARD.encode(rust),
+                BLOBS[0].into(),
+            ),
+            (
+                "crates/storage/migrations/0022_default_factory_ownership.sql".into(),
+                STANDARD.encode(sql),
+                BLOBS[1].into(),
+            ),
+        ],
+        base: fixture.grant.inspected_base.clone(),
+        base_tree: git(source, &["rev-parse", "HEAD^{tree}"]),
+        tree: trial.candidate.receipt().tree_sha().into(),
+        branch: artifact_staging::artifact_pr_head_branch(id, "pr"),
+        digest: String::new(),
+        message: None,
+        published_ref: false,
+        pull: None,
+        withhold_pull: false,
+        reads: 0,
+        writes: vec![],
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn({
+        let remote = remote.clone();
+        async move {
+            axum::serve(listener, Router::new().fallback(github).with_state(remote))
+                .await
+                .unwrap()
+        }
+    });
+    let new_harness = || {
+        Harness {
+            repository: db.clone(),
+            reader: GithubRepositoryReader::new(credentials.clone()).unwrap(),
+            intake: CredentialedGithubIssueIntake::new(
+                credentials.clone(),
+                db.clone(),
+                "http://factory.invalid".into(),
+            ),
+            output: GovernedGithubOutput::new(
+                Arc::new(HttpGithubWriteApi::with_base_url(url.clone()).unwrap()),
+                credentials.clone(),
+                db.clone(),
+            ),
+            exact_output: artifact_staging::GithubArtifactPrProvider::for_loopback_fixture(
+                credentials.clone(),
+                &url,
+            )
+            .unwrap(),
+            openclaw: OpenClawA2aService::new(db.clone(), fixture.root.path().join("unused")),
+            litellm: None,
+            runner: ScriptRunnerClient::new("http://127.0.0.1:1".into()).unwrap(),
+            candidate_provision: None,
+        }
+        .with_candidate_provision(fixture.root.path())
+        .unwrap()
+    };
+    let advance = || async {
+        new_harness()
+            .advance_run(db.load_run(id).await.unwrap(), &fixture.bundle)
+            .await
+    };
+
+    assert!(advance().await.unwrap());
+    assert!(!advance().await.unwrap());
+    let pending = db.list_pending_approvals().await.unwrap().pop().unwrap();
+    assert_eq!(pending.node_id, "pr");
+    db.approve_node(id, "pr", &pending.action_sha256, "reviewer")
+        .await
+        .unwrap();
+    remote.lock().unwrap().digest = pending
+        .action_sha256
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
+    let source_grant = trial.source_grant.as_ref().unwrap();
+    let source_grant_bytes = fs::read(source_grant).unwrap();
+    fs::remove_file(source_grant).unwrap();
+    assert!(!advance().await.unwrap());
+    assert!(remote.lock().unwrap().writes.is_empty());
+    let mut restored = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(source_grant)
+        .unwrap();
+    std::io::Write::write_all(&mut restored, &source_grant_bytes).unwrap();
+    restored.sync_all().unwrap();
+    db.set_github_repositories(&[]).await.unwrap();
+    assert!(matches!(
+        advance().await,
+        Err(HarnessError::ArtifactIntakeDenied)
+    ));
+    assert!(remote.lock().unwrap().writes.is_empty());
+    db.set_github_repositories(&[REPOSITORY.into()])
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        advance().await,
+        Err(HarnessError::Candidate(HandoffError::Unresolved))
+    ));
+    let accepted = remote.lock().unwrap().pull.take().unwrap();
+    let writes = remote.lock().unwrap().writes.clone();
+    assert_eq!(
+        writes,
+        [
+            "/git/blobs",
+            "/git/blobs",
+            "/git/trees",
+            "/git/commits",
+            "/git/refs",
+            "/pulls"
+        ]
+    );
+    assert!(matches!(
+        advance().await,
+        Err(HarnessError::Candidate(HandoffError::RemoteDrift))
+    ));
+    assert_eq!(remote.lock().unwrap().writes, writes);
+    remote.lock().unwrap().pull = Some(accepted);
+    assert!(advance().await.unwrap());
+    assert_eq!(remote.lock().unwrap().writes, writes);
+    assert!(advance().await.unwrap());
+    assert_eq!(db.load_run(id).await.unwrap().status, RunStatus::Succeeded);
+    assert_eq!(remote.lock().unwrap().writes, writes);
+    server.abort();
 }
 
 #[sqlx::test(migrations = "../storage/migrations")]
@@ -335,8 +519,11 @@ async fn exact_publication(
     let credentials = Arc::new(Credentials);
     let remote = Arc::new(Mutex::new(Remote {
         run_id: id,
-        changed_path: changed_path.into(),
-        changed_content_base64: STANDARD.encode(changed_content),
+        changes: vec![(
+            changed_path.into(),
+            STANDARD.encode(changed_content),
+            BLOBS[0].into(),
+        )],
         base: fixture.grant.inspected_base.clone(),
         base_tree: git(
             &fixture.grant.local_repository,
@@ -1241,8 +1428,11 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool, real_litellm: bool
     };
     let remote = Arc::new(Mutex::new(Remote {
         run_id: id,
-        changed_path: changed_path.into(),
-        changed_content_base64: STANDARD.encode(&content),
+        changes: vec![(
+            changed_path.into(),
+            STANDARD.encode(&content),
+            BLOBS[0].into(),
+        )],
         base: fixture.grant.inspected_base.clone(),
         base_tree: git(source, &["rev-parse", "HEAD^{tree}"]),
         tree: String::new(),
@@ -1547,7 +1737,7 @@ async fn same_run_docker_review(pool: PgPool, deployed: bool, real_litellm: bool
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b" .!,-".contains(&b))
         );
-        remote.lock().unwrap().changed_content_base64 =
+        remote.lock().unwrap().changes[0].1 =
             STANDARD.encode(original.replacen(OLD, replacement, 1));
         println!(
             "LiteLLM producer proof: one fixed upstream call, opaque HTTP 200 envelope accepted, one pinned patch stored with schema and provenance digests; no A2A"

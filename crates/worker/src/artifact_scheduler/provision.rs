@@ -51,6 +51,13 @@ pub(super) struct DockerReviewGrant {
     pub(super) grant_id: Uuid,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct IsolatedValidationGrant {
+    pub(super) slot: PathBuf,
+    pub(super) grant_id: Uuid,
+}
+
 struct Guard {
     repository: String,
     paths: BTreeSet<String>,
@@ -183,6 +190,29 @@ impl CandidateProvision {
             run_id,
             digest,
         }
+    }
+
+    pub(super) fn isolated_validation(
+        &self,
+        run_id: RunId,
+        local_repository: &Path,
+    ) -> Result<Option<IsolatedValidationGrant>, HarnessError> {
+        let directory = self.root.join("validations");
+        if !directory.exists() {
+            return Ok(None);
+        }
+        let directory = private_directory(&directory)?;
+        let validation =
+            read_private::<IsolatedValidationGrant>(&directory, run_id, MAX_GRANT_BYTES)?;
+        if validation.as_ref().is_some_and(|offline| {
+            offline.grant_id.is_nil()
+                || !offline.slot.is_absolute()
+                || self.overlaps_root(&offline.slot)
+                || overlaps(&offline.slot, local_repository)
+        }) {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        Ok(validation)
     }
 
     pub(crate) fn configure_evidence(
