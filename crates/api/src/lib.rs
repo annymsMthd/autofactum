@@ -464,12 +464,17 @@ async fn automation_credential_coverage(
 async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> {
     sqlx::query("SELECT 1").execute(&state.pool).await?;
 
+    let automation = state.repository.load_automation_settings().await?;
+    let target_repository = automation
+        .as_ref()
+        .map(|settings| settings.target_repository.as_str());
     let (github, github_ready) = match state.github_setup.local_settings().await {
-        Ok(settings) if settings.status == "ready" => match state.github_credentials.health().await
-        {
-            Ok(health) => (serde_json::to_value(health)?, true),
-            Err(_) => (json!({"status": "invalid"}), false),
-        },
+        Ok(settings) if settings.status == "ready" => {
+            match state.github_credentials.health(target_repository).await {
+                Ok(health) => (serde_json::to_value(health)?, true),
+                Err(_) => (json!({"status": "invalid"}), false),
+            }
+        }
         Ok(settings) => (json!({"status": settings.status}), false),
         Err(_) => (json!({"status": "invalid"}), false),
     };
@@ -487,7 +492,6 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
     let github_merge = state.github_merge_setup.settings().await?;
     let model_provider = state.model_providers.settings().await?;
     let openclaw = state.openclaw_a2a.settings().await?;
-    let automation = state.repository.load_automation_settings().await?;
     let discord = state.discord.readiness().await?;
     let discord_status = discord["status"].as_str().unwrap_or("invalid");
     let process_ready = model_provider.status != "invalid"
@@ -540,8 +544,12 @@ async fn automation_settings(State(state): State<ApiState>) -> Result<Json<Value
                     .health()
                     .await
                     .is_ok();
-            let target_healthy =
-                coverage.target_covers && state.github_credentials.health().await.is_ok();
+            let target_healthy = coverage.target_covers
+                && state
+                    .github_credentials
+                    .health(Some(&settings.target_repository))
+                    .await
+                    .is_ok();
             let (status, credential_roles) =
                 coverage.status(&settings, source_healthy, target_healthy);
             let mut value = serde_json::to_value(settings)?;
@@ -1642,16 +1650,82 @@ mod tests {
             target_covers,
             source_healthy,
             target_healthy,
+            first_target_healthy,
             app_collision,
             key_collision,
         ) in [
-            ("healthy", true, true, true, true, false, false),
-            ("source uncovered", false, true, true, true, false, false),
-            ("target uncovered", true, false, true, true, false, false),
-            ("source unhealthy", true, true, false, true, false, false),
-            ("target unhealthy", true, true, true, false, false, false),
-            ("shared App", true, true, true, true, true, false),
-            ("shared key digest", true, true, true, true, false, true),
+            ("healthy", true, true, true, true, None, false, false),
+            (
+                "source uncovered",
+                false,
+                true,
+                true,
+                true,
+                None,
+                false,
+                false,
+            ),
+            (
+                "target uncovered",
+                true,
+                false,
+                true,
+                true,
+                None,
+                false,
+                false,
+            ),
+            (
+                "source unhealthy",
+                true,
+                true,
+                false,
+                true,
+                None,
+                false,
+                false,
+            ),
+            (
+                "target unhealthy",
+                true,
+                true,
+                true,
+                false,
+                None,
+                false,
+                false,
+            ),
+            (
+                "first target healthy, configured target unhealthy",
+                true,
+                true,
+                true,
+                false,
+                Some(true),
+                false,
+                false,
+            ),
+            (
+                "first target unhealthy, configured target healthy",
+                true,
+                true,
+                true,
+                true,
+                Some(false),
+                false,
+                false,
+            ),
+            ("shared App", true, true, true, true, None, true, false),
+            (
+                "shared key digest",
+                true,
+                true,
+                true,
+                true,
+                None,
+                false,
+                true,
+            ),
         ] {
             let source_app_id = if app_collision { 10 } else { 20 };
             let source = GithubWorkflowSourceAppConnectionRecord {
@@ -1669,11 +1743,15 @@ mod tests {
                     source_digest
                 },
             };
-            let target_repositories = [if target_covers {
+            let mut target_repositories = vec![if target_covers {
                 settings.target_repository.clone()
             } else {
                 "example/other".into()
             }];
+            if first_target_healthy.is_some() {
+                // Sorts before example/target regardless of persisted order.
+                target_repositories.push("example/aaa".into());
+            }
             repository
                 .set_github_repositories(&target_repositories)
                 .await
@@ -1710,47 +1788,54 @@ mod tests {
                 .route("/app/installations/21/access_tokens", post(move || async move {
                     token_response(source_healthy, read_permissions())
                 }))
-                .route("/app/installations/11/access_tokens", post(move || async move {
-                    token_response(target_healthy, json!({
+                .route("/app/installations/11/access_tokens", post(move |Json(body): Json<Value>| async move {
+                    let healthy = match body["repositories"] {
+                        ref repositories if *repositories == json!(["aaa"]) => {
+                            first_target_healthy.expect("unexpected first target probe")
+                        }
+                        ref repositories if *repositories == json!(["target"]) && target_covers => target_healthy,
+                        _ => panic!("unexpected target repository selection"),
+                    };
+                    token_response(healthy, json!({
                         "contents":"write","issues":"write","metadata":"read","pull_requests":"write"
                     }))
                 }));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base_url = format!("http://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
-            let app = router(
-                ApiState::new(pool.clone())
-                    .with_github_services(
-                        GithubSetupService::new(repository.clone(), target_path.clone()).unwrap(),
-                        StoredGithubCredentialProvider::new(
-                            repository.clone(),
-                            target_path.clone(),
-                        )
-                        .with_api_base_url(base_url.clone()),
-                    )
-                    .with_github_workflow_source_services(
-                        GithubWorkflowSourceSetupService::new(
-                            repository.clone(),
-                            source_path.clone(),
-                        )
-                        .unwrap(),
-                        StoredGithubWorkflowSourceCredentialProvider::new(
-                            repository.clone(),
-                            source_path.clone(),
-                        )
-                        .with_api_base_url(base_url),
-                    ),
-            );
-
             for endpoint in ["/ready", "/v1/automation/settings"] {
+                let app = router(
+                    ApiState::new(pool.clone())
+                        .with_github_services(
+                            GithubSetupService::new(repository.clone(), target_path.clone())
+                                .unwrap(),
+                            StoredGithubCredentialProvider::new(
+                                repository.clone(),
+                                target_path.clone(),
+                            )
+                            .with_api_base_url(base_url.clone()),
+                        )
+                        .with_github_workflow_source_services(
+                            GithubWorkflowSourceSetupService::new(
+                                repository.clone(),
+                                source_path.clone(),
+                            )
+                            .unwrap(),
+                            StoredGithubWorkflowSourceCredentialProvider::new(
+                                repository.clone(),
+                                source_path.clone(),
+                            )
+                            .with_api_base_url(base_url.clone()),
+                        ),
+                );
                 let response = app
-                    .clone()
                     .oneshot(Request::get(endpoint).body(Body::empty()).unwrap())
                     .await
                     .unwrap();
                 assert_eq!(response.status(), StatusCode::OK, "{case}: {endpoint}");
                 let body = response_json(response).await;
                 let automation = if endpoint == "/ready" {
+                    assert_eq!(body["status"], "ready", "{case}");
                     assert_eq!(body["process_status"], "ready", "{case}");
                     assert_eq!(
                         body["github_workflow_source"]["status"],
@@ -1759,7 +1844,11 @@ mod tests {
                     );
                     assert_eq!(
                         body["github"]["status"],
-                        if target_healthy { "ready" } else { "invalid" },
+                        if target_covers && target_healthy {
+                            "ready"
+                        } else {
+                            "invalid"
+                        },
                         "{case}"
                     );
                     &body["automation"]
@@ -1769,7 +1858,13 @@ mod tests {
                 let role_status = |ready| if ready { "ready" } else { "not_ready" };
                 assert_eq!(
                     automation["status"],
-                    if case == "healthy" {
+                    if source_covers
+                        && target_covers
+                        && source_healthy
+                        && target_healthy
+                        && !app_collision
+                        && !key_collision
+                    {
                         "ready"
                     } else {
                         "not_ready"

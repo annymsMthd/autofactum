@@ -381,11 +381,15 @@ impl StoredGithubCredentialProvider {
         self
     }
 
-    pub async fn health(&self) -> Result<crate::GithubCredentialHealth, GithubOutputError> {
+    pub async fn health(
+        &self,
+        target_repository: Option<&str>,
+    ) -> Result<crate::GithubCredentialHealth, GithubOutputError> {
         let provider = self.provider().await?;
-        let repository = provider.first_repository().to_owned();
+        // Without automation settings, report basic connection health.
+        let repository = target_repository.unwrap_or_else(|| provider.first_repository());
         provider
-            .health(&repository)
+            .health(repository)
             .await
             .map_err(|_| GithubOutputError::CredentialResolution)
     }
