@@ -17,6 +17,7 @@ class RustPreflightTest(unittest.TestCase):
         self.assertEqual(p["postgres_memory_bytes"],1073741824)
         self.assertEqual(p["postgres_pids"],128)
         self.assertEqual(p["toolchain_tree_sha256"],M["tree_digest"](M["TOOLCHAIN"]))
+        self.assertEqual(p["cleanup_seconds"],60)
         self.assertGreater(p["output_limit_bytes"],0)
 
     def test_complete_toolchain_digest_detects_file_mode_and_symlink_drift(self):
@@ -87,20 +88,37 @@ class RustPreflightTest(unittest.TestCase):
             with self.assertRaisesRegex(M["Denied"],message):
                 M["validate_metrics"](changed,100,4,"test")
 
+    def test_operation_timeout_reserves_cleanup_budget(self):
+        with patch.object(M["time"],"monotonic",return_value=100):
+            self.assertEqual(M["operation_timeout"](200,reserve=60,cap=900),40)
+            with self.assertRaisesRegex(M["Denied"],"deadline exceeded"):
+                M["operation_timeout"](150,reserve=60,cap=900)
+
     def test_missing_pinned_image_is_denied(self):
         missing=subprocess.CompletedProcess([],1,"","not found")
         with patch.object(M["subprocess"],"run",return_value=missing):
             with self.assertRaisesRegex(M["Denied"],"pinned image unavailable"):
-                M["inspect"]("sha256:"+"0"*64)
+                M["inspect"]("sha256:"+"0"*64,time.monotonic()+5)
 
-    def test_cleanup_removes_validator_sidecar_and_volume(self):
+    def test_cleanup_removes_and_verifies_validator_sidecar_and_volume(self):
         calls=[]
         def record(command,**kwargs):
-            calls.append(command); return subprocess.CompletedProcess(command,0)
+            calls.append(command)
+            return subprocess.CompletedProcess(command,1 if "inspect" in command else 0)
         with patch.object(M["subprocess"],"run",side_effect=record):
-            M["cleanup_resources"]("validator","postgres","socket")
+            M["cleanup_resources"]("validator","postgres","socket",time.monotonic()+10)
         self.assertEqual(calls,[["docker","rm","-f","validator"],["docker","rm","-f","postgres"],
-                                ["docker","volume","rm","-f","socket"]])
+                                ["docker","volume","rm","-f","socket"],
+                                ["docker","container","inspect","validator"],
+                                ["docker","container","inspect","postgres"],
+                                ["docker","volume","inspect","socket"]])
+
+    def test_cleanup_denies_when_resource_remains(self):
+        def remains(command,**kwargs):
+            return subprocess.CompletedProcess(command,0 if command[-1]=="validator" else 1)
+        with patch.object(M["subprocess"],"run",side_effect=remains):
+            with self.assertRaisesRegex(M["Denied"],"resource remains: validator"):
+                M["cleanup_resources"]("validator","postgres","socket",time.monotonic()+10)
 
     def test_execute_cleans_resources_when_sidecar_setup_fails(self):
         p=M["policy"](); cleanup=Mock()
@@ -112,11 +130,11 @@ class RustPreflightTest(unittest.TestCase):
             if command[:3]==["docker","run","-d"]:
                 raise subprocess.CalledProcessError(1,command)
             raise AssertionError(command)
-        replacements={"policy":lambda:p,"inspect":lambda image:None,"snapshot":fake_snapshot,
+        replacements={"policy":lambda:p,"inspect":lambda image,deadline:None,"snapshot":fake_snapshot,
                       "history_bundle":fake_history,"cleanup_resources":cleanup}
         with patch.dict(M["execute"].__globals__,replacements), patch.object(M["subprocess"],"run",side_effect=fake_run):
             with self.assertRaises(subprocess.CalledProcessError): M["execute"](M["ROOT"],"HEAD")
         cleanup.assert_called_once()
-        self.assertEqual(len(cleanup.call_args.args),3)
+        self.assertEqual(len(cleanup.call_args.args),4)
 
 if __name__=="__main__": unittest.main()

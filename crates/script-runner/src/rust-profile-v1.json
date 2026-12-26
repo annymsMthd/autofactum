@@ -51,6 +51,7 @@
   "output_limit_bytes": 4194304,
   "deadline_seconds": 900,
   "kill_grace_seconds": 20,
+  "cleanup_seconds": 60,
   "network": "none",
   "source": "read-only exact Git archive plus credential-free complete history bundle",
   "dependency_cache": "read-only Cargo registry without credentials",

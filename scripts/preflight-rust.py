@@ -63,8 +63,13 @@ def history_bundle(repo,commit,dest):
     require(verify.returncode==0,"source history bundle failed verification")
     require(dest.is_file() and dest.stat().st_size>0,"source history bundle missing")
     return digest(dest)
-def inspect(image):
-    r=subprocess.run(["docker","image","inspect",image,"--format","{{.Id}}"],text=True,capture_output=True)
+def operation_timeout(deadline, reserve=0, cap=30):
+    remaining=deadline-time.monotonic()-reserve
+    require(remaining>0,"Rust validation deadline exceeded")
+    return min(cap,remaining)
+def inspect(image,deadline):
+    r=subprocess.run(["docker","image","inspect",image,"--format","{{.Id}}"],text=True,capture_output=True,
+                     timeout=operation_timeout(deadline))
     require(r.returncode==0 and r.stdout.strip()==image, "pinned image unavailable")
 def stop_process(proc, container_name, grace_seconds):
     if container_name:
@@ -78,7 +83,7 @@ def stop_process(proc, container_name, grace_seconds):
         except subprocess.TimeoutExpired:
             stopped=None
         if stopped is None or stopped.returncode!=0:
-            subprocess.run(["docker","kill",container_name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            subprocess.run(["docker","kill",container_name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
     else:
         proc.terminate()
         try: proc.wait(timeout=grace_seconds)
@@ -122,28 +127,45 @@ def validate_metrics(metrics,memory_limit,pids_limit,label):
     require(metrics["memory_peak_bytes"]<=memory_limit,label+" memory limit exceeded")
     require(metrics["pids_peak"]<=pids_limit,label+" PID limit exceeded")
     require(metrics["oom_kill"]==0,label+" OOM kill detected")
-def container_metrics(name):
+def container_metrics(name,deadline,reserve):
     script="""printf 'AUTOFACUM_METRIC memory_peak_bytes=%s\\n' "$(cat /sys/fs/cgroup/memory.peak)"
 printf 'AUTOFACUM_METRIC pids_peak=%s\\n' "$(cat /sys/fs/cgroup/pids.peak)"
 awk '/^nr_throttled / {printf "AUTOFACUM_METRIC cpu_throttled=%s\\n", $2}' /sys/fs/cgroup/cpu.stat
 awk '/^oom_kill / {printf "AUTOFACUM_METRIC oom_kill=%s\\n", $2}' /sys/fs/cgroup/memory.events"""
-    result=subprocess.run(["docker","exec",name,"sh","-c",script],capture_output=True)
+    result=subprocess.run(["docker","exec",name,"sh","-c",script],capture_output=True,
+                          timeout=operation_timeout(deadline,reserve))
     require(result.returncode==0,"PostgreSQL resource metrics unavailable")
     return parse_metrics(result.stdout)
-def cleanup_resources(name,pg,volume):
-    subprocess.run(["docker","rm","-f",name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    subprocess.run(["docker","rm","-f",pg],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    subprocess.run(["docker","volume","rm","-f",volume],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+def cleanup_resources(name,pg,volume,deadline):
+    failures=[]
+    removals=(["docker","rm","-f",name],["docker","rm","-f",pg],["docker","volume","rm","-f",volume])
+    for command in removals:
+        try:
+            subprocess.run(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                           timeout=operation_timeout(deadline,cap=4))
+        except (subprocess.TimeoutExpired,Denied): failures.append("cleanup command timed out")
+    checks=(["docker","container","inspect",name],["docker","container","inspect",pg],
+            ["docker","volume","inspect",volume])
+    for command in checks:
+        try:
+            result=subprocess.run(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                  timeout=operation_timeout(deadline,cap=4))
+            if result.returncode==0: failures.append("resource remains: "+command[-1])
+        except subprocess.TimeoutExpired: failures.append("cleanup verification timed out")
+        except Denied: failures.append("cleanup deadline exceeded")
+    require(not failures,"; ".join(failures))
 def execute(repo,commit):
-    p=policy(); inspect(p["image_id"]); inspect(p["postgres_image_id"])
-    name="autofactum-rust-"+uuid4().hex[:12]; volume=name+"-socket"; pg=name+"-postgres"; started=time.monotonic()
+    p=policy(); started=time.monotonic(); deadline=started+p["deadline_seconds"]; reserve=p["cleanup_seconds"]
+    inspect(p["image_id"],deadline); inspect(p["postgres_image_id"],deadline)
+    name="autofactum-rust-"+uuid4().hex[:12]; volume=name+"-socket"; pg=name+"-postgres"
     with tempfile.TemporaryDirectory(prefix="autofactum-rust-") as tmp:
         source=Path(tmp)/"source"; source.mkdir(mode=0o700)
         commit_sha,tree_sha=snapshot(repo,commit,source)
         history=Path(tmp)/"history.bundle"; history_sha=history_bundle(repo,commit_sha,history)
         os.chmod(source,0o555); os.chmod(history,0o444)
-        subprocess.run(["docker","volume","create",volume],check=True,stdout=subprocess.DEVNULL)
         try:
+            subprocess.run(["docker","volume","create",volume],check=True,stdout=subprocess.DEVNULL,
+                           timeout=operation_timeout(deadline,reserve))
             subprocess.run(["docker","run","-d","--name",pg,"--network","none","--read-only",
               "--cap-drop","ALL","--cap-add","CHOWN","--cap-add","FOWNER","--cap-add","SETUID",
               "--cap-add","SETGID","--cap-add","DAC_OVERRIDE","--security-opt","no-new-privileges",
@@ -154,11 +176,12 @@ def execute(repo,commit):
               "--tmpfs","/tmp:rw,nosuid,nodev,size=67108864","-v",volume+":/run/postgresql",
               "-e","POSTGRES_DB=autofactum_test","-e","POSTGRES_USER=postgres","-e","POSTGRES_PASSWORD=postgres",
               p["postgres_image_id"],"postgres","-c","listen_addresses="],
-              check=True,stdout=subprocess.DEVNULL)
+              check=True,stdout=subprocess.DEVNULL,timeout=operation_timeout(deadline,reserve))
             ready=False
             for _ in range(80):
                 q=subprocess.run(["docker","exec",pg,"pg_isready","-h","/run/postgresql","-U","postgres","-d","autofactum_test"],
-                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                 timeout=operation_timeout(deadline,reserve,2))
                 if q.returncode==0: ready=True; break
                 time.sleep(.25)
             require(ready,"disposable PostgreSQL did not become ready")
@@ -170,12 +193,14 @@ def execute(repo,commit):
               "--tmpfs","/tmp:rw,exec,nosuid,nodev,size=67108864","-v",volume+":/postgres:ro"]
             for origin,target in mounts: cmd += ["--mount",f"type=bind,src={origin},dst={target},readonly"]
             cmd += ["--entrypoint","/bin/bash",p["image_id"],"/suite.sh"]
-            result=run_bounded(cmd,name,p["output_limit_bytes"],p["deadline_seconds"],p["kill_grace_seconds"])
+            result=run_bounded(cmd,name,p["output_limit_bytes"],
+                               operation_timeout(deadline,reserve,p["deadline_seconds"]),
+                               p["kill_grace_seconds"])
             output=result.stdout
             if result.returncode!=0:
                 sys.stderr.buffer.write(b"--- validator output (tail) ---\n"+output[-65536:])
                 raise Denied("Rust validation failed")
-            metrics=parse_metrics(output); postgres_metrics=container_metrics(pg)
+            metrics=parse_metrics(output); postgres_metrics=container_metrics(pg,deadline,reserve)
             validate_metrics(metrics,p["memory_bytes"],p["pids"],"Rust validator")
             validate_metrics(postgres_metrics,p["postgres_memory_bytes"],p["postgres_pids"],"PostgreSQL sidecar")
             return {"version":"rust-validation-v1","status":"passed","commit":commit_sha,"treeSha":tree_sha,
@@ -188,7 +213,7 @@ def execute(repo,commit):
               "cpuThrottled":metrics["cpu_throttled"]+postgres_metrics["cpu_throttled"],
               "oomKills":metrics["oom_kill"]+postgres_metrics["oom_kill"],"seconds":round(time.monotonic()-started,3)}
         finally:
-            cleanup_resources(name,pg,volume)
+            cleanup_resources(name,pg,volume,deadline)
 def main():
     ap=argparse.ArgumentParser(description=__doc__,allow_abbrev=False); sub=ap.add_subparsers(dest="command",required=True)
     sub.add_parser("profile",allow_abbrev=False); run=sub.add_parser("run",allow_abbrev=False)
