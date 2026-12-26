@@ -235,16 +235,13 @@ impl CandidateProvision {
             .metadata
             .annotations
             .contains_key(LITELLM_PRODUCER_ANNOTATION);
+        let docker_validation = file.docker_review.is_some() || isolated_docker_workflow(bundle);
         let validation = file.validation.unwrap_or_else(|| {
-            if file.docker_review.is_some() || isolated_docker_workflow(bundle) {
-                super::validation_scope::Capability::FrontendV1
-            } else {
-                super::validation_scope::Capability::LegacyV1
-            }
+            super::validation_scope::Capability::default_grant(bundle, docker_validation)
         });
         let validation_mismatch = !validation.preflight(
             bundle,
-            file.docker_review.is_some() || isolated_docker_workflow(bundle),
+            docker_validation,
             &file.profile,
             file.text_paths.iter().map(String::as_str),
         );

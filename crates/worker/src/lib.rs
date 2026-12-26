@@ -65,8 +65,17 @@ fn isolated_docker_workflow(bundle: &WorkflowBundle) -> bool {
         .contains_key(ISOLATED_DOCKER_ANNOTATION)
 }
 
+const HISTORICAL_ISSUE_TO_PR_COMMIT: &str = "4b004a631bc4fa85c568739a16912ce2e3b3463d";
+
+fn historical_issue_to_pr(bundle: &WorkflowBundle) -> bool {
+    bundle.source.repository == "annymsMthd/autofactum-workflows"
+        && bundle.source.path == "workflows/issue-to-pr.yaml"
+        && bundle.source.commit == HISTORICAL_ISSUE_TO_PR_COMMIT
+}
+
 pub fn candidate_workflow(bundle: &WorkflowBundle) -> bool {
-    isolated_docker_workflow(bundle)
+    historical_issue_to_pr(bundle)
+        || isolated_docker_workflow(bundle)
         || docker_review_workflow(bundle)
         || bundle
             .workflow
@@ -474,6 +483,34 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 .iter()
                 .all(|entry| entry.status == NodeExecutionStatus::Succeeded)
             {
+                // The historical graph creates a PR before its Discord gate.
+                // A passing candidate test is not permission to use that path
+                // (nor to reinterpret its dependency/approval policy).
+                if historical_issue_to_pr(bundle)
+                    && artifact_scheduler::candidate_pr_node(bundle, test).is_none()
+                    && let Some(pr) = bundle.workflow.spec.nodes.iter().find(|node| {
+                        node.machine == "github.pull-request"
+                            && executions.iter().any(|entry| {
+                                entry.node_id == node.id
+                                    && matches!(
+                                        entry.status,
+                                        NodeExecutionStatus::Pending | NodeExecutionStatus::Running
+                                    )
+                            })
+                            && node.needs.iter().all(|need| {
+                                executions.iter().any(|entry| {
+                                    &entry.node_id == need
+                                        && entry.status == NodeExecutionStatus::Succeeded
+                                })
+                            })
+                    })
+                {
+                    let error = HarnessError::HistoricalPublicationIncompatible;
+                    self.repository
+                        .fail_node(run.id, &pr.id, &error.safe_message())
+                        .await?;
+                    return Err(error);
+                }
                 return self
                     .advance_artifact_pr(&run, bundle, producer, test, &executions)
                     .await;
@@ -543,7 +580,15 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
         };
         let existing = by_id[node.id.as_str()];
         #[cfg(unix)]
-        let artifact_base = if let Some((producer, test)) = artifact_route {
+        let artifact_base = if let Some((producer, test)) = artifact_route
+            // These two pinned, ungated A2A nodes produce investigation and
+            // planning data only. Admission belongs to the implementation
+            // node, not its prerequisites.
+            && !(historical_issue_to_pr(bundle)
+                && node.machine == "openclaw.a2a"
+                && node.approval.is_none()
+                && matches!(node.id.as_str(), "investigate" | "plan"))
+        {
             // Never dispatch a marked Run's publication or approval through a legacy path.
             if node.approval.is_some() || node.machine == "github.pull-request" {
                 return Ok(false);
@@ -1049,6 +1094,11 @@ pub enum HarnessError {
     #[error("candidate validation capability does not cover the authorized scope")]
     ValidationCapabilityMismatch,
     #[cfg(unix)]
+    #[error(
+        "historical workflow PR is incompatible with exact publication; use a newly pinned workflow with manual pre-publication approval"
+    )]
+    HistoricalPublicationIncompatible,
+    #[cfg(unix)]
     #[error("candidate test authorization or durable lineage did not match")]
     ArtifactIntakeDenied,
     #[cfg(unix)]
@@ -1087,7 +1137,9 @@ impl HarnessError {
             #[cfg(unix)]
             Self::Candidate(error) => error.to_string(),
             #[cfg(unix)]
-            Self::ValidationCapabilityMismatch | Self::ArtifactIntakeDenied => self.to_string(),
+            Self::ValidationCapabilityMismatch
+            | Self::HistoricalPublicationIncompatible
+            | Self::ArtifactIntakeDenied => self.to_string(),
             #[cfg(unix)]
             Self::ReviewEvidence(error) => error.to_string(),
             #[cfg(unix)]

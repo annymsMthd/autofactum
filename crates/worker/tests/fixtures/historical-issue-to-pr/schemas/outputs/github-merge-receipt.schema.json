@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://autofactum.dev/schemas/outputs/github-merge-receipt-v1alpha1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "repository",
+    "pullRequestNumber",
+    "expectedHeadSha",
+    "mergeCommitSha"
+  ],
+  "properties": {
+    "repository": {
+      "type": "string"
+    },
+    "pullRequestNumber": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "expectedHeadSha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "mergeCommitSha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "providerRequestId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

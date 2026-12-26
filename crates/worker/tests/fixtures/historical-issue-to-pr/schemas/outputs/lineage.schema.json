@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://autofactum.dev/schemas/outputs/lineage-v1alpha1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["runId", "eventCount"],
+  "properties": {
+    "runId": {"type": "string", "format": "uuid"},
+    "eventCount": {"type": "integer", "minimum": 1}
+  }
+}
