@@ -16,6 +16,16 @@ pub(super) enum Capability {
 }
 
 impl Capability {
+    pub(super) fn default_grant(bundle: &WorkflowBundle, docker_review: bool) -> Self {
+        if historical_issue_to_pr(bundle) {
+            Self::DocsV1
+        } else if docker_review {
+            Self::FrontendV1
+        } else {
+            Self::LegacyV1
+        }
+    }
+
     fn workflow(bundle: &WorkflowBundle, docker_review: bool) -> Option<Self> {
         let declared = bundle
             .workflow
@@ -23,6 +33,12 @@ impl Capability {
             .annotations
             .get("autofactum.dev/candidate-validation")
             .map(String::as_str);
+        if historical_issue_to_pr(bundle) {
+            return match (docker_review, declared) {
+                (false, None | Some("docs-v1")) => Some(Self::DocsV1),
+                _ => None,
+            };
+        }
         if docker_review {
             return match declared {
                 None | Some("frontend-v1") => Some(Self::FrontendV1),
@@ -77,6 +93,7 @@ impl Capability {
         paths.peek().is_some()
             && paths.all(|path| {
                 valid_path(path)
+                    && (self != Self::DocsV1 || !path.starts_with("docs/."))
                     && matches!(
                         (self, category(path)),
                         (Self::LegacyV1, Category::Other)

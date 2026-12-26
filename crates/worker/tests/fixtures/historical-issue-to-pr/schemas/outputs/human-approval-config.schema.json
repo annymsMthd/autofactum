@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://autofactum.dev/schemas/outputs/human-approval-config-v1alpha1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "policyVersion",
+    "adapters",
+    "requiredApprovals",
+    "repository",
+    "pullRequestNumber",
+    "expectedHeadSha",
+    "actionSha256",
+    "discord"
+  ],
+  "properties": {
+    "contractVersion": {
+      "const": "autofactum.dev/v1alpha1"
+    },
+    "policyVersion": {
+      "const": "autofactum.discord-pr-approval/v1"
+    },
+    "adapters": {
+      "const": [
+        "discord"
+      ]
+    },
+    "requiredApprovals": {
+      "const": 1
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"
+    },
+    "pullRequestNumber": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "expectedHeadSha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "actionSha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "discord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "connection",
+        "guildId",
+        "channelId"
+      ],
+      "properties": {
+        "connection": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+        },
+        "guildId": {
+          "type": "string",
+          "pattern": "^[0-9]{1,20}$"
+        },
+        "channelId": {
+          "type": "string",
+          "pattern": "^[0-9]{1,20}$"
+        },
+        "threadId": {
+          "type": "string",
+          "pattern": "^[0-9]{1,20}$"
+        }
+      }
+    }
+  }
+}

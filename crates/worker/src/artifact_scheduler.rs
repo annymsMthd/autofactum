@@ -106,10 +106,7 @@ pub(super) fn route(
         return Err(HarnessError::ArtifactIntakeDenied);
     }
     let inferred = || {
-        if bundle.source.repository != "annymsMthd/autofactum-workflows"
-            || bundle.source.path != "workflows/issue-to-pr.yaml"
-            || bundle.source.commit != "4b004a631bc4fa85c568739a16912ce2e3b3463d"
-        {
+        if !historical_issue_to_pr(bundle) {
             return None;
         }
         let mut candidates = nodes.iter().filter(|test| {
@@ -540,6 +537,7 @@ async fn stage_candidate(
 
 #[cfg(test)]
 mod tests {
+    mod historical_workflow;
     mod isolated_docker;
     mod litellm_fixture;
     mod publication_fixture;
