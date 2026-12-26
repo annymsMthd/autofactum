@@ -174,13 +174,15 @@ def cleanup_resources(name,pg,volume,deadline):
             elif resource in checked.stdout.splitlines(): failures.append("resource remains: "+resource)
             elif removed is None: failures.append("cleanup command timed out without confirmed removal: "+resource)
     require(not failures,"; ".join(failures))
-def execute(repo,commit):
+def execute(repo,commit,extract=None,diagnostics=True):
+    if extract is None:
+        extract=snapshot
     p,profile_sha,suite_bytes,suite_sha=load_policy()
     started=time.monotonic(); deadline=started+p["deadline_seconds"]; reserve=p["cleanup_seconds"]
     name="autofactum-rust-"+uuid4().hex[:12]; volume=name+"-socket"; pg=name+"-postgres"
     with tempfile.TemporaryDirectory(prefix="autofactum-rust-") as tmp:
         source=Path(tmp)/"source"; source.mkdir(mode=0o700)
-        commit_sha,tree_sha=snapshot(repo,commit,source)
+        commit_sha,tree_sha=extract(repo,commit,source)
         validate_snapshot(source,p)
         history=Path(tmp)/"history.bundle"; history_sha=history_bundle(repo,commit_sha,history)
         suite=Path(tmp)/"suite.sh"; suite.write_bytes(suite_bytes)
@@ -189,7 +191,7 @@ def execute(repo,commit):
         try:
             subprocess.run(["docker","volume","create",volume],check=True,stdout=subprocess.DEVNULL,
                            timeout=operation_timeout(deadline,reserve))
-            subprocess.run(["docker","run","-d","--name",pg,"--network","none","--read-only",
+            subprocess.run(["docker","run","-d","--name",pg,"--network","none","--log-driver","none","--read-only",
               "--cap-drop","ALL","--cap-add","CHOWN","--cap-add","FOWNER","--cap-add","SETUID",
               "--cap-add","SETGID","--cap-add","DAC_OVERRIDE","--security-opt","no-new-privileges",
               "--cpus",str(p["postgres_cpu_quota"]),"--memory",str(p["postgres_memory_bytes"]),
@@ -202,14 +204,16 @@ def execute(repo,commit):
               check=True,stdout=subprocess.DEVNULL,timeout=operation_timeout(deadline,reserve))
             ready=False
             for _ in range(80):
-                q=subprocess.run(["docker","exec",pg,"pg_isready","-h","/run/postgresql","-U","postgres","-d","autofactum_test"],
+                q=subprocess.run(["docker","exec",pg,"sh","-c",
+                                  'test "$(cat /proc/1/comm)" = postgres && '
+                                  'exec pg_isready -h /run/postgresql -U postgres -d autofactum_test'],
                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                                  timeout=operation_timeout(deadline,reserve,2))
                 if q.returncode==0: ready=True; break
                 time.sleep(.25)
             require(ready,"disposable PostgreSQL did not become ready")
             mounts=[(source,"/source"),(history,"/history.bundle"),(TOOLCHAIN,"/toolchain"),(REGISTRY,"/registry"),(suite,"/suite.sh")]
-            cmd=["docker","run","--rm","--name",name,"--network","none","--read-only","--user",p["user"],
+            cmd=["docker","run","--rm","--name",name,"--network","none","--log-driver","none","--read-only","--user",p["user"],
               "--cap-drop","ALL","--security-opt","no-new-privileges","--cpus",str(p["cpu_quota"]),
               "--memory",str(p["memory_bytes"]),"--memory-swap",str(p["memory_bytes"]),"--pids-limit",str(p["pids"]),
               "--shm-size",str(p["shm_bytes"]),"--tmpfs",f"/work:rw,exec,nosuid,nodev,size={p['work_tmpfs_bytes']}",
@@ -221,7 +225,7 @@ def execute(repo,commit):
                                p["kill_grace_seconds"])
             output=result.stdout
             if result.returncode!=0:
-                sys.stderr.buffer.write(b"--- validator output (tail) ---\n"+output[-65536:])
+                if diagnostics: sys.stderr.buffer.write(b"--- validator output (tail) ---\n"+output[-65536:])
                 raise Denied("Rust validation failed")
             metrics=parse_metrics(output); postgres_metrics=container_metrics(pg,deadline,reserve)
             validate_metrics(metrics,p["memory_bytes"],p["pids"],"Rust validator")

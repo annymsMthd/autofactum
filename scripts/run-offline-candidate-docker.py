@@ -15,6 +15,7 @@ from uuid import UUID
 A = runpy.run_path(str(Path(__file__).with_name("preflight-candidate-docker.py")))
 Denied, require, canonical = A["Denied"], A["require"], A["canonical"]
 LIMIT = 8192
+MIXED = runpy.run_path(str(Path(__file__).with_name("preflight-mixed-candidate.py")))
 
 
 def unique(pairs):
@@ -65,9 +66,12 @@ def dispatch(args, execute=A["execute"]):
     root = args.slot
     private_slot(root)
     request = read(root, "request.json")
+    name = request["profile"]["name"]
+    mixed = name == "rust-sql-v1"
     require(isinstance(request, dict) and
             set(request) == {"version", "grantId", "blueprintSha256", "testNode",
-                             "candidate", "receiptSha256", "frontendTree", "profile"}
+                             "candidate", "receiptSha256", "profile"}
+                | ({"mixedCommit"} if mixed else {"frontendTree"})
             and type(request["version"]) is int and request["version"] == 1,
             "unsupported handoff request")
     grant = UUID(request["grantId"])
@@ -75,10 +79,14 @@ def dispatch(args, execute=A["execute"]):
             and re.fullmatch(r"[a-f0-9]{64}", request["blueprintSha256"])
             and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", request["testNode"])
             and re.fullmatch(r"[a-f0-9]{64}", request["receiptSha256"])
-            and re.fullmatch(r"[a-f0-9]{40}", request["frontendTree"]), "invalid handoff identity")
-    policy, script = A["P"]["policy"](), A["P"]["probe_script"](True)
-    name = request["profile"]["name"]
-    profile = A["profile"](name, policy, script)
+            and re.fullmatch(r"[a-f0-9]{40}", request["mixedCommit" if mixed else "frontendTree"]), "invalid handoff identity")
+    if mixed:
+        profile = MIXED["profile"]()
+    else:
+        require(args.node_distribution is not None and args.cache_seed is not None,
+                "frontend validator inputs missing")
+        policy, script = A["P"]["policy"](), A["P"]["probe_script"](True)
+        profile = A["profile"](name, policy, script)
     require(canonical(profile) == canonical(request["profile"]), "adapter profile pin mismatch")
     binding = canonical(request)
 
@@ -96,15 +104,19 @@ def dispatch(args, execute=A["execute"]):
     install(root, "claimed.json", request)
     args.profile, args.profile_sha256 = name, profile["policySha256"]
     args.receipt_sha256 = request["receiptSha256"]
-    expected = {key: request[key] for key in ("candidate", "receiptSha256", "frontendTree", "profile")}
+    expected = {key: request[key] for key in ("candidate", "receiptSha256", "frontendTree", "profile")
+                if key in request}
     def capture(png):
         authorize()
         install_bytes(root, screenshot, png, A["P"]["SCREENSHOT_LIMIT"])
 
     try:
         authorize()
-        evidence = execute(args, authorize, expected,
-                           **({"capture": capture} if name == "browser-evidence" else {}))
+        if mixed:
+            evidence = MIXED["execute"](args, request, authorize, require)
+        else:
+            evidence = execute(args, authorize, expected,
+                               **({"capture": capture} if name == "browser-evidence" else {}))
     except Exception:
         # Never copy adapter/candidate diagnostics into the handoff. Revocation or
         # lost durability leaves the claim unresolved and can never yield a pass.
@@ -117,8 +129,8 @@ def dispatch(args, execute=A["execute"]):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    for name in ("slot", "receipt", "node-distribution", "cache-seed"):
-        parser.add_argument("--" + name, type=Path, required=True)
+    for name in ("slot", "receipt", "node-distribution", "cache-seed", "trusted-checkout"):
+        parser.add_argument("--" + name, type=Path, required=name in ("slot", "receipt"))
     try:
         dispatch(parser.parse_args())
     except Exception:

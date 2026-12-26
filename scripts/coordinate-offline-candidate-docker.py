@@ -70,7 +70,8 @@ def reconcile(args):
                 env[key] = os.environ[key]
         return command(
             ("/usr/bin/python3", "-I", "-c", WITHOUT_UNIX_SOCKETS, str(args.worker),
-             "--describe-docker-review" if getattr(args, "describe", False) else
+             ("--describe-mixed-validation" if args.profile == "rust-sql-v1" else
+              "--describe-docker-review") if getattr(args, "describe", False) else
              "--reconcile-docker-review" if getattr(args, "docker_review", False) else
              "--reconcile-isolated-docker", "--status-v1",
              args.run, str(args.slot), args.grant, args.profile),
@@ -99,10 +100,12 @@ def coordinate(args, worker=reconcile, run=command):
     except FileExistsError:
         raise Denied("previous dispatch is unresolved; not redispatched") from None
     try:
+        mixed = args.profile == "rust-sql-v1"
+        inputs = ("--trusted-checkout", str(args.trusted_checkout)) if mixed else (
+            "--node-distribution", str(args.node_distribution), "--cache-seed", str(args.cache_seed))
         run(("/usr/bin/python3", "-I", str(ADAPTER), "--slot", str(args.slot),
-             "--receipt", str(receipt), "--node-distribution", str(args.node_distribution),
-             "--cache-seed", str(args.cache_seed)),
-            ADAPTER_TIMEOUT, 4096, ENV)
+             "--receipt", str(receipt), *inputs),
+            1980 if mixed else ADAPTER_TIMEOUT, 4096, ENV)
     except (Denied, OSError):
         # If the adapter published a matching failure, the worker records it.
         # Never accept success on this path, even if a result became durable.
@@ -116,27 +119,29 @@ def coordinate(args, worker=reconcile, run=command):
 
 
 def add_selection_arguments(parser):
-    for name in ("worker", "candidate-root", "slot", "node-distribution", "cache-seed"):
-        parser.add_argument("--" + name, type=Path, required=True)
+    for name in ("worker", "candidate-root", "slot", "node-distribution", "cache-seed", "trusted-checkout"):
+        parser.add_argument("--" + name, type=Path,
+                            required=name in ("worker", "candidate-root", "slot"))
     parser.add_argument("--run", required=True)
     parser.add_argument("--grant", required=True)
 
 
 def validate_paths(args):
-    for path in (args.worker, args.candidate_root, args.slot,
-                 args.node_distribution, args.cache_seed):
-        require(path.is_absolute(), "expected absolute trusted paths")
+    inputs = (args.trusted_checkout,) if args.profile == "rust-sql-v1" else (
+        args.node_distribution, args.cache_seed)
+    for path in (args.worker, args.candidate_root, args.slot, *inputs):
+        require(path is not None and path.is_absolute(), "expected absolute trusted paths")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add_selection_arguments(parser)
-    parser.add_argument("--profile", choices=("build", "browser", "browser-evidence"), required=True)
+    parser.add_argument("--profile", choices=("build", "browser", "browser-evidence", "rust-sql-v1"), required=True)
     parser.add_argument("--docker-review", action="store_true")
     parser.add_argument("--describe", action="store_true")
     args = parser.parse_args()
-    if args.describe and not args.docker_review:
-        parser.error("--describe requires --docker-review")
+    if args.describe and not args.docker_review and args.profile != "rust-sql-v1":
+        parser.error("--describe requires --docker-review or rust-sql-v1")
     if args.docker_review and args.profile != "browser-evidence":
         parser.error("--docker-review requires browser-evidence")
     try:

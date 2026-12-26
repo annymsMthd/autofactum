@@ -21,6 +21,7 @@ pub struct IsolatedDockerReconciliation {
     pub staging_key: String,
     pub(super) capture: Option<VerifiedCapture>,
     tested_candidate: Option<(VerifiedCandidate, CandidateTestReceipt)>,
+    proposed_grant: Option<OfflineDockerGrant>,
 }
 
 pub(super) struct VerifiedCapture {
@@ -223,6 +224,30 @@ pub async fn describe_docker_review_run(
     .map_err(denied)
 }
 
+/// Propose the exact mixed profile grant in an empty, operator-private slot.
+pub async fn describe_mixed_validation_run(
+    repository: PgRunRepository,
+    root: &Path,
+    run_id: RunId,
+    slot: &Path,
+    grant_id: Uuid,
+) -> Result<OfflineDockerGrant, HarnessError> {
+    let provision = CandidateProvision::open(root)?;
+    reconcile_with_provision_mode(
+        &repository,
+        &provision,
+        run_id,
+        slot,
+        grant_id,
+        OfflineDockerProfile::RustSql,
+        false,
+        true,
+    )
+    .await?
+    .proposed_grant
+    .ok_or(HarnessError::ArtifactIntakeDenied)
+}
+
 pub(super) async fn reconcile_with_provision(
     repository: &PgRunRepository,
     provision: &CandidateProvision,
@@ -231,6 +256,30 @@ pub(super) async fn reconcile_with_provision(
     grant_id: Uuid,
     profile: OfflineDockerProfile,
     verify_only: bool,
+) -> Result<IsolatedDockerReconciliation, HarnessError> {
+    reconcile_with_provision_mode(
+        repository,
+        provision,
+        run_id,
+        slot,
+        grant_id,
+        profile,
+        verify_only,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_with_provision_mode(
+    repository: &PgRunRepository,
+    provision: &CandidateProvision,
+    run_id: RunId,
+    slot: &Path,
+    grant_id: Uuid,
+    profile: OfflineDockerProfile,
+    verify_only: bool,
+    describe: bool,
 ) -> Result<IsolatedDockerReconciliation, HarnessError> {
     let run = repository.load_run(run_id).await?;
     let pinned = repository
@@ -271,7 +320,7 @@ pub(super) async fn reconcile_with_provision(
     repository
         .verify_candidate_test_intake(run_id, &producer.id, &binding)
         .await?;
-    reconcile_isolated_docker_test(
+    reconcile_isolated_docker_test_in_state(
         repository,
         &grant,
         provision.staging.clone(),
@@ -282,6 +331,8 @@ pub(super) async fn reconcile_with_provision(
             source_grant: Some(provision.source_grant_binding(run_id, binding)),
             verify_only,
         },
+        RunStatus::Running,
+        describe,
     )
     .await
 }
@@ -315,6 +366,7 @@ async fn reconcile_review(
             verify_only,
         },
         required_status,
+        false,
     )
     .await
 }
@@ -454,14 +506,22 @@ pub async fn inspect_docker_review(
     })))
 }
 
+#[cfg(test)]
 pub(super) async fn reconcile_isolated_docker_test(
     repository: &PgRunRepository,
     grant: &ArtifactTestGrant,
     staging: Arc<ArtifactStagingStore>,
     config: IsolatedDockerTest<'_>,
 ) -> Result<IsolatedDockerReconciliation, HarnessError> {
-    reconcile_isolated_docker_test_in_state(repository, grant, staging, config, RunStatus::Running)
-        .await
+    reconcile_isolated_docker_test_in_state(
+        repository,
+        grant,
+        staging,
+        config,
+        RunStatus::Running,
+        false,
+    )
+    .await
 }
 
 async fn reconcile_isolated_docker_test_in_state(
@@ -470,6 +530,7 @@ async fn reconcile_isolated_docker_test_in_state(
     staging: Arc<ArtifactStagingStore>,
     config: IsolatedDockerTest<'_>,
     required_status: RunStatus,
+    describe: bool,
 ) -> Result<IsolatedDockerReconciliation, HarnessError> {
     // Only recovery may read a completed test while the Run waits for review.
     if required_status == RunStatus::AwaitingApproval && !config.verify_only {
@@ -497,7 +558,15 @@ async fn reconcile_isolated_docker_test_in_state(
     // Only the separately authorized same-Run route can unlock a PR.
     let review = docker_review_workflow(&bundle);
     let capture = config.profile == OfflineDockerProfile::BrowserEvidence;
-    if review != grant.docker_review.is_some()
+    if (config.profile == OfflineDockerProfile::RustSql)
+        != (grant.validation == validation_scope::Capability::RustSqlV1)
+        || (config.profile == OfflineDockerProfile::RustSql
+            && (!isolated_docker_workflow(&bundle)
+                || review
+                || !grant.validation.profile_matches(&grant.profile)
+                || config.slot.starts_with(&grant.local_repository)
+                || grant.local_repository.starts_with(config.slot)))
+        || review != grant.docker_review.is_some()
         || (review && (!capture || config.source_grant.is_none()))
         || (!review && bundle.workflow.spec.nodes.len() != 2)
         || capture != grant.evidence.is_some()
@@ -513,7 +582,12 @@ async fn reconcile_isolated_docker_test_in_state(
     let recorded = repository
         .load_candidate_test_receipt(run_id, &test.id)
         .await?;
-    if recovering != recorded.is_some() || (config.verify_only && !recovering) {
+    if recovering != recorded.is_some()
+        || (config.verify_only && !recovering)
+        || (describe
+            && (tested.status != NodeExecutionStatus::Pending
+                || config.profile != OfflineDockerProfile::RustSql))
+    {
         return Err(HarnessError::ArtifactIntakeDenied);
     }
     let prepared = prepare_candidate(&text_grant, manifest, vec![]).await?;
@@ -533,6 +607,27 @@ async fn reconcile_isolated_docker_test_in_state(
         profile: config.profile,
     };
     let approved = OfflineDockerGrant::describe(&candidate, task).map_err(denied)?;
+    if describe {
+        if std::fs::read_dir(config.slot)
+            .map_err(|_| HarnessError::ArtifactIntakeDenied)?
+            .next()
+            .is_some()
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        config
+            .source_grant
+            .as_ref()
+            .ok_or(HarnessError::ArtifactIntakeDenied)?
+            .verify()?;
+        return Ok(IsolatedDockerReconciliation {
+            state: OfflineDockerState::AwaitingOperator,
+            staging_key: String::new(),
+            capture: None,
+            tested_candidate: None,
+            proposed_grant: Some(approved),
+        });
+    }
     slot.check_grant(&approved).map_err(denied)?;
     let intake = digest_json(&json!({
         "kind": if review { "docker-review-test-v1" } else { "isolated-docker-test-v1" },
@@ -601,6 +696,7 @@ async fn reconcile_isolated_docker_test_in_state(
         staging_key,
         capture: None,
         tested_candidate: None,
+        proposed_grant: None,
     };
     if config.verify_only && (outcome.state != OfflineDockerState::Passed || proof.is_none()) {
         return Err(HarnessError::ArtifactIntakeDenied);
@@ -650,6 +746,9 @@ async fn reconcile_isolated_docker_test_in_state(
     } else {
         repository.claim_candidate_test(run_id, &test.id).await?;
         slot.check_grant(&approved).map_err(denied)?;
+        if let Some(binding) = &config.source_grant {
+            binding.verify()?;
+        }
         repository
             .complete_candidate_test(run_id, &test.id, &output, &schema, &runtime, &receipt)
             .await?;
