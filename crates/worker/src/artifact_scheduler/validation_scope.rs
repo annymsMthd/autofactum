@@ -42,13 +42,17 @@ impl Capability {
         if docker_review {
             return match declared {
                 None | Some("frontend-v1") => Some(Self::FrontendV1),
+                Some("rust-sql-v1")
+                    if isolated_docker_workflow(bundle) && !docker_review_workflow(bundle) =>
+                {
+                    Some(Self::RustSqlV1)
+                }
                 _ => None,
             };
         }
         match declared {
             None | Some("legacy-v1") => Some(Self::LegacyV1),
             Some("docs-v1") => Some(Self::DocsV1),
-            Some("rust-sql-v1") => Some(Self::RustSqlV1),
             _ => None,
         }
     }
@@ -58,7 +62,7 @@ impl Capability {
             Self::LegacyV1 | Self::DocsV1 | Self::FrontendV1 => {
                 CandidateProfile::Lightweight.identity()
             }
-            Self::RustSqlV1 => CandidateProfile::Build.identity(),
+            Self::RustSqlV1 => CandidateProfile::RustSql.identity(),
         }
     }
 
@@ -71,7 +75,7 @@ impl Capability {
     ) -> bool {
         self.scope_matches(bundle, docker_review, paths)
             && self.profile_matches(profile)
-            && profile.is_admitted()
+            && (profile.is_admitted() || self == Self::RustSqlV1)
     }
 
     pub(super) fn scope_matches<'a>(
@@ -93,6 +97,11 @@ impl Capability {
         paths.peek().is_some()
             && paths.all(|path| {
                 valid_path(path)
+                    && (self != Self::RustSqlV1
+                        || !path.ends_with(".sql")
+                        || path
+                            .strip_prefix("crates/storage/migrations/")
+                            .is_some_and(|name| !name.contains('/')))
                     && (self != Self::DocsV1 || !path.starts_with("docs/."))
                     && matches!(
                         (self, category(path)),
@@ -203,6 +212,32 @@ mod tests {
                 "crates/storage/migrations/0023.sql"
             ],
         ));
+    }
+
+    #[test]
+    fn mixed_descriptor_is_operator_only_and_requires_the_exact_scope() {
+        let mut pinned = bundle(Some("rust-sql-v1"));
+        let profile = CandidateProfile::RustSql.identity();
+        let paths = [
+            "crates/api/src/lib.rs",
+            "crates/storage/migrations/0023.sql",
+        ];
+        assert!(!profile.is_admitted());
+        assert!(!CandidateProfile::Build.identity().is_admitted());
+        assert!(!Capability::RustSqlV1.preflight(&pinned, false, &profile, paths));
+        pinned
+            .workflow
+            .metadata
+            .annotations
+            .insert(ISOLATED_DOCKER_ANNOTATION.into(), "v1".into());
+        assert!(Capability::RustSqlV1.preflight(&pinned, true, &profile, paths));
+        assert!(!Capability::RustSqlV1.preflight(
+            &pinned,
+            true,
+            &CandidateProfile::Build.identity(),
+            paths
+        ));
+        assert!(!Capability::RustSqlV1.covers(["elsewhere/schema.sql"]));
     }
 
     #[test]

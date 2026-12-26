@@ -26,11 +26,12 @@ async fn main() -> anyhow::Result<()> {
         if mode == "--reconcile-isolated-docker"
             || mode == "--reconcile-docker-review"
             || mode == "--describe-docker-review"
+            || mode == "--describe-mixed-validation"
         {
             return reconcile_isolated_docker(
                 args.collect(),
-                mode != "--reconcile-isolated-docker",
-                mode == "--describe-docker-review",
+                mode == "--reconcile-docker-review" || mode == "--describe-docker-review",
+                mode == "--describe-docker-review" || mode == "--describe-mixed-validation",
             )
             .await;
         }
@@ -259,7 +260,7 @@ async fn reconcile_isolated_docker(
     };
     let [run, slot, grant, profile] = args else {
         anyhow::bail!(
-            "usage: autofactum-worker --reconcile-isolated-docker [--status-v1] RUN_UUID ABSOLUTE_SLOT GRANT_UUID build|browser|browser-evidence"
+            "usage: autofactum-worker --reconcile-isolated-docker [--status-v1] RUN_UUID ABSOLUTE_SLOT GRANT_UUID build|browser|browser-evidence|rust-sql-v1"
         );
     };
     let parse_id = |value: &std::ffi::OsStr| {
@@ -272,10 +273,13 @@ async fn reconcile_isolated_docker(
     let run_id = autofactum_domain::RunId::from_uuid(parse_id(run)?);
     let grant_id = parse_id(grant)?;
     let profile = match profile.to_str() {
+        Some("rust-sql-v1") => OfflineDockerProfile::RustSql,
         Some("build") => OfflineDockerProfile::Build,
         Some("browser") => OfflineDockerProfile::Browser,
         Some("browser-evidence") => OfflineDockerProfile::BrowserEvidence,
-        _ => anyhow::bail!("expected explicit build, browser or browser-evidence profile"),
+        _ => anyhow::bail!(
+            "expected explicit build, browser, browser-evidence or rust-sql-v1 profile"
+        ),
     };
     anyhow::ensure!(
         !review || profile == OfflineDockerProfile::BrowserEvidence,
@@ -316,6 +320,19 @@ async fn reconcile_isolated_docker(
         .await
         .context("offline worker Factory scope resolution failed")?;
     let repository = autofactum_storage::PgRunRepository::new_for_factory(pool, factory_id);
+    if describe && !review {
+        anyhow::ensure!(
+            profile == OfflineDockerProfile::RustSql,
+            "mixed validation profile required"
+        );
+        let proposed = autofactum_worker::describe_mixed_validation_run(
+            repository, &root, run_id, &slot, grant_id,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", error.safe_message()))?;
+        println!("{}", serde_json::to_string(&proposed)?);
+        return Ok(());
+    }
     if describe {
         let grant = autofactum_worker::describe_docker_review_run(
             repository,

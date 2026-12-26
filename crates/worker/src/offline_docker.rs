@@ -11,6 +11,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod mixed;
+
 const LIMIT: usize = 8192;
 const BACKEND: &str = "docker-only-preflight-v1";
 const COMMAND: &str = "41002893da97dcc9e3dafa7877908227e6eb06216d7bf1d80af9739a0f149bb0";
@@ -29,20 +31,27 @@ const LOCK: &str = "dd61ac7ff10851abd0cbdc4729b277c1f3eac78072a6c89cf3a3f443793c
 #[serde(rename_all = "lowercase")]
 pub enum OfflineDockerProfile {
     Build,
+    #[serde(rename = "rust-sql-v1")]
+    RustSql,
     Browser,
     #[serde(rename = "browser-evidence")]
     BrowserEvidence,
 }
 
 impl OfflineDockerProfile {
-    fn pin(self) -> &'static str {
+    fn pin(self) -> String {
+        if self == Self::RustSql {
+            return mixed::policy_sha256();
+        }
         match self {
             Self::Build => "2812e8af9e9706bc236fe906e9032685792dd31558fac4b24582cbc7147e6c6b",
             Self::Browser => "0dcd8956e03e4207c20e697459ec203eeeeec02b28a222ff678a67a1ac0ecfa5",
             Self::BrowserEvidence => {
                 "9b6e8548d78143f02a8fd06b454fe6a38e721eefec6950bfee0dd3f8b4f42859"
             }
+            Self::RustSql => unreachable!(),
         }
+        .into()
     }
 }
 
@@ -56,7 +65,10 @@ pub struct OfflineDockerGrant {
     profile: Profile,
     candidate: CandidateReceipt,
     receipt_sha256: String,
-    frontend_tree: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frontend_tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mixed_commit: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -93,6 +105,10 @@ impl OfflineDockerGrant {
         {
             return Err(DockerHandoffDenied);
         }
+        let receipt_sha256 = candidate
+            .docker_preflight_receipt_sha256()
+            .map_err(denied)?;
+        let mixed = task.profile == OfflineDockerProfile::RustSql;
         Ok(Self {
             version: 1,
             grant_id: task.grant_id,
@@ -101,13 +117,24 @@ impl OfflineDockerGrant {
             profile: Profile {
                 name: task.profile,
                 version: 1,
-                policy_sha256: task.profile.pin().into(),
+                policy_sha256: task.profile.pin(),
             },
             candidate: candidate.receipt().clone(),
-            receipt_sha256: candidate
-                .docker_preflight_receipt_sha256()
-                .map_err(denied)?,
-            frontend_tree: candidate.offline_frontend_tree().map_err(denied)?,
+            mixed_commit: if mixed {
+                Some(
+                    candidate
+                        .offline_mixed_commit(task.grant_id, &receipt_sha256)
+                        .map_err(denied)?,
+                )
+            } else {
+                None
+            },
+            receipt_sha256,
+            frontend_tree: if mixed {
+                None
+            } else {
+                Some(candidate.offline_frontend_tree().map_err(denied)?)
+            },
         })
     }
 }
@@ -200,7 +227,7 @@ impl Evidence {
             && self.backend == BACKEND
             && self.candidate == grant.candidate
             && self.receipt_sha256 == grant.receipt_sha256
-            && self.frontend_tree == grant.frontend_tree
+            && Some(&self.frontend_tree) == grant.frontend_tree.as_ref()
             && self.profile == grant.profile
             && b.image == BUILD_IMAGE
             && b.probe_sha256 == BUILD_PROBE
@@ -262,11 +289,33 @@ fn hex(s: &str, width: usize) -> bool {
 enum ResultFile {
     Passed {
         request: OfflineDockerGrant,
-        evidence: Box<Evidence>,
+        evidence: Box<PassedEvidence>,
     },
     Failed {
         request: OfflineDockerGrant,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PassedEvidence {
+    Mixed(mixed::Evidence),
+    Frontend(Evidence),
+}
+
+impl PassedEvidence {
+    fn verify(
+        self,
+        expected: &OfflineDockerGrant,
+    ) -> Result<Option<Screenshot>, DockerHandoffDenied> {
+        match self {
+            Self::Mixed(evidence) if evidence.matches(expected) => Ok(None),
+            Self::Frontend(evidence) if evidence.matches(expected) => {
+                Ok(evidence.browser.and_then(|browser| browser.screenshot))
+            }
+            _ => Err(DockerHandoffDenied),
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -407,10 +456,8 @@ impl OfflineDockerScheduler {
             ResultFile::Failed { request } if request == expected && durable.is_none() => {
                 Ok((OfflineDockerState::Failed, None))
             }
-            ResultFile::Passed { request, evidence }
-                if request == expected && evidence.matches(&expected) =>
-            {
-                let screenshot = evidence.browser.and_then(|browser| browser.screenshot);
+            ResultFile::Passed { request, evidence } if request == expected => {
+                let screenshot = evidence.verify(&expected)?;
                 if let Some(scan) = scan {
                     let png = self
                         .read_bounded(SCREENSHOT_NAME, SCREENSHOT_LIMIT)?
