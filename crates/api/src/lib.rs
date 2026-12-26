@@ -40,7 +40,6 @@ use autofactum_storage::{
     AutomationSettingsRecord, DiscordApprovalScopeRecord, NewBlueprintVersion, NewRun,
     PgRunRepository, StoreError,
 };
-use autofactum_worker::stored_credential_roles_are_ready;
 use autofactum_workflow_schema::Blueprint;
 use axum::{
     Json, Router,
@@ -393,10 +392,46 @@ async fn api_not_found() -> impl IntoResponse {
     )
 }
 
+struct AutomationCredentialCoverage {
+    source_covers: bool,
+    target_covers: bool,
+    separated: bool,
+}
+
+fn ready_status(ready: bool) -> &'static str {
+    if ready { "ready" } else { "not_ready" }
+}
+
+impl AutomationCredentialCoverage {
+    fn status(
+        &self,
+        settings: &AutomationSettingsRecord,
+        source_healthy: bool,
+        target_healthy: bool,
+    ) -> (&'static str, Value) {
+        let source_ready = self.source_covers && source_healthy;
+        let target_ready = self.target_covers && target_healthy;
+        (
+            ready_status(source_ready && target_ready && self.separated),
+            json!({
+                "workflow_source": {
+                    "status": ready_status(source_ready),
+                    "repository": settings.workflow_repository,
+                },
+                "target_publication": {
+                    "status": ready_status(target_ready),
+                    "repository": settings.target_repository,
+                },
+                "separated": self.separated,
+            }),
+        )
+    }
+}
+
 async fn automation_credential_coverage(
     repository: &PgRunRepository,
     settings: &AutomationSettingsRecord,
-) -> Result<(bool, Value), StoreError> {
+) -> Result<AutomationCredentialCoverage, StoreError> {
     let source = repository
         .load_github_workflow_source_app_connection()
         .await?;
@@ -419,26 +454,11 @@ async fn automation_credential_coverage(
         .is_some_and(|(source, target)| {
             source.app_id != target.app_id && source.pem_sha256 != target.pem_sha256
         });
-    let ready = source
-        .as_ref()
-        .zip(target.as_ref())
-        .is_some_and(|(source, target)| {
-            stored_credential_roles_are_ready(source, target, settings)
-        });
-    Ok((
-        ready,
-        json!({
-            "workflow_source": {
-                "status": if source_covers { "ready" } else { "not_ready" },
-                "repository": settings.workflow_repository,
-            },
-            "target_publication": {
-                "status": if target_covers { "ready" } else { "not_ready" },
-                "repository": settings.target_repository,
-            },
-            "separated": separated,
-        }),
-    ))
+    Ok(AutomationCredentialCoverage {
+        source_covers,
+        target_covers,
+        separated,
+    })
 }
 
 async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> {
@@ -476,15 +496,9 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
         && github_merge.status != "invalid";
     let (automation_status, credential_roles) = match automation.as_ref() {
         None => ("not_configured", json!({})),
-        Some(settings) => {
-            let (roles_ready, coverage) =
-                automation_credential_coverage(&state.repository, settings).await?;
-            if github_ready && workflow_source_ready && roles_ready {
-                ("ready", coverage)
-            } else {
-                ("not_ready", coverage)
-            }
-        }
+        Some(settings) => automation_credential_coverage(&state.repository, settings)
+            .await?
+            .status(settings, workflow_source_ready, github_ready),
     };
     // This endpoint is the container/service readiness probe. Credential-role
     // readiness remains visible below and is enforced by the worker before any
@@ -519,43 +533,23 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
 async fn automation_settings(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
     let value = match state.repository.load_automation_settings().await? {
         Some(settings) => {
-            let (roles_ready, mut coverage) =
-                automation_credential_coverage(&state.repository, &settings).await?;
-            let source_healthy = roles_ready
+            let coverage = automation_credential_coverage(&state.repository, &settings).await?;
+            let source_healthy = coverage.source_covers
                 && state
                     .github_workflow_source_credentials
                     .health()
                     .await
                     .is_ok();
-            let target_healthy = roles_ready && state.github_credentials.health().await.is_ok();
-            if let Some(source) = coverage
-                .get_mut("workflow_source")
-                .and_then(Value::as_object_mut)
-            {
-                source.insert(
-                    "status".into(),
-                    Value::String(if source_healthy { "ready" } else { "not_ready" }.into()),
-                );
-            }
-            if let Some(target) = coverage
-                .get_mut("target_publication")
-                .and_then(Value::as_object_mut)
-            {
-                target.insert(
-                    "status".into(),
-                    Value::String(if target_healthy { "ready" } else { "not_ready" }.into()),
-                );
-            }
-            let ready = roles_ready && source_healthy && target_healthy;
+            let target_healthy =
+                coverage.target_covers && state.github_credentials.health().await.is_ok();
+            let (status, credential_roles) =
+                coverage.status(&settings, source_healthy, target_healthy);
             let mut value = serde_json::to_value(settings)?;
             let object = value
                 .as_object_mut()
                 .expect("automation settings serialize as an object");
-            object.insert(
-                "status".into(),
-                Value::String(if ready { "ready" } else { "not_ready" }.into()),
-            );
-            object.insert("credential_roles".into(), coverage);
+            object.insert("status".into(), json!(status));
+            object.insert("credential_roles".into(), credential_roles);
             value
         }
         None => json!({"status": "not_configured"}),
@@ -1463,10 +1457,11 @@ mod tests {
             .await
             .unwrap();
 
-        let (ready, coverage) = automation_credential_coverage(&repository, &settings)
+        let (status, coverage) = automation_credential_coverage(&repository, &settings)
             .await
-            .unwrap();
-        assert!(!ready);
+            .unwrap()
+            .status(&settings, true, true);
+        assert_eq!(status, "not_ready");
         assert_eq!(coverage["workflow_source"]["status"], "not_ready");
         assert_eq!(coverage["target_publication"]["status"], "ready");
         assert_eq!(coverage["separated"], true);
@@ -1476,10 +1471,11 @@ mod tests {
             .save_github_workflow_source_app_connection(&source)
             .await
             .unwrap();
-        let (ready, coverage) = automation_credential_coverage(&repository, &settings)
+        let (status, coverage) = automation_credential_coverage(&repository, &settings)
             .await
-            .unwrap();
-        assert!(ready);
+            .unwrap()
+            .status(&settings, true, true);
+        assert_eq!(status, "ready");
         assert_eq!(coverage["workflow_source"]["status"], "ready");
 
         let app = router(ApiState::new(pool));
@@ -1578,6 +1574,230 @@ mod tests {
             response["credential_roles"]["target_publication"]["status"],
             "not_ready"
         );
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
+    async fn automation_endpoints_report_each_credential_role_independently(pool: PgPool) {
+        use super::{
+            GithubSetupService, GithubWorkflowSourceSetupService, StoredGithubCredentialProvider,
+            StoredGithubWorkflowSourceCredentialProvider,
+        };
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use rsa::{
+            RsaPrivateKey,
+            pkcs8::{EncodePrivateKey, LineEnding},
+        };
+        use sha2::{Digest, Sha256};
+
+        let repository = PgRunRepository::new(pool.clone());
+        let settings = AutomationSettingsRecord {
+            target_repository: "example/target".into(),
+            workflow_repository: "example/workflows".into(),
+            workflow_path: "workflow.yaml".into(),
+            workflow_ref: "main".into(),
+            approval_scope: None,
+        };
+        repository
+            .save_automation_settings(&settings)
+            .await
+            .unwrap();
+
+        // Ephemeral fixture keys; every credential request goes to loopback.
+        let directory = tempfile::tempdir().unwrap();
+        let target_path = directory.path().join("target.pem");
+        let source_path = directory.path().join("source.pem");
+        let fixture_key = || {
+            RsaPrivateKey::new(&mut rand::thread_rng(), 2048)
+                .unwrap()
+                .to_pkcs8_pem(LineEnding::LF)
+                .unwrap()
+        };
+        let target_key = fixture_key();
+        let source_key = fixture_key();
+        let target_digest: [u8; 32] = Sha256::digest(target_key.as_bytes()).into();
+        let source_digest: [u8; 32] = Sha256::digest(source_key.as_bytes()).into();
+        std::fs::write(&target_path, target_key.as_bytes()).unwrap();
+        for (key, digest) in [(&source_key, source_digest), (&target_key, target_digest)] {
+            std::fs::write(
+                directory
+                    .path()
+                    .join(format!("source.pem.{}", super::hex_digest(&digest))),
+                key.as_bytes(),
+            )
+            .unwrap();
+        }
+
+        repository
+            .save_github_app_connection(10, "target", &target_digest)
+            .await
+            .unwrap();
+        repository.set_github_installation(11).await.unwrap();
+
+        for (
+            case,
+            source_covers,
+            target_covers,
+            source_healthy,
+            target_healthy,
+            app_collision,
+            key_collision,
+        ) in [
+            ("healthy", true, true, true, true, false, false),
+            ("source uncovered", false, true, true, true, false, false),
+            ("target uncovered", true, false, true, true, false, false),
+            ("source unhealthy", true, true, false, true, false, false),
+            ("target unhealthy", true, true, true, false, false, false),
+            ("shared App", true, true, true, true, true, false),
+            ("shared key digest", true, true, true, true, false, true),
+        ] {
+            let source_app_id = if app_collision { 10 } else { 20 };
+            let source = GithubWorkflowSourceAppConnectionRecord {
+                app_id: source_app_id,
+                app_slug: "source".into(),
+                installation_id: Some(21),
+                repositories: vec![if source_covers {
+                    settings.workflow_repository.clone()
+                } else {
+                    "example/other".into()
+                }],
+                pem_sha256: if key_collision {
+                    target_digest
+                } else {
+                    source_digest
+                },
+            };
+            let target_repositories = [if target_covers {
+                settings.target_repository.clone()
+            } else {
+                "example/other".into()
+            }];
+            repository
+                .set_github_repositories(&target_repositories)
+                .await
+                .unwrap();
+            if app_collision {
+                // Simulate inconsistent restored data in this test database only.
+                sqlx::query("ALTER TABLE github_workflow_source_app_connections DISABLE TRIGGER github_workflow_source_role_separation")
+                    .execute(&pool).await.unwrap();
+            }
+            repository
+                .save_github_workflow_source_app_connection(&source)
+                .await
+                .unwrap();
+
+            let read_permissions = || json!({"contents":"read","metadata":"read"});
+            let token_response = |healthy, permissions| {
+                if healthy {
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "token": "loopback-fixture-token",
+                            "expires_at": "2099-01-01T00:00:00Z",
+                            "permissions": permissions,
+                        })),
+                    )
+                } else {
+                    (StatusCode::FORBIDDEN, Json(json!({})))
+                }
+            };
+            let fixture = Router::new()
+                .route("/app/installations/21", get(move || async move {
+                    Json(json!({"id":21,"app_id":source_app_id,"permissions":read_permissions()}))
+                }))
+                .route("/app/installations/21/access_tokens", post(move || async move {
+                    token_response(source_healthy, read_permissions())
+                }))
+                .route("/app/installations/11/access_tokens", post(move || async move {
+                    token_response(target_healthy, json!({
+                        "contents":"write","issues":"write","metadata":"read","pull_requests":"write"
+                    }))
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+            let app = router(
+                ApiState::new(pool.clone())
+                    .with_github_services(
+                        GithubSetupService::new(repository.clone(), target_path.clone()).unwrap(),
+                        StoredGithubCredentialProvider::new(
+                            repository.clone(),
+                            target_path.clone(),
+                        )
+                        .with_api_base_url(base_url.clone()),
+                    )
+                    .with_github_workflow_source_services(
+                        GithubWorkflowSourceSetupService::new(
+                            repository.clone(),
+                            source_path.clone(),
+                        )
+                        .unwrap(),
+                        StoredGithubWorkflowSourceCredentialProvider::new(
+                            repository.clone(),
+                            source_path.clone(),
+                        )
+                        .with_api_base_url(base_url),
+                    ),
+            );
+
+            for endpoint in ["/ready", "/v1/automation/settings"] {
+                let response = app
+                    .clone()
+                    .oneshot(Request::get(endpoint).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{case}: {endpoint}");
+                let body = response_json(response).await;
+                let automation = if endpoint == "/ready" {
+                    assert_eq!(body["process_status"], "ready", "{case}");
+                    assert_eq!(
+                        body["github_workflow_source"]["status"],
+                        if source_healthy { "ready" } else { "invalid" },
+                        "{case}"
+                    );
+                    assert_eq!(
+                        body["github"]["status"],
+                        if target_healthy { "ready" } else { "invalid" },
+                        "{case}"
+                    );
+                    &body["automation"]
+                } else {
+                    &body
+                };
+                let role_status = |ready| if ready { "ready" } else { "not_ready" };
+                assert_eq!(
+                    automation["status"],
+                    if case == "healthy" {
+                        "ready"
+                    } else {
+                        "not_ready"
+                    },
+                    "{case}: {endpoint}"
+                );
+                assert_eq!(
+                    automation["credential_roles"],
+                    json!({
+                        "workflow_source": {
+                            "status": role_status(source_covers && source_healthy),
+                            "repository": settings.workflow_repository,
+                        },
+                        "target_publication": {
+                            "status": role_status(target_covers && target_healthy),
+                            "repository": settings.target_repository,
+                        },
+                        "separated": !app_collision && !key_collision,
+                    }),
+                    "{case}: {endpoint}"
+                );
+                assert!(
+                    !body.to_string().contains("loopback-fixture-token"),
+                    "{case}: {endpoint}"
+                );
+            }
+            server.abort();
+        }
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]
