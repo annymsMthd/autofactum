@@ -554,11 +554,19 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
             if !docker_review_workflow(bundle) && self.runner.candidate.is_none() {
                 return Ok(false);
             }
-            let Some((grant, binding)) = provision
+            let (grant, binding) = match provision
                 .grant(&self.repository, &run, bundle, node.id == producer.id)
-                .await?
-            else {
-                return Ok(false);
+                .await
+            {
+                Ok(Some(grant)) => grant,
+                Ok(None) => return Ok(false),
+                Err(error @ HarnessError::ValidationCapabilityMismatch) => {
+                    self.repository
+                        .fail_node(run.id, &node.id, &error.safe_message())
+                        .await?;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
             };
             if node.id == test.id {
                 self.repository
@@ -1038,6 +1046,9 @@ pub enum HarnessError {
     #[error(transparent)]
     Candidate(#[from] artifact_staging::HandoffError),
     #[cfg(unix)]
+    #[error("candidate validation capability does not cover the authorized scope")]
+    ValidationCapabilityMismatch,
+    #[cfg(unix)]
     #[error("candidate test authorization or durable lineage did not match")]
     ArtifactIntakeDenied,
     #[cfg(unix)]
@@ -1076,7 +1087,7 @@ impl HarnessError {
             #[cfg(unix)]
             Self::Candidate(error) => error.to_string(),
             #[cfg(unix)]
-            Self::ArtifactIntakeDenied => self.to_string(),
+            Self::ValidationCapabilityMismatch | Self::ArtifactIntakeDenied => self.to_string(),
             #[cfg(unix)]
             Self::ReviewEvidence(error) => error.to_string(),
             #[cfg(unix)]

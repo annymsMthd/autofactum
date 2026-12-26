@@ -31,7 +31,7 @@ async fn exercise(pool: PgPool, case: Case) {
     let annotations = &mut definition["workflow"]["metadata"]["annotations"];
     annotations[DOCKER_REVIEW_ANNOTATION] = json!("v1");
     annotations[LITELLM_PRODUCER_ANNOTATION] = json!("v1");
-    annotations["autofactum.dev/candidate-validation"] = json!("legacy-v1");
+    annotations["autofactum.dev/candidate-validation"] = json!("frontend-v1");
     definition["workflow"]["spec"]["nodes"][2]["approval"] = json!({"policy":"manual"});
     if matches!(case, Case::InvalidSchema) {
         definition["workflow"]["spec"]["nodes"][0]["output"]["schema"]["inline"] =
@@ -41,6 +41,18 @@ async fn exercise(pool: PgPool, case: Case) {
     fixture.bundle.validate().unwrap();
     fixture.grant.blueprint_sha256 =
         digest_json(&serde_json::to_value(&fixture.bundle).unwrap()).unwrap();
+    fs::create_dir_all(fixture.grant.local_repository.join("frontend")).unwrap();
+    fs::write(
+        fixture.grant.local_repository.join("frontend/fixture.txt"),
+        "original\n",
+    )
+    .unwrap();
+    git(&fixture.grant.local_repository, &["add", "."]);
+    git(
+        &fixture.grant.local_repository,
+        &["commit", "-m", "pinned frontend fixture"],
+    );
+    fixture.grant.inspected_base = git(&fixture.grant.local_repository, &["rev-parse", "HEAD"]);
     fixture.init_pending().await;
     let db = &fixture.database;
     db.save_automation_settings(&AutomationSettingsRecord {
@@ -76,7 +88,7 @@ async fn exercise(pool: PgPool, case: Case) {
     }
     // The worktree is deliberately different from the pinned Git object.
     fs::write(
-        fixture.grant.local_repository.join("hello.txt"),
+        fixture.grant.local_repository.join("frontend/fixture.txt"),
         "uncommitted override\n",
     )
     .unwrap();
@@ -95,8 +107,8 @@ async fn exercise(pool: PgPool, case: Case) {
         "runId": id, "runInputSha256": hex(run.input_sha256),
         "blueprintSha256": hex(fixture.grant.blueprint_sha256), "repository": REPOSITORY,
         "inspectedBase": fixture.grant.inspected_base, "localRepository": fixture.grant.local_repository,
-        "textPaths": ["hello.txt"], "secretPatterns": ["FIXTURE_SECRET"],
-        "validation": "legacy-v1",
+        "textPaths": ["frontend/fixture.txt"], "secretPatterns": ["FIXTURE_SECRET"],
+        "validation": "frontend-v1",
         "reviewArtifactNames": ["review.png"],
         "dockerReview": {"slot": slot.path(), "grantId":Uuid::now_v7()}
     });
@@ -111,7 +123,7 @@ async fn exercise(pool: PgPool, case: Case) {
     let mut output = json!({
         "apiVersion": "autofactum.dev/implementation-artifact/v1alpha1",
         "repository": REPOSITORY, "baseSha": base,
-        "changes": [{"kind":"patch","path":"hello.txt","originalSha256":digest,
+        "changes": [{"kind":"patch","path":"frontend/fixture.txt","originalSha256":digest,
             "edits":[{"start":0,"end":8,"expected":"original","replacement":"tested"}]}]
     });
     match case {
@@ -136,7 +148,7 @@ async fn exercise(pool: PgPool, case: Case) {
             assert_eq!(request["stream"], false);
             let context: Value = serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
             assert_eq!(context["baseSha"], base);
-            assert_eq!(context["source"], json!({"path":"hello.txt","originalSha256":digest,"text":"original\n"}));
+            assert_eq!(context["source"], json!({"path":"frontend/fixture.txt","originalSha256":digest,"text":"original\n"}));
             assert_eq!(context["issue"], json!({"title":"","body":""}));
             for unwanted in ["mock-litellm-token", "mock-a2a-token", "textPaths", "testReceipt", "uncommitted override"] {
                 assert!(!request.to_string().contains(unwanted));

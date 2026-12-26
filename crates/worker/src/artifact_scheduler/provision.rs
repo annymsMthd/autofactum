@@ -242,15 +242,20 @@ impl CandidateProvision {
                 super::validation_scope::Capability::LegacyV1
             }
         });
+        if !validation.scope_matches(
+            bundle,
+            file.docker_review.is_some(),
+            file.text_paths.iter().map(String::as_str),
+        ) || (validation == super::validation_scope::Capability::RustSqlV1
+            && (!validation.profile_matches(&file.profile) || !file.profile.is_admitted()))
+        {
+            return Err(HarnessError::ValidationCapabilityMismatch);
+        }
         if file.allow_litellm != marked
+            || !file.profile.is_admitted()
+            || !validation.profile_matches(&file.profile)
             || (marked && file.text_paths.len() != 1)
             || docker_review_workflow(bundle) != file.docker_review.is_some()
-            || !validation.preflight(
-                bundle,
-                file.docker_review.is_some(),
-                &file.profile,
-                file.text_paths.iter().map(String::as_str),
-            )
             || file.docker_review.as_ref().is_some_and(|docker| {
                 docker.grant_id.is_nil()
                     || !docker.slot.is_absolute()

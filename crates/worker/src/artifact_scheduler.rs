@@ -1085,6 +1085,120 @@ spec:
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]
+    async fn validation_capability_mismatch_is_recorded_before_producer_dispatch(pool: PgPool) {
+        let mut fixture = Fixture::new(pool.clone()).await;
+        fixture.bundle.workflow.metadata.annotations.insert(
+            "autofactum.dev/candidate-validation".into(),
+            "docs-v1".into(),
+        );
+        fixture.grant.blueprint_sha256 =
+            digest_json(&serde_json::to_value(&fixture.bundle).unwrap()).unwrap();
+        fixture.init_pending().await;
+        let db = &fixture.database;
+        db.save_automation_settings(&AutomationSettingsRecord {
+            target_repository: REPOSITORY.into(),
+            workflow_repository: fixture.bundle.source.repository.clone(),
+            workflow_path: fixture.bundle.source.path.clone(),
+            workflow_ref: "main".into(),
+            approval_scope: None,
+        })
+        .await
+        .unwrap();
+        db.save_github_app_connection(1, "fixture", &[0; 32])
+            .await
+            .unwrap();
+        db.set_github_installation(1).await.unwrap();
+        db.set_github_repositories(&[REPOSITORY.into()])
+            .await
+            .unwrap();
+
+        let producer_calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/a2a/v1",
+            post({
+                let producer_calls = producer_calls.clone();
+                move || {
+                    let producer_calls = producer_calls.clone();
+                    async move {
+                        producer_calls.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"unreachable": true}))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/a2a/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = "scope-mismatch-token";
+        db.save_model_provider_connection(
+            "openclaw-a2a",
+            &endpoint,
+            "fixture",
+            &Sha256::digest(token).into(),
+        )
+        .await
+        .unwrap();
+
+        let root = fixture.root.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["grants", "scratch"] {
+            fs::DirBuilder::new().create(root.join(name)).unwrap();
+            fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let id = fixture.grant.run_id;
+        let run = db.load_run(id).await.unwrap();
+        let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let grant = json!({
+            "runId": id,
+            "profile": CandidateProfile::Lightweight.identity(),
+            "runInputSha256": hex(run.input_sha256),
+            "blueprintSha256": hex(fixture.grant.blueprint_sha256),
+            "repository": REPOSITORY,
+            "inspectedBase": fixture.grant.inspected_base,
+            "localRepository": fixture.grant.local_repository,
+            "textPaths": [
+                "docs/change.md",
+                "crates/api/src/lib.rs",
+                "crates/storage/migrations/0022.sql"
+            ],
+            "secretPatterns": ["FIXTURE_SECRET"],
+            "validation": "docs-v1"
+        });
+        let grant_path = root.join("grants").join(format!("{}.json", id.into_uuid()));
+        fs::write(&grant_path, serde_json::to_vec(&grant).unwrap()).unwrap();
+        fs::set_permissions(&grant_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let harness = fixture.harness().with_candidate_provision(root).unwrap();
+        assert!(matches!(
+            harness.advance_run(run, &fixture.bundle).await,
+            Err(HarnessError::ValidationCapabilityMismatch)
+        ));
+        assert_eq!(producer_calls.load(Ordering::SeqCst), 0);
+        let implement = db
+            .load_node_executions(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|node| node.node_id == "implement")
+            .unwrap();
+        assert_eq!(implement.status, NodeExecutionStatus::Failed);
+        assert_eq!(implement.attempt, 0);
+        let error: String = sqlx::query_scalar(
+            "SELECT payload->>'error' FROM run_events
+             WHERE run_id = $1 AND kind = 'node.failed'
+               AND payload->>'node_id' = 'implement'",
+        )
+        .bind(id.into_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            error,
+            "candidate validation capability does not cover the authorized scope"
+        );
+    }
+
+    #[sqlx::test(migrations = "../storage/migrations")]
     async fn artifact_scheduler_restart_reuses_exact_receipt_without_legacy_fallback(pool: PgPool) {
         let mut fixture = Fixture::new(pool.clone()).await;
         fixture.init(fixture.structured()).await;

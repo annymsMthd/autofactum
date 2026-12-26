@@ -26,7 +26,6 @@ impl Capability {
         if docker_review {
             return match declared {
                 None | Some("frontend-v1") => Some(Self::FrontendV1),
-                Some("legacy-v1") => Some(Self::LegacyV1),
                 _ => None,
             };
         }
@@ -47,6 +46,7 @@ impl Capability {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn preflight<'a>(
         self,
         bundle: &WorkflowBundle,
@@ -54,10 +54,22 @@ impl Capability {
         profile: &CandidateProfileIdentity,
         paths: impl IntoIterator<Item = &'a str>,
     ) -> bool {
-        Self::workflow(bundle, docker_review) == Some(self)
-            && self.required_profile() == *profile
+        self.scope_matches(bundle, docker_review, paths)
+            && self.profile_matches(profile)
             && profile.is_admitted()
-            && self.covers(paths)
+    }
+
+    pub(super) fn scope_matches<'a>(
+        self,
+        bundle: &WorkflowBundle,
+        docker_review: bool,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        Self::workflow(bundle, docker_review) == Some(self) && self.covers(paths)
+    }
+
+    pub(super) fn profile_matches(self, profile: &CandidateProfileIdentity) -> bool {
+        self.required_profile() == *profile
     }
 
     /// Re-run on the prepared artifact after the producer has returned.
