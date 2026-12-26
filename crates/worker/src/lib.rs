@@ -610,8 +610,26 @@ impl<A: GithubWriteApi + GithubPullRequestReviewApi, C: GithubCredentialProvider
                 }
                 Err(error) => return Err(error),
             };
-            if !docker_review_workflow(bundle) && self.runner.candidate.is_none() {
-                return Ok(false);
+            if !docker_review_workflow(bundle) {
+                if node.id == producer.id {
+                    // A configured endpoint is not proof that the granted
+                    // profile is installed. Reauthenticate before generation;
+                    // testing and recovery still obtain their own identity.
+                    if self
+                        .runner
+                        .candidate_identity(&grant.profile)
+                        .await
+                        .is_err()
+                    {
+                        let error = HarnessError::ValidationCapabilityMismatch;
+                        self.repository
+                            .fail_node(run.id, &node.id, &error.safe_message())
+                            .await?;
+                        return Err(error);
+                    }
+                } else if self.runner.candidate.is_none() {
+                    return Ok(false);
+                }
             }
             if node.id == test.id {
                 self.repository
