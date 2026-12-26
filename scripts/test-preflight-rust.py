@@ -104,20 +104,28 @@ class RustPreflightTest(unittest.TestCase):
         calls=[]
         def record(command,**kwargs):
             calls.append(command)
-            return subprocess.CompletedProcess(command,1 if "inspect" in command else 0)
+            return subprocess.CompletedProcess(command,0,"","")
         with patch.object(M["subprocess"],"run",side_effect=record):
             M["cleanup_resources"]("validator","postgres","socket",time.monotonic()+10)
-        self.assertEqual(calls,[["docker","rm","-f","validator"],["docker","rm","-f","postgres"],
+        self.assertEqual(calls,[["docker","rm","-f","validator"],
+                                ["docker","ps","-a","--filter","name=^/validator$","--format","{{.Names}}"],
+                                ["docker","rm","-f","postgres"],
+                                ["docker","ps","-a","--filter","name=^/postgres$","--format","{{.Names}}"],
                                 ["docker","volume","rm","-f","socket"],
-                                ["docker","container","inspect","validator"],
-                                ["docker","container","inspect","postgres"],
-                                ["docker","volume","inspect","socket"]])
+                                ["docker","volume","ls","--filter","name=^socket$","--format","{{.Name}}"]])
 
     def test_cleanup_denies_when_resource_remains(self):
         def remains(command,**kwargs):
-            return subprocess.CompletedProcess(command,0 if command[-1]=="validator" else 1)
+            stdout="validator\n" if command[:3]==["docker","ps","-a"] and any("validator" in part for part in command) else ""
+            return subprocess.CompletedProcess(command,0,stdout,"")
         with patch.object(M["subprocess"],"run",side_effect=remains):
             with self.assertRaisesRegex(M["Denied"],"resource remains: validator"):
+                M["cleanup_resources"]("validator","postgres","socket",time.monotonic()+10)
+
+    def test_cleanup_denies_when_docker_verification_fails(self):
+        def daemon_error(command,**kwargs): return subprocess.CompletedProcess(command,1,"","daemon unavailable")
+        with patch.object(M["subprocess"],"run",side_effect=daemon_error):
+            with self.assertRaisesRegex(M["Denied"],"cleanup verification failed: validator"):
                 M["cleanup_resources"]("validator","postgres","socket",time.monotonic()+10)
 
     def test_execute_cleans_resources_when_sidecar_setup_fails(self):

@@ -138,21 +138,29 @@ awk '/^oom_kill / {printf "AUTOFACUM_METRIC oom_kill=%s\\n", $2}' /sys/fs/cgroup
     return parse_metrics(result.stdout)
 def cleanup_resources(name,pg,volume,deadline):
     failures=[]
-    removals=(["docker","rm","-f",name],["docker","rm","-f",pg],["docker","volume","rm","-f",volume])
-    for command in removals:
+    resources=((name,["docker","rm","-f",name],
+                ["docker","ps","-a","--filter",f"name=^/{name}$","--format","{{.Names}}"]),
+               (pg,["docker","rm","-f",pg],
+                ["docker","ps","-a","--filter",f"name=^/{pg}$","--format","{{.Names}}"]),
+               (volume,["docker","volume","rm","-f",volume],
+                ["docker","volume","ls","--filter",f"name=^{volume}$","--format","{{.Name}}"]))
+    for resource,removal,verification in resources:
         try:
-            subprocess.run(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                           timeout=operation_timeout(deadline,cap=4))
-        except (subprocess.TimeoutExpired,Denied): failures.append("cleanup command timed out")
-    checks=(["docker","container","inspect",name],["docker","container","inspect",pg],
-            ["docker","volume","inspect",volume])
-    for command in checks:
+            removed=subprocess.run(removal,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                   timeout=operation_timeout(deadline,cap=4))
+        except (subprocess.TimeoutExpired,Denied):
+            removed=None
         try:
-            result=subprocess.run(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                                  timeout=operation_timeout(deadline,cap=4))
-            if result.returncode==0: failures.append("resource remains: "+command[-1])
-        except subprocess.TimeoutExpired: failures.append("cleanup verification timed out")
-        except Denied: failures.append("cleanup deadline exceeded")
+            checked=subprocess.run(verification,text=True,capture_output=True,
+                                   timeout=operation_timeout(deadline,cap=4))
+        except subprocess.TimeoutExpired:
+            checked=None; failures.append("cleanup verification timed out: "+resource)
+        except Denied:
+            checked=None; failures.append("cleanup deadline exceeded: "+resource)
+        if checked is not None:
+            if checked.returncode!=0: failures.append("cleanup verification failed: "+resource)
+            elif resource in checked.stdout.splitlines(): failures.append("resource remains: "+resource)
+            elif removed is None: failures.append("cleanup command timed out without confirmed removal: "+resource)
     require(not failures,"; ".join(failures))
 def execute(repo,commit):
     p=policy(); started=time.monotonic(); deadline=started+p["deadline_seconds"]; reserve=p["cleanup_seconds"]
