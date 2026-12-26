@@ -182,7 +182,9 @@ impl GithubWorkflowSourceSetupService {
             .save_github_workflow_source_app_connection(&connection)
             .await
         {
-            let _ = std::fs::remove_file(candidate_secret_path);
+            // The content-addressed candidate may already be selected by the
+            // current connection or a concurrent successful callback. Leaving
+            // an unreferenced candidate is safe; deleting a referenced one is not.
             return Err(error.into());
         }
 
@@ -508,6 +510,9 @@ fn write_secret_atomically(path: &Path, secret: &[u8]) -> Result<(), GithubSetup
         .and_then(|()| file.sync_all())
         .map_err(|_| GithubSetupError::SecretStorage)?;
     std::fs::rename(&temporary, path).map_err(|_| GithubSetupError::SecretStorage)?;
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| GithubSetupError::SecretStorage)?;
     Ok(())
 }
 

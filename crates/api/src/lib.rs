@@ -515,8 +515,34 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
 async fn automation_settings(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
     let value = match state.repository.load_automation_settings().await? {
         Some(settings) => {
-            let (ready, coverage) =
+            let (roles_ready, mut coverage) =
                 automation_credential_coverage(&state.repository, &settings).await?;
+            let source_healthy = roles_ready
+                && state
+                    .github_workflow_source_credentials
+                    .health()
+                    .await
+                    .is_ok();
+            let target_healthy = roles_ready && state.github_credentials.health().await.is_ok();
+            if let Some(source) = coverage
+                .get_mut("workflow_source")
+                .and_then(Value::as_object_mut)
+            {
+                source.insert(
+                    "status".into(),
+                    Value::String(if source_healthy { "ready" } else { "not_ready" }.into()),
+                );
+            }
+            if let Some(target) = coverage
+                .get_mut("target_publication")
+                .and_then(Value::as_object_mut)
+            {
+                target.insert(
+                    "status".into(),
+                    Value::String(if target_healthy { "ready" } else { "not_ready" }.into()),
+                );
+            }
+            let ready = roles_ready && source_healthy && target_healthy;
             let mut value = serde_json::to_value(settings)?;
             let object = value
                 .as_object_mut()
@@ -1395,7 +1421,7 @@ mod tests {
 
     #[sqlx::test(migrations = "../storage/migrations")]
     async fn automation_coverage_rejects_uncovered_repositories(pool: PgPool) {
-        let repository = PgRunRepository::new(pool);
+        let repository = PgRunRepository::new(pool.clone());
         let settings = AutomationSettingsRecord {
             target_repository: "example/target".into(),
             workflow_repository: "example/workflows".into(),
@@ -1442,6 +1468,30 @@ mod tests {
             .unwrap();
         assert!(ready);
         assert_eq!(coverage["workflow_source"]["status"], "ready");
+
+        repository
+            .save_automation_settings(&settings)
+            .await
+            .unwrap();
+        let response = router(ApiState::new(pool))
+            .oneshot(
+                Request::get("/v1/automation/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = response_json(response).await;
+        assert_eq!(response["status"], "not_ready");
+        assert_eq!(
+            response["credential_roles"]["workflow_source"]["status"],
+            "not_ready"
+        );
+        assert_eq!(
+            response["credential_roles"]["target_publication"]["status"],
+            "not_ready"
+        );
     }
 
     #[sqlx::test(migrations = "../storage/migrations")]

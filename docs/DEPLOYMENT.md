@@ -89,7 +89,9 @@ token, setup secret, or filesystem path. Protected keys are written with mode
 only App and installation metadata, repository coverage, and the selected key
 digest. Reconnect writes the candidate first and atomically selects its digest,
 so a crash or concurrent callback leaves either the complete prior connection
-or a complete replacement—never mixed App metadata and key material. Keep the target-publication App limited to target repositories;
+or a complete replacement—never mixed App metadata and key material. Unselected
+candidates may remain after a failed callback and are safe because no database
+record references them; reconnect/disconnect maintenance may remove them later. Keep the target-publication App limited to target repositories;
 do not add workflow repositories to that write-capable installation.
 
 Roll out migration 0023 and the matching image while intake is idle. Before
