@@ -236,24 +236,21 @@ impl CandidateProvision {
             .annotations
             .contains_key(LITELLM_PRODUCER_ANNOTATION);
         let validation = file.validation.unwrap_or_else(|| {
-            if file.docker_review.is_some() {
+            if file.docker_review.is_some() || isolated_docker_workflow(bundle) {
                 super::validation_scope::Capability::FrontendV1
             } else {
                 super::validation_scope::Capability::LegacyV1
             }
         });
-        if !validation.scope_matches(
+        if !validation.preflight(
             bundle,
-            file.docker_review.is_some(),
+            file.docker_review.is_some() || isolated_docker_workflow(bundle),
+            &file.profile,
             file.text_paths.iter().map(String::as_str),
-        ) || (validation == super::validation_scope::Capability::RustSqlV1
-            && (!validation.profile_matches(&file.profile) || !file.profile.is_admitted()))
-        {
+        ) {
             return Err(HarnessError::ValidationCapabilityMismatch);
         }
         if file.allow_litellm != marked
-            || !file.profile.is_admitted()
-            || !validation.profile_matches(&file.profile)
             || (marked && file.text_paths.len() != 1)
             || docker_review_workflow(bundle) != file.docker_review.is_some()
             || file.docker_review.as_ref().is_some_and(|docker| {

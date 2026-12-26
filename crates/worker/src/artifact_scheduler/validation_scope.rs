@@ -46,7 +46,6 @@ impl Capability {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn preflight<'a>(
         self,
         bundle: &WorkflowBundle,
@@ -109,17 +108,18 @@ fn valid_path(path: &str) -> bool {
 }
 
 fn category(path: &str) -> Category {
-    if path.starts_with("frontend/") {
+    let basename = path.rsplit('/').next().expect("validated nonempty path");
+    if path.ends_with(".sql") {
+        Category::Sql
+    } else if path.ends_with(".rs")
+        || matches!(basename, "Cargo.toml" | "Cargo.lock")
+        || basename.starts_with("rust-toolchain")
+    {
+        Category::Rust
+    } else if path.starts_with("frontend/") {
         Category::Frontend
     } else if path.starts_with("docs/") && path.ends_with(".md") {
         Category::Docs
-    } else if path.ends_with(".sql") {
-        Category::Sql
-    } else if path.ends_with(".rs")
-        || matches!(path, "Cargo.toml" | "Cargo.lock")
-        || path.starts_with("rust-toolchain")
-    {
-        Category::Rust
     } else {
         Category::Other
     }
@@ -194,5 +194,7 @@ mod tests {
         );
         assert!(Capability::FrontendV1.covers(["frontend/src/app.ts"]));
         assert!(!Capability::FrontendV1.covers(["frontend/../db.sql"]));
+        assert!(!Capability::LegacyV1.covers(["crates/api/Cargo.toml"]));
+        assert!(!Capability::FrontendV1.covers(["frontend/schema.sql"]));
     }
 }

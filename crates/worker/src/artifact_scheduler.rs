@@ -1013,15 +1013,9 @@ spec:
             ("inspectedBase", json!("c".repeat(40))),
             ("secretPatterns", json!([])),
             ("profile", json!(null)),
-            ("profile", json!(CandidateProfile::Build.identity())),
-            ("profile", json!(CandidateProfile::Browser.identity())),
             (
                 "profile",
                 json!({"name": "unknown", "version": 1, "policySha256": "a".repeat(64)}),
-            ),
-            (
-                "profile",
-                json!({"name": "lightweight", "version": 1, "policySha256": "a".repeat(64)}),
             ),
         ] {
             let mut invalid = grant.clone();
@@ -1089,7 +1083,7 @@ spec:
         let mut fixture = Fixture::new(pool.clone()).await;
         fixture.bundle.workflow.metadata.annotations.insert(
             "autofactum.dev/candidate-validation".into(),
-            "docs-v1".into(),
+            "rust-sql-v1".into(),
         );
         fixture.grant.blueprint_sha256 =
             digest_json(&serde_json::to_value(&fixture.bundle).unwrap()).unwrap();
@@ -1150,7 +1144,7 @@ spec:
         let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let grant = json!({
             "runId": id,
-            "profile": CandidateProfile::Lightweight.identity(),
+            "profile": CandidateProfile::Build.identity(),
             "runInputSha256": hex(run.input_sha256),
             "blueprintSha256": hex(fixture.grant.blueprint_sha256),
             "repository": REPOSITORY,
@@ -1162,7 +1156,7 @@ spec:
                 "crates/storage/migrations/0022.sql"
             ],
             "secretPatterns": ["FIXTURE_SECRET"],
-            "validation": "docs-v1"
+            "validation": "rust-sql-v1"
         });
         let grant_path = root.join("grants").join(format!("{}.json", id.into_uuid()));
         fs::write(&grant_path, serde_json::to_vec(&grant).unwrap()).unwrap();
