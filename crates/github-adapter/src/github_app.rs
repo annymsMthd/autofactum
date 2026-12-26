@@ -25,6 +25,7 @@ pub struct GithubAppConfig {
     pub private_key_path: PathBuf,
     pub api_base_url: String,
     pub requested_permissions: Option<BTreeMap<String, String>>,
+    pub require_exact_permissions: bool,
 }
 
 impl GithubAppConfig {
@@ -41,12 +42,19 @@ impl GithubAppConfig {
             private_key_path,
             api_base_url: "https://api.github.com".into(),
             requested_permissions: None,
+            require_exact_permissions: false,
         }
     }
 
     #[must_use]
     pub fn with_permissions(mut self, permissions: BTreeMap<String, String>) -> Self {
         self.requested_permissions = Some(permissions);
+        self
+    }
+
+    #[must_use]
+    pub fn requiring_exact_permissions(mut self) -> Self {
+        self.require_exact_permissions = true;
         self
     }
 
@@ -208,6 +216,7 @@ impl GithubAppCredentialProvider {
                 .requested_permissions
                 .as_ref()
                 .unwrap_or(&required_permissions()),
+            self.config.require_exact_permissions,
         )?;
         let expires_at = OffsetDateTime::parse(&issued.expires_at, &Rfc3339)
             .map_err(|_| GithubAppCredentialError::InvalidResponse)?
@@ -260,6 +269,8 @@ pub enum GithubAppCredentialError {
     InvalidResponse,
     #[error("GitHub installation token has insufficient permissions")]
     InsufficientPermissions,
+    #[error("GitHub installation token has permissions outside its credential role")]
+    UnexpectedPermissions,
     #[error("system clock is before the Unix epoch")]
     SystemClock,
 }
@@ -298,7 +309,11 @@ fn required_permissions() -> BTreeMap<String, String> {
 fn validate_permissions(
     actual: &BTreeMap<String, String>,
     required_permissions: &BTreeMap<String, String>,
+    exact: bool,
 ) -> Result<(), GithubAppCredentialError> {
+    if exact && actual != required_permissions {
+        return Err(GithubAppCredentialError::UnexpectedPermissions);
+    }
     for (permission, required) in required_permissions {
         let actual = actual.get(permission).map(String::as_str).unwrap_or("none");
         let sufficient = matches!(

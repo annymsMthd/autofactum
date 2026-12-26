@@ -140,6 +140,10 @@ async fn main() -> anyhow::Result<()> {
         )?,
         None => harness,
     };
+    harness
+        .verify_startup_readiness()
+        .await
+        .context("worker GitHub credential role readiness failed")?;
     let discord_api = HttpDiscordApi::new()?;
     let secret_directory = state_directory.join("secrets");
     let human_approval = HumanApprovalWorker::new(

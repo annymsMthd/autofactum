@@ -164,7 +164,7 @@ pub(super) fn route(
     Ok(Some((implementation, test)))
 }
 
-impl<A, C> Harness<A, C> {
+impl<A, S, T> Harness<A, S, T> {
     /// Execute a ready opt-in test or recover its durable successful receipt.
     /// Re-read trusted Run state, preflight with current authorization, and
     /// verify the existing candidate on every recovery. An interrupted claim
@@ -788,7 +788,13 @@ spec:
             }
         }
 
-        fn harness(&self) -> Harness<HttpGithubWriteApi, StoredGithubCredentialProvider> {
+        fn harness(
+            &self,
+        ) -> Harness<
+            HttpGithubWriteApi,
+            StoredGithubWorkflowSourceCredentialProvider,
+            StoredGithubCredentialProvider,
+        > {
             Harness::new(
                 self.database.clone(),
                 self.root.path(),

@@ -428,6 +428,8 @@ impl StoredGithubCredentialProvider {
     }
 }
 
+impl crate::GithubTargetPublicationCredential for StoredGithubCredentialProvider {}
+
 impl GithubCredentialProvider for StoredGithubCredentialProvider {
     async fn resolve(&self, repository: &str) -> Result<GithubToken, GithubOutputError> {
         self.provider().await?.resolve(repository).await
@@ -490,6 +492,8 @@ pub enum GithubSetupError {
     InstallationRejected(StatusCode),
     #[error("GitHub token issuance was rejected with status {0}")]
     TokenIssuanceRejected(StatusCode),
+    #[error("GitHub token permissions do not match the credential role")]
+    UnexpectedTokenPermissions,
     #[error("GitHub repository discovery was rejected with status {0}")]
     RepositoryDiscoveryRejected(StatusCode),
     #[error("GitHub returned an invalid setup response")]

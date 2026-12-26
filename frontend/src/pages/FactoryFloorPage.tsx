@@ -87,29 +87,46 @@ function ErrorBanner({message, clear}: {message: string; clear: () => void}) {
 function GithubSettings({
   title,
   settings,
-  merge,
+  role,
   reload,
   onError,
   hidden = false
 }: {
   title: string;
   settings: StatusSettings | null;
-  merge: boolean;
+  role: 'target' | 'source' | 'merge';
   reload: () => Promise<void>;
   onError: (error: unknown) => void;
   hidden?: boolean;
 }) {
   const [selected, setSelected] = useState<string[]>([]);
   useEffect(() => setSelected(settings?.repositories ?? []), [settings]);
+  const merge = role === 'merge';
+  const source = role === 'source';
+  const settingsPath = source
+    ? '/v1/github/workflow-source/settings'
+    : merge
+      ? '/v1/github/merge-settings'
+      : '/v1/github/settings';
+  const repositoriesPath = source
+    ? '/v1/github/workflow-source/repositories'
+    : merge
+      ? '/v1/github/merge-repositories'
+      : '/v1/github/repositories';
+  const setupPath = source
+    ? '/v1/github/workflow-source/setup/start'
+    : merge
+      ? '/v1/github/merge-setup/start'
+      : '/v1/github/setup/start';
 
   async function start() {
-    const path = merge ? '/v1/github/merge-setup/start' : '/v1/github/setup/start';
+    const path = setupPath;
     const setup = await api<SetupStart>(path, {method: 'POST'});
     submitManifest(setup.action_url, setup.manifest);
   }
   async function saveRepositories() {
     await api(
-      merge ? '/v1/github/merge-repositories' : '/v1/github/repositories',
+      repositoriesPath,
       jsonRequest('PUT', {repositories: selected})
     );
     await reload();
@@ -117,7 +134,7 @@ function GithubSettings({
   async function disconnect() {
     if (!window.confirm(`Disconnect ${title}? Historical lineage remains.`)) return;
     const result = await api<{uninstall_url?: string}>(
-      merge ? '/v1/github/merge-settings' : '/v1/github/settings',
+      settingsPath,
       {method: 'DELETE'}
     );
     await reload();
@@ -132,7 +149,7 @@ function GithubSettings({
   const run = (action: () => Promise<void>) => () => action().catch(onError);
   return (
     <section
-      id={merge ? 'github-merge-settings' : 'github-settings'}
+      id={source ? 'github-workflow-source-settings' : merge ? 'github-merge-settings' : 'github-settings'}
       className="wide"
       hidden={hidden}
     >
@@ -195,7 +212,9 @@ function GithubSettings({
                       ? 'Start over'
                       : merge
                         ? 'Create merge App'
-                        : 'Create GitHub App'}
+                        : source
+                          ? 'Create workflow source App'
+                          : 'Create GitHub App'}
                 </button>
                 {settings.status !== 'not_configured' ? (
                   <button className="reject" type="button" onClick={run(disconnect)}>
@@ -332,6 +351,7 @@ export function FactoryFloorPage({area}: {area: 'operations' | 'automation' | 'i
   const [approvals, setApprovals] = useState<ApprovalData>(emptyApprovals);
   const [actor, setActor] = useState('factory-floor-operator');
   const [github, setGithub] = useState<StatusSettings | null>(null);
+  const [workflowSource, setWorkflowSource] = useState<StatusSettings | null>(null);
   const [merge, setMerge] = useState<StatusSettings | null>(null);
   const [automation, setAutomation] = useState<Automation | null>(null);
   const [discordConnections, setDiscordConnections] = useState<DiscordSettings[]>([]);
@@ -353,6 +373,11 @@ export function FactoryFloorPage({area}: {area: 'operations' | 'automation' | 'i
   );
   const loadGithub = useCallback(
     async () => setGithub(await api<StatusSettings>('/v1/github/settings')),
+    []
+  );
+  const loadWorkflowSource = useCallback(
+    async () =>
+      setWorkflowSource(await api<StatusSettings>('/v1/github/workflow-source/settings')),
     []
   );
   const loadMerge = useCallback(
@@ -385,6 +410,7 @@ export function FactoryFloorPage({area}: {area: 'operations' | 'automation' | 'i
         loadRuns(),
         loadApprovals(),
         loadGithub(),
+        loadWorkflowSource(),
         loadMerge(),
         loadAutomation(),
         loadDiscordConnections(),
@@ -402,6 +428,7 @@ export function FactoryFloorPage({area}: {area: 'operations' | 'automation' | 'i
     loadAutomation,
     loadDiscordConnections,
     loadGithub,
+    loadWorkflowSource,
     loadMerge,
     loadOpenAi,
     loadOpenClaw,
@@ -548,17 +575,25 @@ export function FactoryFloorPage({area}: {area: 'operations' | 'automation' | 'i
           </div>
         </section>
         <GithubSettings
-          title="GitHub connection"
+          title="GitHub target publication"
           settings={github}
-          merge={false}
+          role="target"
           reload={loadGithub}
+          onError={showError}
+          hidden={area !== 'integrations'}
+        />
+        <GithubSettings
+          title="GitHub workflow source"
+          settings={workflowSource}
+          role="source"
+          reload={loadWorkflowSource}
           onError={showError}
           hidden={area !== 'integrations'}
         />
         <GithubSettings
           title="GitHub merge identity"
           settings={merge}
-          merge
+          role="merge"
           reload={loadMerge}
           onError={showError}
           hidden={area !== 'integrations'}
@@ -592,7 +627,7 @@ export function FactoryFloorPage({area}: {area: 'operations' | 'automation' | 'i
                   <label>
                     Workflow repository
                     <select name="workflowRepository" defaultValue={automation.workflow_repository}>
-                      {(github?.available_repositories ?? []).map((item) => (
+                      {(workflowSource?.available_repositories ?? []).map((item) => (
                         <option key={item}>{item}</option>
                       ))}
                     </select>

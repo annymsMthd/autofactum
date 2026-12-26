@@ -14,6 +14,8 @@
     {"name":"github_merge_app_candidates","class":"factory-root","owner":"factory_id"},
     {"name":"github_merge_app_connections","class":"factory-root","owner":"factory_id"},
     {"name":"github_merge_app_setup_states","class":"factory-root","owner":"factory_id"},
+    {"name":"github_workflow_source_app_connections","class":"factory-root","owner":"factory_id"},
+    {"name":"github_workflow_source_app_setup_states","class":"factory-root","owner":"factory_id"},
     {"name":"human_approval_ineligible_identities","class":"factory-root","owner":"factory_id"},
     {"name":"model_provider_connections","class":"factory-root","owner":"factory_id"},
     {"name":"production_lines","class":"factory-root","owner":"factory_id"},

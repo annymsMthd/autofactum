@@ -28,7 +28,7 @@ pub(crate) fn candidate_pr_node<'a>(
     .then_some(pr)
 }
 
-impl<A, C: GithubCredentialProvider> Harness<A, C> {
+impl<A, S, T: GithubCredentialProvider> Harness<A, S, T> {
     pub(crate) async fn advance_artifact_pr(
         &self,
         run: &RunRecord,

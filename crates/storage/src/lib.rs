@@ -126,6 +126,32 @@ pub struct GithubAppConnectionRecord {
     pub pem_sha256: [u8; 32],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubAppRole {
+    WorkflowSource,
+    TargetPublication,
+    Merge,
+}
+
+impl GithubAppRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkflowSource => "workflow-source",
+            Self::TargetPublication => "target-publication",
+            Self::Merge => "merge",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubWorkflowSourceAppConnectionRecord {
+    pub app_id: i64,
+    pub app_slug: String,
+    pub installation_id: Option<i64>,
+    pub repositories: Vec<String>,
+    pub pem_sha256: [u8; 32],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GithubMergeAppConnectionRecord {
     pub app_id: i64,
@@ -281,6 +307,8 @@ pub enum StoreError {
     ProviderOperationConflict,
     #[error("database contained invalid GitHub connection data")]
     InvalidGithubConnection,
+    #[error("GitHub App setup state has the wrong credential role")]
+    GithubAppRoleMismatch,
     #[error("database contained invalid model provider connection data")]
     InvalidModelProviderConnection,
     #[error("blueprint version conflicts with different content")]
@@ -1932,6 +1960,159 @@ impl PgRunRepository {
         Ok(())
     }
 
+    pub async fn create_github_workflow_source_setup_state(
+        &self,
+        state_sha256: &[u8; 32],
+        origin: &str,
+        role: GithubAppRole,
+        lifetime_seconds: i32,
+    ) -> Result<(), StoreError> {
+        if role != GithubAppRole::WorkflowSource {
+            return Err(StoreError::GithubAppRoleMismatch);
+        }
+        let factory_id = self.factory_id().await?;
+        sqlx::query(
+            "INSERT INTO github_workflow_source_app_setup_states
+                (factory_id, role, state_sha256, origin, expires_at)
+             VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
+        )
+        .bind(factory_id.into_uuid())
+        .bind(role.as_str())
+        .bind(state_sha256.as_slice())
+        .bind(origin)
+        .bind(lifetime_seconds)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn consume_github_workflow_source_setup_state(
+        &self,
+        state_sha256: &[u8; 32],
+        role: GithubAppRole,
+    ) -> Result<Option<String>, StoreError> {
+        let factory_id = self.factory_id().await?;
+        let row = sqlx::query(
+            "UPDATE github_workflow_source_app_setup_states
+             SET consumed_at = now()
+             WHERE factory_id = $1 AND role = $2 AND state_sha256 = $3
+               AND consumed_at IS NULL AND expires_at > now()
+             RETURNING origin",
+        )
+        .bind(factory_id.into_uuid())
+        .bind(role.as_str())
+        .bind(state_sha256.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| row.get("origin")))
+    }
+
+    pub async fn save_github_workflow_source_app_connection(
+        &self,
+        connection: &GithubWorkflowSourceAppConnectionRecord,
+    ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
+        sqlx::query(
+            "INSERT INTO github_workflow_source_app_connections
+                (factory_id, role, singleton, app_id, app_slug, installation_id,
+                 repositories, pem_sha256)
+             VALUES ($1, 'workflow-source', true, $2, $3, $4, $5, $6)
+             ON CONFLICT (factory_id, singleton) DO UPDATE SET
+                app_id = EXCLUDED.app_id,
+                app_slug = EXCLUDED.app_slug,
+                installation_id = EXCLUDED.installation_id,
+                repositories = EXCLUDED.repositories,
+                pem_sha256 = EXCLUDED.pem_sha256,
+                updated_at = now()",
+        )
+        .bind(factory_id.into_uuid())
+        .bind(connection.app_id)
+        .bind(&connection.app_slug)
+        .bind(connection.installation_id)
+        .bind(
+            serde_json::to_value(&connection.repositories)
+                .map_err(|_| StoreError::InvalidGithubConnection)?,
+        )
+        .bind(connection.pem_sha256.as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_github_workflow_source_app_connection(
+        &self,
+    ) -> Result<Option<GithubWorkflowSourceAppConnectionRecord>, StoreError> {
+        let factory_id = self.factory_id().await?;
+        let row = sqlx::query(
+            "SELECT app_id, app_slug, installation_id, repositories, pem_sha256
+             FROM github_workflow_source_app_connections
+             WHERE factory_id = $1 AND role = 'workflow-source' AND singleton = true",
+        )
+        .bind(factory_id.into_uuid())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            let repositories: Value = row.try_get("repositories")?;
+            let repositories = serde_json::from_value(repositories)
+                .map_err(|_| StoreError::InvalidGithubConnection)?;
+            let digest: Vec<u8> = row.try_get("pem_sha256")?;
+            Ok(GithubWorkflowSourceAppConnectionRecord {
+                app_id: row.try_get("app_id")?,
+                app_slug: row.try_get("app_slug")?,
+                installation_id: row.try_get("installation_id")?,
+                repositories,
+                pem_sha256: digest.try_into().map_err(|_| StoreError::InvalidDigest)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn set_github_workflow_source_installation(
+        &self,
+        installation_id: i64,
+    ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
+        sqlx::query(
+            "UPDATE github_workflow_source_app_connections
+             SET installation_id = $2, repositories = '[]'::jsonb, updated_at = now()
+             WHERE factory_id = $1 AND role = 'workflow-source' AND singleton = true",
+        )
+        .bind(factory_id.into_uuid())
+        .bind(installation_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_github_workflow_source_repositories(
+        &self,
+        repositories: &[String],
+    ) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
+        sqlx::query(
+            "UPDATE github_workflow_source_app_connections
+             SET repositories = $2, updated_at = now()
+             WHERE factory_id = $1 AND role = 'workflow-source' AND singleton = true",
+        )
+        .bind(factory_id.into_uuid())
+        .bind(serde_json::to_value(repositories).map_err(|_| StoreError::InvalidGithubConnection)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_github_workflow_source_app_connection(&self) -> Result<(), StoreError> {
+        let factory_id = self.factory_id().await?;
+        sqlx::query(
+            "DELETE FROM github_workflow_source_app_connections
+             WHERE factory_id = $1 AND singleton = true",
+        )
+        .bind(factory_id.into_uuid())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn create_github_merge_setup_state(
         &self,
         state_sha256: &[u8; 32],
@@ -2542,7 +2723,7 @@ mod tests {
         assert_eq!(
             versions,
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             ]
         );
     }

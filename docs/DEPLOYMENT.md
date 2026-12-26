@@ -71,6 +71,41 @@ Disconnecting removes the local key and connection record. Complete the
 uninstall in GitHub using the link shown by Factory Floor if the App should also
 lose its GitHub-side installation grant.
 
+### Separate workflow-source identity
+
+Factory Floor exposes three independent GitHub roles: **GitHub target
+publication**, **GitHub workflow source**, and **GitHub merge identity**. The
+workflow-source App must be private, installed only on the repositories that
+hold workflow bundles, and granted exactly:
+
+- Contents: read
+- Metadata: read
+
+Use **Create workflow source App** in Factory Floor. The manifest callback and
+installation verification are server-side; the browser receives no private key,
+token, setup secret, or filesystem path. The protected key is written to
+`/var/lib/autofactum/secrets/github-workflow-source-app.pem` with mode `0600`.
+PostgreSQL stores only App and installation metadata, repository coverage, and
+the key digest. Keep the target-publication App limited to target repositories;
+do not add workflow repositories to that write-capable installation.
+
+Roll out migration 0023 and the matching image while intake is idle. Before
+resuming polling, verify the workflow-source card is `ready`, covers the exact
+configured workflow repository, the target-publication card covers the target
+repository, and the two cards identify different Apps and key digests. A
+missing installation, missing repository, role collision, broader token
+permission response, or unreadable key produces the sanitized readiness error
+`GitHub workflow-source and target credential roles are not ready` before issue
+intake or Run advancement.
+
+Migration 0023 is additive and does not copy existing target or merge
+credentials. Database rollback leaves those credentials unchanged. During an
+application-image rollback, stop intake and keep the source tables and protected
+key in place. Do not resume an older image if it would reuse the target App for
+workflow reads; restore the newer image or keep the worker stopped. A lost state
+volume requires **Rotate / reconnect** because PostgreSQL cannot reconstruct the
+source private key.
+
 ## AI provider connections
 
 For a self-hosted installation running beside OpenClaw, the preferred provider
@@ -242,8 +277,10 @@ rollback, and removes the test environment.
 
 ## Automation worker
 
-Factory Floor owns the issue-to-PR automation settings. In **Automation**, select
-the target repository, the workflow repository, the bundle-relative workflow
+Factory Floor owns the issue-to-PR automation settings. Configure the separate
+workflow-source and target-publication identities first. In **Automation**, select
+the target repository from the target identity, the workflow repository from the
+source identity, and the bundle-relative workflow
 path, and a Git reference. The worker resolves that reference to an immutable
 commit before creating a run and stores the complete resolved bundle with the
 run's blueprint version.

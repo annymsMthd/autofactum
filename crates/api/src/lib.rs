@@ -28,7 +28,8 @@ mod review_evidence;
 use autofactum_domain::{BlueprintVersionId, RunId};
 use autofactum_github_adapter::{
     GithubMergeConfigure, GithubMergeSetupError, GithubMergeSetupService, GithubOutputError,
-    GithubSetupError, GithubSetupService, StoredGithubCredentialProvider,
+    GithubSetupError, GithubSetupService, GithubWorkflowSourceSetupService,
+    StoredGithubCredentialProvider, StoredGithubWorkflowSourceCredentialProvider,
 };
 use autofactum_model_provider::{
     ModelProviderError, ModelProviderService,
@@ -60,6 +61,8 @@ pub struct ApiState {
     pool: PgPool,
     github_setup: Arc<GithubSetupService>,
     github_credentials: Arc<StoredGithubCredentialProvider>,
+    github_workflow_source_setup: Arc<GithubWorkflowSourceSetupService>,
+    github_workflow_source_credentials: Arc<StoredGithubWorkflowSourceCredentialProvider>,
     github_merge_setup: Arc<GithubMergeSetupService>,
     model_providers: Arc<ModelProviderService>,
     openclaw_a2a: Arc<OpenClawA2aService>,
@@ -78,6 +81,17 @@ impl ApiState {
             .expect("GitHub setup HTTP client must initialize");
         let github_credentials =
             StoredGithubCredentialProvider::new(repository.clone(), secret_path);
+        let workflow_source_secret_path =
+            PathBuf::from("/var/lib/autofactum/secrets/github-workflow-source-app.pem");
+        let github_workflow_source_setup = GithubWorkflowSourceSetupService::new(
+            repository.clone(),
+            workflow_source_secret_path.clone(),
+        )
+        .expect("GitHub workflow-source setup HTTP client must initialize");
+        let github_workflow_source_credentials = StoredGithubWorkflowSourceCredentialProvider::new(
+            repository.clone(),
+            workflow_source_secret_path,
+        );
         let github_merge_setup = GithubMergeSetupService::new(
             repository.clone(),
             PathBuf::from("/var/lib/autofactum/secrets/github-merge-app.pem"),
@@ -102,6 +116,8 @@ impl ApiState {
             pool,
             github_setup: Arc::new(github_setup),
             github_credentials: Arc::new(github_credentials),
+            github_workflow_source_setup: Arc::new(github_workflow_source_setup),
+            github_workflow_source_credentials: Arc::new(github_workflow_source_credentials),
             github_merge_setup: Arc::new(github_merge_setup),
             model_providers: Arc::new(model_providers),
             openclaw_a2a: Arc::new(openclaw_a2a),
@@ -175,6 +191,17 @@ impl ApiState {
     }
 
     #[must_use]
+    pub fn with_github_workflow_source_services(
+        mut self,
+        setup: GithubWorkflowSourceSetupService,
+        credentials: StoredGithubWorkflowSourceCredentialProvider,
+    ) -> Self {
+        self.github_workflow_source_setup = Arc::new(setup);
+        self.github_workflow_source_credentials = Arc::new(credentials);
+        self
+    }
+
+    #[must_use]
     pub fn with_github_services(
         mut self,
         setup: GithubSetupService,
@@ -222,6 +249,26 @@ pub fn router(state: ApiState) -> Router {
             get(github_settings).delete(disconnect_github),
         )
         .route("/v1/github/repositories", put(set_github_repositories))
+        .route(
+            "/v1/github/workflow-source/settings",
+            get(github_workflow_source_settings).delete(disconnect_github_workflow_source),
+        )
+        .route(
+            "/v1/github/workflow-source/repositories",
+            put(set_github_workflow_source_repositories),
+        )
+        .route(
+            "/v1/github/workflow-source/setup/start",
+            post(start_github_workflow_source_setup),
+        )
+        .route(
+            "/v1/github/workflow-source/setup/callback",
+            get(complete_github_workflow_source_manifest),
+        )
+        .route(
+            "/v1/github/workflow-source/setup/install",
+            get(complete_github_workflow_source_installation),
+        )
         .route(
             "/v1/github/merge-settings",
             get(github_merge_settings)
@@ -297,6 +344,10 @@ pub async fn serve_docker_review_rehearsal(
         .route("/v1/approvals", get(list_approvals))
         .route("/v1/automation/settings", get(automation_settings))
         .route("/v1/github/settings", get(github_settings))
+        .route(
+            "/v1/github/workflow-source/settings",
+            get(github_workflow_source_settings),
+        )
         .route("/v1/github/merge-settings", get(github_merge_settings))
         .route("/v1/model-providers/openai", get(model_provider_settings))
         .route("/v1/model-providers/openclaw", get(openclaw_a2a_settings))
@@ -349,6 +400,12 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
     } else {
         json!({"status": settings.status})
     };
+    let workflow_source_settings = state.github_workflow_source_setup.local_settings().await?;
+    let github_workflow_source = if workflow_source_settings.status == "ready" {
+        serde_json::to_value(state.github_workflow_source_credentials.health().await?)?
+    } else {
+        json!({"status": workflow_source_settings.status})
+    };
     let github_merge = state.github_merge_setup.settings().await?;
     let model_provider = state.model_providers.settings().await?;
     let openclaw = state.openclaw_a2a.settings().await?;
@@ -369,6 +426,7 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
         Json(json!({
             "status": if ready { "ready" } else { "not_ready" },
             "github": github,
+            "github_workflow_source": github_workflow_source,
             "github_merge": github_merge,
             "model_provider": model_provider,
             "openclaw": openclaw,
@@ -451,13 +509,23 @@ async fn save_automation_settings(
         ));
     }
     let github = state.github_setup.settings().await?;
-    let mut selected = github.repositories;
-    for repository in [&request.target_repository, &request.workflow_repository] {
-        if !selected.contains(repository) {
-            selected.push(repository.clone());
-        }
+    let mut target_repositories = github.repositories;
+    if !target_repositories.contains(&request.target_repository) {
+        target_repositories.push(request.target_repository.clone());
     }
-    state.github_setup.set_repositories(selected).await?;
+    state
+        .github_setup
+        .set_repositories(target_repositories)
+        .await?;
+    let workflow_source = state.github_workflow_source_setup.settings().await?;
+    let mut workflow_repositories = workflow_source.repositories;
+    if !workflow_repositories.contains(&request.workflow_repository) {
+        workflow_repositories.push(request.workflow_repository.clone());
+    }
+    state
+        .github_workflow_source_setup
+        .set_repositories(workflow_repositories)
+        .await?;
     state
         .repository
         .save_automation_settings(&AutomationSettingsRecord {
@@ -618,6 +686,76 @@ async fn set_github_repositories(
 
 async fn disconnect_github(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
     let uninstall_url = state.github_setup.disconnect().await?;
+    Ok(Json(json!({
+        "status": "not_configured",
+        "uninstall_url": uninstall_url
+    })))
+}
+
+async fn github_workflow_source_settings(
+    State(state): State<ApiState>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(serde_json::to_value(
+        state.github_workflow_source_setup.settings().await?,
+    )?))
+}
+
+async fn start_github_workflow_source_setup(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let host = headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::BadRequest("Host header is required".into()))?;
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("http");
+    let start = state
+        .github_workflow_source_setup
+        .begin(&format!("{scheme}://{host}"))
+        .await?;
+    Ok(Json(serde_json::to_value(start)?))
+}
+
+async fn complete_github_workflow_source_manifest(
+    State(state): State<ApiState>,
+    Query(callback): Query<GithubManifestCallback>,
+) -> Result<Redirect, ApiError> {
+    let completion = state
+        .github_workflow_source_setup
+        .complete_manifest(&callback.state, &callback.code)
+        .await?;
+    Ok(Redirect::temporary(&completion.install_url))
+}
+
+async fn complete_github_workflow_source_installation(
+    State(state): State<ApiState>,
+    Query(callback): Query<GithubInstallationCallback>,
+) -> Result<Redirect, ApiError> {
+    state
+        .github_workflow_source_setup
+        .verify_installation(callback.installation_id)
+        .await?;
+    Ok(Redirect::temporary("/#github-workflow-source-settings"))
+}
+
+async fn set_github_workflow_source_repositories(
+    State(state): State<ApiState>,
+    Json(request): Json<GithubRepositoriesRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .github_workflow_source_setup
+        .set_repositories(request.repositories)
+        .await?;
+    github_workflow_source_settings(State(state)).await
+}
+
+async fn disconnect_github_workflow_source(
+    State(state): State<ApiState>,
+) -> Result<Json<Value>, ApiError> {
+    let uninstall_url = state.github_workflow_source_setup.disconnect().await?;
     Ok(Json(json!({
         "status": "not_configured",
         "uninstall_url": uninstall_url
@@ -1494,6 +1632,46 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("http://factory.local:8081/v1/github/setup/callback")
+        );
+
+        let workflow_source_settings = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/github/workflow-source/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(workflow_source_settings.status(), StatusCode::OK);
+        let workflow_source_settings = response_json(workflow_source_settings).await;
+        assert_eq!(workflow_source_settings["status"], "not_configured");
+        let sanitized = workflow_source_settings.to_string();
+        for forbidden in ["token", "private", "secret", "pem", "path"] {
+            assert!(!sanitized.contains(forbidden));
+        }
+
+        let workflow_source_start = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/github/workflow-source/setup/start")
+                    .header("host", "factory.local:8081")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(workflow_source_start.status(), StatusCode::OK);
+        let workflow_source_start = response_json(workflow_source_start).await;
+        let workflow_source_manifest: Value =
+            serde_json::from_str(workflow_source_start["manifest"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            workflow_source_manifest["default_permissions"],
+            json!({"contents": "read", "metadata": "read"})
+        );
+        assert_eq!(
+            workflow_source_manifest["redirect_url"],
+            "http://factory.local:8081/v1/github/workflow-source/setup/callback"
         );
 
         let created = app
