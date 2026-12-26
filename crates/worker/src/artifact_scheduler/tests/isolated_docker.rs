@@ -34,6 +34,7 @@ impl Trial {
             .insert(ISOLATED_DOCKER_ANNOTATION.into(), "v1".into());
         fixture.grant.blueprint_sha256 =
             digest_json(&serde_json::to_value(&fixture.bundle).unwrap()).unwrap();
+        fixture.grant.validation = super::super::validation_scope::Capability::FrontendV1;
         let source = &fixture.grant.local_repository;
         let archive = Command::new("git")
             .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))

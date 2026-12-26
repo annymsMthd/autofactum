@@ -32,6 +32,8 @@ struct GrantFile {
     local_repository: PathBuf,
     text_paths: BTreeSet<String>,
     secret_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    validation: Option<super::validation_scope::Capability>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     allow_litellm: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -233,13 +235,22 @@ impl CandidateProvision {
             .metadata
             .annotations
             .contains_key(LITELLM_PRODUCER_ANNOTATION);
+        let validation = file.validation.unwrap_or_else(|| {
+            if file.docker_review.is_some() {
+                super::validation_scope::Capability::FrontendV1
+            } else {
+                super::validation_scope::Capability::LegacyV1
+            }
+        });
         if file.allow_litellm != marked
             || (marked && file.text_paths.len() != 1)
-            || !file.profile.is_admitted()
             || docker_review_workflow(bundle) != file.docker_review.is_some()
-            || (file.docker_review.is_some()
-                && !super::validation_scope::Scope::Frontend
-                    .covers(file.text_paths.iter().map(String::as_str)))
+            || !validation.preflight(
+                bundle,
+                file.docker_review.is_some(),
+                &file.profile,
+                file.text_paths.iter().map(String::as_str),
+            )
             || file.docker_review.as_ref().is_some_and(|docker| {
                 docker.grant_id.is_nil()
                     || !docker.slot.is_absolute()
@@ -354,6 +365,7 @@ impl CandidateProvision {
                     evidence,
                     docker_review: file.docker_review,
                     litellm_path,
+                    validation,
                 },
                 binding,
             )))

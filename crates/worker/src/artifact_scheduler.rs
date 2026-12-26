@@ -33,6 +33,7 @@ pub(super) struct ArtifactTestGrant {
     pub repository: String,
     pub inspected_base: String,
     pub local_repository: PathBuf,
+    validation: validation_scope::Capability,
     pub litellm_path: Option<String>,
     pub guard: Arc<dyn ArtifactGuard + Send + Sync>,
     evidence: Option<Arc<provision::EvidenceGrant>>,
@@ -431,6 +432,7 @@ async fn prepare_candidate(
     let repository = grant.repository.clone();
     let guard = grant.guard.clone();
     let evidence = grant.evidence.clone();
+    let validation = grant.validation;
     tokio::task::spawn_blocking(move || -> Result<_, HarnessError> {
         let entries = inspect_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
         let base = InspectedArtifactBase {
@@ -443,9 +445,6 @@ async fn prepare_candidate(
             Manifest::Structured(artifact) => artifact,
             Manifest::Legacy(files) => ImplementationArtifact::from_legacy(&base, files),
         };
-        if let Some(evidence) = evidence {
-            return evidence.prepare(images, artifact, &base);
-        }
         struct Guard(Arc<dyn ArtifactGuard + Send + Sync>);
         impl ArtifactGuard for Guard {
             fn allows_repository(&self, repository: &str) -> bool {
@@ -458,12 +457,20 @@ async fn prepare_candidate(
                 self.0.scan_bytes(bytes)
             }
         }
-        Ok(prepare_implementation_artifact(
-            &artifact,
-            &base,
-            &ArtifactPolicy::default(),
-            &Guard(guard),
-        )?)
+        let prepared = if let Some(evidence) = evidence {
+            evidence.prepare(images, artifact, &base)?
+        } else {
+            prepare_implementation_artifact(
+                &artifact,
+                &base,
+                &ArtifactPolicy::default(),
+                &Guard(guard),
+            )?
+        };
+        if !validation.covers(prepared.changed_files().keys().map(String::as_str)) {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
+        Ok(prepared)
     })
     .await
     .map_err(|_| HarnessError::ArtifactIntakeDenied)?
@@ -737,6 +744,7 @@ spec:
                 repository: REPOSITORY.into(),
                 inspected_base: base,
                 local_repository: source,
+                validation: validation_scope::Capability::LegacyV1,
                 guard: policy.clone(),
             };
             Self {

@@ -31,6 +31,7 @@ async fn exercise(pool: PgPool, case: Case) {
     let annotations = &mut definition["workflow"]["metadata"]["annotations"];
     annotations[DOCKER_REVIEW_ANNOTATION] = json!("v1");
     annotations[LITELLM_PRODUCER_ANNOTATION] = json!("v1");
+    annotations["autofactum.dev/candidate-validation"] = json!("legacy-v1");
     definition["workflow"]["spec"]["nodes"][2]["approval"] = json!({"policy":"manual"});
     if matches!(case, Case::InvalidSchema) {
         definition["workflow"]["spec"]["nodes"][0]["output"]["schema"]["inline"] =
@@ -95,6 +96,7 @@ async fn exercise(pool: PgPool, case: Case) {
         "blueprintSha256": hex(fixture.grant.blueprint_sha256), "repository": REPOSITORY,
         "inspectedBase": fixture.grant.inspected_base, "localRepository": fixture.grant.local_repository,
         "textPaths": ["hello.txt"], "secretPatterns": ["FIXTURE_SECRET"],
+        "validation": "legacy-v1",
         "reviewArtifactNames": ["review.png"],
         "dockerReview": {"slot": slot.path(), "grantId":Uuid::now_v7()}
     });
