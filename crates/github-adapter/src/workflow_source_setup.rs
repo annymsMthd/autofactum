@@ -33,22 +33,17 @@ pub(crate) fn workflow_source_secret_path(base: &Path, digest: &[u8; 32]) -> Pat
     base.with_file_name(format!("{file_name}.{suffix}"))
 }
 
-fn selected_workflow_source_secret_path(
+pub(crate) fn selected_workflow_source_secret_path(
     base: &Path,
     connection: &GithubWorkflowSourceAppConnectionRecord,
 ) -> Result<PathBuf, GithubSetupError> {
     let selected = workflow_source_secret_path(base, &connection.pem_sha256);
-    if selected.exists() {
-        return Ok(selected);
-    }
-    // Backward compatibility for the pre-content-addressed layout. Never accept
-    // the legacy key unless it matches the database-selected fingerprint.
-    let legacy = std::fs::read(base).map_err(|_| GithubSetupError::SecretStorage)?;
-    let fingerprint: [u8; 32] = Sha256::digest(&legacy).into();
+    let key = std::fs::read(&selected).map_err(|_| GithubSetupError::SecretStorage)?;
+    let fingerprint: [u8; 32] = Sha256::digest(&key).into();
     if fingerprint != connection.pem_sha256 {
         return Err(GithubSetupError::InvalidStoredConfig);
     }
-    Ok(base.to_path_buf())
+    Ok(selected)
 }
 
 #[derive(Clone)]

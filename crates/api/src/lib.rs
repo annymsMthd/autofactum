@@ -486,7 +486,11 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
             }
         }
     };
-    let ready = process_ready && automation_status != "not_ready";
+    // This endpoint is the container/service readiness probe. Credential-role
+    // readiness remains visible below and is enforced by the worker before any
+    // issue query or Run mutation, but it must not deadlock staged restore or
+    // credential onboarding by preventing the API from becoming available.
+    let ready = process_ready;
     let status = if ready {
         StatusCode::OK
     } else {

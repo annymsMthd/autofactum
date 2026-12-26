@@ -5,7 +5,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     GithubAppConfig, GithubAppCredentialProvider, GithubCredentialHealth, GithubCredentialProvider,
-    GithubOutputError, GithubToken, workflow_source_setup::workflow_source_secret_path,
+    GithubOutputError, GithubToken, workflow_source_setup::selected_workflow_source_secret_path,
 };
 
 fn workflow_source_permissions() -> BTreeMap<String, String> {
@@ -88,15 +88,8 @@ impl StoredGithubWorkflowSourceCredentialProvider {
                 .map_err(|_| GithubOutputError::CredentialResolution)?,
             u64::try_from(installation_id).map_err(|_| GithubOutputError::CredentialResolution)?,
             connection.repositories.clone(),
-            {
-                let selected =
-                    workflow_source_secret_path(&self.secret_path, &connection.pem_sha256);
-                if selected.exists() {
-                    selected
-                } else {
-                    self.secret_path.clone()
-                }
-            },
+            selected_workflow_source_secret_path(&self.secret_path, &connection)
+                .map_err(|_| GithubOutputError::CredentialResolution)?,
         )
         .with_permissions(workflow_source_permissions())
         .requiring_exact_permissions();
@@ -146,11 +139,12 @@ mod tests {
         pkcs8::{EncodePrivateKey, LineEnding},
     };
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use sqlx::PgPool;
     use tokio::sync::RwLock;
 
     use super::StoredGithubWorkflowSourceCredentialProvider;
-    use crate::GithubCredentialProvider;
+    use crate::{GithubCredentialProvider, workflow_source_setup::workflow_source_secret_path};
     use autofactum_storage::{GithubWorkflowSourceAppConnectionRecord, PgRunRepository};
 
     #[derive(Clone)]
@@ -229,6 +223,12 @@ mod tests {
             .to_string()
     }
 
+    fn write_selected_key(base: &std::path::Path, key: &str) -> [u8; 32] {
+        let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        std::fs::write(workflow_source_secret_path(base, &digest), key).unwrap();
+        digest
+    }
+
     #[sqlx::test(migrations = "../storage/migrations")]
     async fn provider_is_read_only_scoped_rotation_aware_and_never_falls_back(pool: PgPool) {
         let (base_url, mock) = mock_github().await;
@@ -237,7 +237,7 @@ mod tests {
             .path()
             .join("secrets/github-workflow-source-app.pem");
         std::fs::create_dir_all(secret_path.parent().unwrap()).unwrap();
-        std::fs::write(&secret_path, private_key()).unwrap();
+        let first_digest = write_selected_key(&secret_path, &private_key());
         let repository = PgRunRepository::new(pool);
         repository
             .save_github_app_connection(999, "target-only", &[9_u8; 32])
@@ -272,7 +272,7 @@ mod tests {
             app_slug: "source".into(),
             installation_id: Some(456),
             repositories: vec!["annymsMthd/autofactum-workflows".into()],
-            pem_sha256: [1_u8; 32],
+            pem_sha256: first_digest,
         };
         repository
             .save_github_workflow_source_app_connection(&configured)
@@ -292,13 +292,14 @@ mod tests {
             ("issues".into(), "write".into()),
             ("metadata".into(), "read".into()),
         ]);
+        let second_digest = write_selected_key(&secret_path, &private_key());
         repository
             .save_github_workflow_source_app_connection(&GithubWorkflowSourceAppConnectionRecord {
                 app_id: 123,
                 app_slug: "source-rotated".into(),
                 installation_id: Some(456),
                 repositories: vec!["annymsMthd/autofactum-workflows".into()],
-                pem_sha256: [2_u8; 32],
+                pem_sha256: second_digest,
             })
             .await
             .unwrap();
@@ -315,13 +316,14 @@ mod tests {
             ("contents".into(), "read".into()),
             ("metadata".into(), "read".into()),
         ]);
+        let third_digest = write_selected_key(&secret_path, &private_key());
         repository
             .save_github_workflow_source_app_connection(&GithubWorkflowSourceAppConnectionRecord {
                 app_id: 123,
                 app_slug: "source-rotated-again".into(),
                 installation_id: Some(456),
                 repositories: vec!["annymsMthd/autofactum-workflows".into()],
-                pem_sha256: [3_u8; 32],
+                pem_sha256: third_digest,
             })
             .await
             .unwrap();
@@ -329,6 +331,38 @@ mod tests {
             .resolve("annymsMthd/autofactum-workflows")
             .await
             .unwrap();
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
+
+        let missing_digest = [4_u8; 32];
+        repository
+            .save_github_workflow_source_app_connection(&GithubWorkflowSourceAppConnectionRecord {
+                app_id: 123,
+                app_slug: "source-missing-key".into(),
+                installation_id: Some(456),
+                repositories: vec!["annymsMthd/autofactum-workflows".into()],
+                pem_sha256: missing_digest,
+            })
+            .await
+            .unwrap();
+        assert!(
+            provider
+                .resolve("annymsMthd/autofactum-workflows")
+                .await
+                .is_err(),
+            "a missing selected key must fail closed without legacy fallback"
+        );
+        std::fs::write(
+            workflow_source_secret_path(&secret_path, &missing_digest),
+            private_key(),
+        )
+        .unwrap();
+        assert!(
+            provider
+                .resolve("annymsMthd/autofactum-workflows")
+                .await
+                .is_err(),
+            "selected key bytes must match the persisted digest"
+        );
         assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
     }
 }

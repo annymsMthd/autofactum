@@ -94,6 +94,12 @@ candidates may remain after a failed callback and are safe because no database
 record references them; reconnect/disconnect maintenance may remove them later. Keep the target-publication App limited to target repositories;
 do not add workflow repositories to that write-capable installation.
 
+The service `/ready` probe reports API/process availability separately from the
+nested automation credential-role status. This permits restore and private App
+onboarding to complete while credentials are absent. A nested automation status
+of `not_ready` still stops the worker before issue intake, comments, Run creation,
+or Run advancement; it is not permission to process work.
+
 Roll out migration 0023 and the matching image while intake is idle. Before
 resuming polling, verify the workflow-source card is `ready`, covers the exact
 configured workflow repository, the target-publication card covers the target
