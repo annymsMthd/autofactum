@@ -186,6 +186,15 @@ async fn main() -> anyhow::Result<()> {
         WorkerMode::IsolatedPrOnly => println!("autofactum isolated PR-only worker ready"),
     }
     loop {
+        if let Err(error) = harness.verify_startup_readiness().await {
+            eprintln!(
+                "worker GitHub credential role readiness failed: {}",
+                error.safe_message()
+            );
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        }
+
         match reactions.poll_once().await {
             Ok(ReactionPollOutcome::Advanced) => continue,
             Ok(ReactionPollOutcome::Idle) => {}

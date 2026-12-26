@@ -53,6 +53,8 @@ impl Fixture {
 }
 
 struct Credentials;
+impl GithubTargetPublicationCredential for Credentials {}
+
 impl GithubCredentialProvider for Credentials {
     async fn resolve(&self, repository: &str) -> Result<GithubToken, GithubOutputError> {
         assert_eq!(repository, REPO);

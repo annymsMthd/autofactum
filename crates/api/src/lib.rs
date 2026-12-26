@@ -394,28 +394,43 @@ async fn api_not_found() -> impl IntoResponse {
 
 async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> {
     sqlx::query("SELECT 1").execute(&state.pool).await?;
-    let settings = state.github_setup.local_settings().await?;
-    let github = if settings.status == "ready" {
-        serde_json::to_value(state.github_credentials.health().await?)?
-    } else {
-        json!({"status": settings.status})
+
+    let (github, github_ready) = match state.github_setup.local_settings().await {
+        Ok(settings) if settings.status == "ready" => match state.github_credentials.health().await
+        {
+            Ok(health) => (serde_json::to_value(health)?, true),
+            Err(_) => (json!({"status": "invalid"}), false),
+        },
+        Ok(settings) => (json!({"status": settings.status}), false),
+        Err(_) => (json!({"status": "invalid"}), false),
     };
-    let workflow_source_settings = state.github_workflow_source_setup.local_settings().await?;
-    let github_workflow_source = if workflow_source_settings.status == "ready" {
-        serde_json::to_value(state.github_workflow_source_credentials.health().await?)?
-    } else {
-        json!({"status": workflow_source_settings.status})
-    };
+    let (github_workflow_source, workflow_source_ready) =
+        match state.github_workflow_source_setup.local_settings().await {
+            Ok(settings) if settings.status == "ready" => {
+                match state.github_workflow_source_credentials.health().await {
+                    Ok(health) => (serde_json::to_value(health)?, true),
+                    Err(_) => (json!({"status": "invalid"}), false),
+                }
+            }
+            Ok(settings) => (json!({"status": settings.status}), false),
+            Err(_) => (json!({"status": "invalid"}), false),
+        };
     let github_merge = state.github_merge_setup.settings().await?;
     let model_provider = state.model_providers.settings().await?;
     let openclaw = state.openclaw_a2a.settings().await?;
     let automation = state.repository.load_automation_settings().await?;
     let discord = state.discord.readiness().await?;
     let discord_status = discord["status"].as_str().unwrap_or("invalid");
-    let ready = model_provider.status != "invalid"
+    let process_ready = model_provider.status != "invalid"
         && openclaw.status != "invalid"
         && !matches!(discord_status, "invalid" | "rotating")
         && github_merge.status != "invalid";
+    let automation_status = match automation {
+        None => "not_configured",
+        Some(_) if github_ready && workflow_source_ready => "ready",
+        Some(_) => "not_ready",
+    };
+    let ready = process_ready && automation_status != "not_ready";
     let status = if ready {
         StatusCode::OK
     } else {
@@ -425,13 +440,14 @@ async fn readiness(State(state): State<ApiState>) -> Result<Response, ApiError> 
         status,
         Json(json!({
             "status": if ready { "ready" } else { "not_ready" },
+            "process_status": if process_ready { "ready" } else { "not_ready" },
             "github": github,
             "github_workflow_source": github_workflow_source,
             "github_merge": github_merge,
             "model_provider": model_provider,
             "openclaw": openclaw,
             "discord": discord,
-            "automation": if automation.is_some() { json!({"status": "ready"}) } else { json!({"status": "not_configured"}) },
+            "automation": {"status": automation_status},
         })),
     )
         .into_response())
@@ -695,9 +711,17 @@ async fn disconnect_github(State(state): State<ApiState>) -> Result<Json<Value>,
 async fn github_workflow_source_settings(
     State(state): State<ApiState>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(serde_json::to_value(
-        state.github_workflow_source_setup.settings().await?,
-    )?))
+    let mut settings = state.github_workflow_source_setup.settings().await?;
+    if settings.status == "ready"
+        && state
+            .github_workflow_source_credentials
+            .health()
+            .await
+            .is_err()
+    {
+        settings.status = "invalid";
+    }
+    Ok(Json(serde_json::to_value(settings)?))
 }
 
 async fn start_github_workflow_source_setup(

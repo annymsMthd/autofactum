@@ -215,7 +215,7 @@ pub struct GovernedGithubOutput<A, C> {
     repository: PgRunRepository,
 }
 
-impl<A: GithubWriteApi, C: GithubCredentialProvider> GovernedGithubOutput<A, C> {
+impl<A: GithubWriteApi, C: GithubTargetPublicationCredential> GovernedGithubOutput<A, C> {
     #[must_use]
     pub fn new(api: Arc<A>, credentials: Arc<C>, repository: PgRunRepository) -> Self {
         Self {
@@ -932,6 +932,8 @@ mod tests {
     struct FakeCredentials {
         resolutions: AtomicUsize,
     }
+
+    impl super::GithubTargetPublicationCredential for FakeCredentials {}
 
     impl GithubCredentialProvider for FakeCredentials {
         async fn resolve(&self, _repository: &str) -> Result<GithubToken, GithubOutputError> {

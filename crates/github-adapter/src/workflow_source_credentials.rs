@@ -40,11 +40,27 @@ impl StoredGithubWorkflowSourceCredentialProvider {
 
     pub async fn health(&self) -> Result<GithubCredentialHealth, GithubOutputError> {
         let provider = self.provider().await?;
-        let repository = provider.first_repository().to_owned();
-        provider
-            .health(&repository)
+        let connection = self
+            .repository
+            .load_github_workflow_source_app_connection()
             .await
-            .map_err(|_| GithubOutputError::CredentialResolution)
+            .map_err(GithubOutputError::Storage)?
+            .ok_or(GithubOutputError::CredentialResolution)?;
+        let mut earliest_expiry = i64::MAX;
+        for repository in &connection.repositories {
+            let health = provider
+                .health(repository)
+                .await
+                .map_err(|_| GithubOutputError::CredentialResolution)?;
+            earliest_expiry = earliest_expiry.min(health.expires_at_unix);
+        }
+        if earliest_expiry == i64::MAX {
+            return Err(GithubOutputError::CredentialResolution);
+        }
+        Ok(GithubCredentialHealth {
+            status: "ready",
+            expires_at_unix: earliest_expiry,
+        })
     }
 
     async fn provider(&self) -> Result<GithubAppCredentialProvider, GithubOutputError> {
@@ -114,7 +130,7 @@ mod tests {
         Json, Router,
         extract::State,
         http::{HeaderMap, StatusCode},
-        routing::post,
+        routing::{get, post},
     };
     use rand::thread_rng;
     use rsa::{
@@ -133,6 +149,23 @@ mod tests {
     struct MockGithub {
         calls: Arc<AtomicUsize>,
         permissions: Arc<RwLock<BTreeMap<String, String>>>,
+    }
+
+    async fn installation_grant(
+        State(state): State<MockGithub>,
+        headers: HeaderMap,
+    ) -> Json<Value> {
+        let jwt = headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .unwrap();
+        assert_eq!(jwt.split('.').count(), 3);
+        Json(json!({
+            "id": 456,
+            "app_id": 123,
+            "permissions": state.permissions.read().await.clone()
+        }))
     }
 
     async fn issue_token(
@@ -171,6 +204,7 @@ mod tests {
             ]))),
         };
         let app = Router::new()
+            .route("/app/installations/{id}", get(installation_grant))
             .route("/app/installations/{id}/access_tokens", post(issue_token))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -252,9 +286,9 @@ mod tests {
         ]);
         repository
             .save_github_workflow_source_app_connection(&GithubWorkflowSourceAppConnectionRecord {
-                app_id: 124,
+                app_id: 123,
                 app_slug: "source-rotated".into(),
-                installation_id: Some(457),
+                installation_id: Some(456),
                 repositories: vec!["annymsMthd/autofactum-workflows".into()],
                 pem_sha256: [2_u8; 32],
             })
@@ -265,9 +299,9 @@ mod tests {
                 .resolve("annymsMthd/autofactum-workflows")
                 .await
                 .is_err(),
-            "a broader issued permission map must fail closed"
+            "a broader installation permission map must fail closed before token issuance"
         );
-        assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
 
         *mock.permissions.write().await = BTreeMap::from([
             ("contents".into(), "read".into()),
@@ -275,9 +309,9 @@ mod tests {
         ]);
         repository
             .save_github_workflow_source_app_connection(&GithubWorkflowSourceAppConnectionRecord {
-                app_id: 125,
+                app_id: 123,
                 app_slug: "source-rotated-again".into(),
-                installation_id: Some(458),
+                installation_id: Some(456),
                 repositories: vec!["annymsMthd/autofactum-workflows".into()],
                 pem_sha256: [3_u8; 32],
             })
@@ -287,6 +321,6 @@ mod tests {
             .resolve("annymsMthd/autofactum-workflows")
             .await
             .unwrap();
-        assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -39,7 +39,7 @@ pub struct ExactGithubPublisher<C> {
     credentials: Arc<C>,
 }
 
-impl<C: GithubCredentialProvider> ExactGithubPublisher<C> {
+impl<C: GithubTargetPublicationCredential> ExactGithubPublisher<C> {
     pub fn new(credentials: Arc<C>) -> Result<Self, ExactPrError> {
         Self::at(credentials, "https://api.github.com".into())
     }

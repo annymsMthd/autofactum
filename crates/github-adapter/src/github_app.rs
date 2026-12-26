@@ -135,6 +135,9 @@ impl GithubAppCredentialProvider {
         }
 
         let now = unix_timestamp()?;
+        if self.config.require_exact_permissions {
+            self.verify_installation_grant(now).await?;
+        }
         let mut cache = self.cache.lock().await;
         if let Some(cached) = cache.get(repository)
             && cached.expires_at - TOKEN_REFRESH_MARGIN_SECONDS > now
@@ -168,6 +171,47 @@ impl GithubAppCredentialProvider {
             .repositories
             .first()
             .expect("validated GitHub App configuration has a repository")
+    }
+
+    async fn verify_installation_grant(&self, now: i64) -> Result<(), GithubAppCredentialError> {
+        let private_key = std::fs::read(&self.config.private_key_path)
+            .map_err(|_| GithubAppCredentialError::PrivateKey)?;
+        let jwt = sign_app_jwt(self.config.app_id, &private_key, now)?;
+        let response = self
+            .client
+            .get(format!(
+                "{}/app/installations/{}",
+                self.config.api_base_url.trim_end_matches('/'),
+                self.config.installation_id
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .bearer_auth(jwt)
+            .send()
+            .await
+            .map_err(|_| GithubAppCredentialError::Http)?;
+        if response.status() != StatusCode::OK {
+            return Err(GithubAppCredentialError::InstallationRejected(
+                response.status(),
+            ));
+        }
+        let installation = response
+            .json::<InstallationGrantResponse>()
+            .await
+            .map_err(|_| GithubAppCredentialError::InvalidResponse)?;
+        if installation.id != self.config.installation_id
+            || installation.app_id != self.config.app_id
+        {
+            return Err(GithubAppCredentialError::InvalidResponse);
+        }
+        validate_permissions(
+            &installation.permissions,
+            self.config
+                .requested_permissions
+                .as_ref()
+                .unwrap_or(&required_permissions()),
+            true,
+        )
     }
 
     async fn issue_token(
@@ -263,6 +307,8 @@ pub enum GithubAppCredentialError {
     Jwt,
     #[error("GitHub App credential request failed")]
     Http,
+    #[error("GitHub rejected installation grant inspection with status {0}")]
+    InstallationRejected(StatusCode),
     #[error("GitHub rejected installation-token issuance with status {0}")]
     IssuanceRejected(StatusCode),
     #[error("GitHub installation-token response was invalid")]
@@ -287,6 +333,14 @@ struct InstallationTokenRequest<'a> {
     repositories: [&'a str; 1],
     #[serde(skip_serializing_if = "Option::is_none")]
     permissions: Option<&'a BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+struct InstallationGrantResponse {
+    id: u64,
+    app_id: u64,
+    #[serde(default)]
+    permissions: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]

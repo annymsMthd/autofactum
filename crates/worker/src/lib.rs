@@ -24,11 +24,10 @@ use std::{
 
 use autofactum_domain::{BlueprintVersionId, RunId, RunStatus};
 use autofactum_github_adapter::{
-    CredentialedGithubIssueIntake, FileChange, GithubCredentialProvider,
-    GithubPullRequestReviewApi, GithubRepositoryReader, GithubTargetPublicationCredential,
-    GithubWorkflowSourceCredential, GithubWriteApi, GovernedGithubOutput, HttpGithubWriteApi,
-    PullRequestApprovalPolicy, PullRequestPlan, StoredGithubCredentialProvider,
-    StoredGithubWorkflowSourceCredentialProvider,
+    CredentialedGithubIssueIntake, FileChange, GithubPullRequestReviewApi, GithubRepositoryReader,
+    GithubTargetPublicationCredential, GithubWorkflowSourceCredential, GithubWriteApi,
+    GovernedGithubOutput, HttpGithubWriteApi, PullRequestApprovalPolicy, PullRequestPlan,
+    StoredGithubCredentialProvider, StoredGithubWorkflowSourceCredentialProvider,
 };
 use autofactum_model_provider::openclaw_a2a::OpenClawA2aService;
 use autofactum_storage::{

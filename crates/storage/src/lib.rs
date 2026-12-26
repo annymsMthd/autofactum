@@ -2069,35 +2069,51 @@ impl PgRunRepository {
 
     pub async fn set_github_workflow_source_installation(
         &self,
+        expected_app_id: i64,
+        expected_pem_sha256: &[u8; 32],
         installation_id: i64,
     ) -> Result<(), StoreError> {
         let factory_id = self.factory_id().await?;
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE github_workflow_source_app_connections
              SET installation_id = $2, repositories = '[]'::jsonb, updated_at = now()
-             WHERE factory_id = $1 AND role = 'workflow-source' AND singleton = true",
+             WHERE factory_id = $1 AND role = 'workflow-source' AND singleton = true
+               AND app_id = $3 AND pem_sha256 = $4",
         )
         .bind(factory_id.into_uuid())
         .bind(installation_id)
+        .bind(expected_app_id)
+        .bind(expected_pem_sha256.as_slice())
         .execute(&self.pool)
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::InvalidGithubConnection);
+        }
         Ok(())
     }
 
     pub async fn set_github_workflow_source_repositories(
         &self,
+        expected_app_id: i64,
+        expected_pem_sha256: &[u8; 32],
         repositories: &[String],
     ) -> Result<(), StoreError> {
         let factory_id = self.factory_id().await?;
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE github_workflow_source_app_connections
              SET repositories = $2, updated_at = now()
-             WHERE factory_id = $1 AND role = 'workflow-source' AND singleton = true",
+             WHERE factory_id = $1 AND role = 'workflow-source' AND singleton = true
+               AND app_id = $3 AND pem_sha256 = $4",
         )
         .bind(factory_id.into_uuid())
         .bind(serde_json::to_value(repositories).map_err(|_| StoreError::InvalidGithubConnection)?)
+        .bind(expected_app_id)
+        .bind(expected_pem_sha256.as_slice())
         .execute(&self.pool)
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::InvalidGithubConnection);
+        }
         Ok(())
     }
 

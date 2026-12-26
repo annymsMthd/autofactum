@@ -92,7 +92,7 @@ do not add workflow repositories to that write-capable installation.
 Roll out migration 0023 and the matching image while intake is idle. Before
 resuming polling, verify the workflow-source card is `ready`, covers the exact
 configured workflow repository, the target-publication card covers the target
-repository, and the two cards identify different Apps and key digests. A
+repository, and Factory Floor reports that the two roles use distinct Apps and protected keys. A
 missing installation, missing repository, role collision, broader token
 permission response, or unreadable key produces the sanitized readiness error
 `GitHub workflow-source and target credential roles are not ready` before issue

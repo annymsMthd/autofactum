@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use autofactum_github_adapter::{
-    ExactCandidatePr, ExactGithubPublisher, ExactPrError, ExactPrState, GithubCredentialProvider,
+    ExactCandidatePr, ExactGithubPublisher, ExactPrError, ExactPrState,
+    GithubTargetPublicationCredential,
 };
 
 use super::{ArtifactPrObservation, ArtifactPullRequest, HandoffError};
@@ -10,7 +11,7 @@ use super::{ArtifactPrObservation, ArtifactPullRequest, HandoffError};
 /// deployed workflow. Use through the verified candidate's governed handoff.
 pub struct GithubArtifactPrProvider<C>(ExactGithubPublisher<C>);
 
-impl<C: GithubCredentialProvider> GithubArtifactPrProvider<C> {
+impl<C: GithubTargetPublicationCredential> GithubArtifactPrProvider<C> {
     pub fn new(credentials: Arc<C>) -> Result<Self, HandoffError> {
         ExactGithubPublisher::new(credentials)
             .map(Self)
@@ -46,7 +47,7 @@ fn exact(action: &ArtifactPullRequest) -> ExactCandidatePr<'_> {
     }
 }
 
-impl<C: GithubCredentialProvider> GithubArtifactPrProvider<C> {
+impl<C: GithubTargetPublicationCredential> GithubArtifactPrProvider<C> {
     pub(crate) async fn observe(
         &self,
         action: &ArtifactPullRequest,

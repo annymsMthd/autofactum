@@ -1,4 +1,5 @@
 use super::{isolated_docker::Trial, *};
+use autofactum_github_adapter::GithubCredentialProvider;
 use autofactum_github_adapter::{GithubOutputError, GithubToken};
 use axum::{
     body::to_bytes,

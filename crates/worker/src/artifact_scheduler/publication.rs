@@ -28,7 +28,7 @@ pub(crate) fn candidate_pr_node<'a>(
     .then_some(pr)
 }
 
-impl<A, S, T: GithubCredentialProvider> Harness<A, S, T> {
+impl<A, S, T: GithubTargetPublicationCredential> Harness<A, S, T> {
     pub(crate) async fn advance_artifact_pr(
         &self,
         run: &RunRecord,
@@ -237,7 +237,7 @@ struct AuthorizedProvider<'a, C> {
     linked: Option<&'a provision::LinkedEvidence>,
 }
 
-impl<C: GithubCredentialProvider> AuthorizedProvider<'_, C> {
+impl<C: GithubTargetPublicationCredential> AuthorizedProvider<'_, C> {
     async fn verify(&self, action: &ArtifactPullRequest) -> Result<(), HandoffError> {
         Box::pin(self.verify_authority(action, false)).await
     }
@@ -360,7 +360,7 @@ impl<C: GithubCredentialProvider> AuthorizedProvider<'_, C> {
     }
 }
 
-impl<C: GithubCredentialProvider> ArtifactPrProvider for AuthorizedProvider<'_, C> {
+impl<C: GithubTargetPublicationCredential> ArtifactPrProvider for AuthorizedProvider<'_, C> {
     async fn observe(
         &self,
         action: &ArtifactPullRequest,

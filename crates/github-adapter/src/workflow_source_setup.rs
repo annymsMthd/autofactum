@@ -136,6 +136,7 @@ impl GithubWorkflowSourceSetupService {
             return Err(GithubSetupError::InvalidGithubResponse);
         }
 
+        let previous_secret = std::fs::read(&self.secret_path).ok();
         write_secret_atomically(&self.secret_path, converted.pem.as_bytes())?;
         let connection = GithubWorkflowSourceAppConnectionRecord {
             app_id: i64::try_from(converted.id)
@@ -150,7 +151,14 @@ impl GithubWorkflowSourceSetupService {
             .save_github_workflow_source_app_connection(&connection)
             .await
         {
-            let _ = std::fs::remove_file(&self.secret_path);
+            match previous_secret {
+                Some(secret) => {
+                    let _ = write_secret_atomically(&self.secret_path, &secret);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&self.secret_path);
+                }
+            }
             return Err(error.into());
         }
 
@@ -197,8 +205,17 @@ impl GithubWorkflowSourceSetupService {
         if installation.id != installation_id || installation.app_id != app_id {
             return Err(GithubSetupError::InstallationMismatch);
         }
+        let expected_permissions = BTreeMap::from([
+            ("contents".to_owned(), "read".to_owned()),
+            ("metadata".to_owned(), "read".to_owned()),
+        ]);
+        if installation.permissions != expected_permissions {
+            return Err(GithubSetupError::UnexpectedTokenPermissions);
+        }
         self.repository
             .set_github_workflow_source_installation(
+                connection.app_id,
+                &connection.pem_sha256,
                 i64::try_from(installation_id)
                     .map_err(|_| GithubSetupError::InvalidGithubResponse)?,
             )
@@ -250,6 +267,11 @@ impl GithubWorkflowSourceSetupService {
         if selected.is_empty() {
             return Err(GithubSetupError::RepositorySelectionRequired);
         }
+        let connection = self
+            .repository
+            .load_github_workflow_source_app_connection()
+            .await?
+            .ok_or(GithubSetupError::NotConfigured)?;
         let available = self
             .available_repositories()
             .await?
@@ -259,7 +281,11 @@ impl GithubWorkflowSourceSetupService {
             return Err(GithubSetupError::RepositoryNotInstalled);
         }
         self.repository
-            .set_github_workflow_source_repositories(&selected.into_iter().collect::<Vec<_>>())
+            .set_github_workflow_source_repositories(
+                connection.app_id,
+                &connection.pem_sha256,
+                &selected.into_iter().collect::<Vec<_>>(),
+            )
             .await?;
         Ok(())
     }
@@ -382,6 +408,8 @@ struct ManifestConversion {
 struct InstallationResponse {
     id: u64,
     app_id: u64,
+    #[serde(default)]
+    permissions: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -493,7 +521,11 @@ mod tests {
 
     async fn installation(headers: HeaderMap) -> Json<Value> {
         assert_bearer_jwt(&headers);
-        Json(json!({"id": 789, "app_id": 123}))
+        Json(json!({
+            "id": 789,
+            "app_id": 123,
+            "permissions": {"contents": "read", "metadata": "read"}
+        }))
     }
 
     async fn token(headers: HeaderMap, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
