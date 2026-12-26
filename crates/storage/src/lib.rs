@@ -2076,7 +2076,12 @@ impl PgRunRepository {
         let factory_id = self.factory_id().await?;
         let result = sqlx::query(
             "UPDATE github_workflow_source_app_connections
-             SET installation_id = $2, repositories = '[]'::jsonb, updated_at = now()
+             SET installation_id = $2,
+                 repositories = CASE
+                     WHEN installation_id IS DISTINCT FROM $2 THEN '[]'::jsonb
+                     ELSE repositories
+                 END,
+                 updated_at = now()
              WHERE factory_id = $1 AND role = 'workflow-source' AND singleton = true
                AND app_id = $3 AND pem_sha256 = $4",
         )
@@ -2096,6 +2101,7 @@ impl PgRunRepository {
         &self,
         expected_app_id: i64,
         expected_pem_sha256: &[u8; 32],
+        expected_installation_id: i64,
         repositories: &[String],
     ) -> Result<(), StoreError> {
         let factory_id = self.factory_id().await?;
@@ -2103,12 +2109,13 @@ impl PgRunRepository {
             "UPDATE github_workflow_source_app_connections
              SET repositories = $2, updated_at = now()
              WHERE factory_id = $1 AND role = 'workflow-source' AND singleton = true
-               AND app_id = $3 AND pem_sha256 = $4",
+               AND app_id = $3 AND pem_sha256 = $4 AND installation_id = $5",
         )
         .bind(factory_id.into_uuid())
         .bind(serde_json::to_value(repositories).map_err(|_| StoreError::InvalidGithubConnection)?)
         .bind(expected_app_id)
         .bind(expected_pem_sha256.as_slice())
+        .bind(expected_installation_id)
         .execute(&self.pool)
         .await?;
         if result.rows_affected() != 1 {

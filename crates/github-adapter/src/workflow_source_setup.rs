@@ -334,6 +334,9 @@ impl GithubWorkflowSourceSetupService {
             .set_github_workflow_source_repositories(
                 connection.app_id,
                 &connection.pem_sha256,
+                connection
+                    .installation_id
+                    .ok_or(GithubSetupError::InstallationRequired)?,
                 &selected.into_iter().collect::<Vec<_>>(),
             )
             .await?;
@@ -758,6 +761,17 @@ mod tests {
             settings_after_put.repositories,
             vec!["annymsMthd/autofactum-workflows"]
         );
+        service.verify_installation(789).await.unwrap();
+        assert_eq!(service.local_settings().await.unwrap().status, "ready");
+        assert_eq!(
+            repository
+                .load_github_workflow_source_app_connection()
+                .await
+                .unwrap()
+                .unwrap()
+                .repositories,
+            vec!["annymsMthd/autofactum-workflows"]
+        );
         assert!(
             service
                 .set_repositories(vec!["annymsMthd/not-installed".into()])
@@ -772,6 +786,22 @@ mod tests {
         assert_eq!(
             preserved.repositories,
             vec!["annymsMthd/autofactum-workflows"]
+        );
+        repository
+            .set_github_workflow_source_installation(123, &source.pem_sha256, 790)
+            .await
+            .unwrap();
+        assert!(
+            repository
+                .set_github_workflow_source_repositories(
+                    123,
+                    &source.pem_sha256,
+                    789,
+                    &["annymsMthd/autofactum-workflows".into()],
+                )
+                .await
+                .is_err(),
+            "a selection validated for an old installation must not bind to a new one"
         );
 
         service.disconnect().await.unwrap();
