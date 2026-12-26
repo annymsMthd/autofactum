@@ -1315,11 +1315,13 @@ impl PgRunRepository {
         intake: &[u8; 32],
     ) -> Result<(), StoreError> {
         let factory_id = self.factory_id().await?;
+        // Both the primary key and the factory-scoped key arbitrate concurrent
+        // inserts. The scoped verification below still requires the pinned digest.
         sqlx::query(
             "INSERT INTO candidate_test_intakes (run_id, node_id, intake_sha256, factory_id)
              SELECT run_id, node_id, $4, factory_id FROM node_executions
              WHERE factory_id = $1 AND run_id = $2 AND node_id = $3 AND status = 'pending'
-             ON CONFLICT (factory_id, run_id, node_id) DO NOTHING",
+             ON CONFLICT DO NOTHING",
         )
         .bind(factory_id.into_uuid())
         .bind(run_id.into_uuid())
