@@ -112,8 +112,9 @@ impl Trial {
                 "changes": if mixed { json!([
                     {"kind":"add", "path": "crates/domain/src/bin/mixed_validation_rehearsal.rs",
                      "content": "fn main() {}\n"},
-                    {"kind":"add", "path": "crates/storage/migrations/0099_mixed_validation_rehearsal.sql",
-                     "content": "SELECT 1;\n"}
+                    {"kind":"replace", "path": "crates/storage/migrations/0022_default_factory_ownership.sql",
+                     "content": format!("{}\nCOMMENT ON FUNCTION autofactum_default_factory_id() IS 'Disposable mixed validation fixture';\n",
+                        fs::read_to_string(source.join("crates/storage/migrations/0022_default_factory_ownership.sql")).unwrap())}
                 ]) } else { json!([{"kind":"add", "path":"frontend/src/docker-preflight-fixture.ts",
                              "content":"export const dockerPreflightFixture = true;\n"}]) }
             }))
@@ -472,7 +473,7 @@ impl Trial {
             grant["profile"] = json!(fixture.grant.profile);
             grant["textPaths"] = json!([
                 "crates/domain/src/bin/mixed_validation_rehearsal.rs",
-                "crates/storage/migrations/0099_mixed_validation_rehearsal.sql"
+                "crates/storage/migrations/0022_default_factory_ownership.sql"
             ]);
         }
         let mut provision = CandidateProvision::open(root).unwrap();
@@ -1120,7 +1121,11 @@ async fn artifact_scheduler_rust_sql_v1_real_and_restart(pool: PgPool) {
     drift["evidence"]["sql"]["commandSha256"] = json!("0".repeat(64));
     trial.record("result.json", &drift);
     assert!(!trial.binary(&pool, profile).await.status.success());
-    fs::remove_file(result_path).unwrap();
+    fs::remove_file(&result_path).unwrap();
+    trial.record(
+        "result.json",
+        &serde_json::from_slice::<Value>(&result_raw).unwrap(),
+    );
     fs::remove_file(trial.source_grant.as_ref().unwrap()).unwrap();
     assert!(!trial.binary(&pool, profile).await.status.success());
     assert_eq!(trial.receipt().await.unwrap(), proof);

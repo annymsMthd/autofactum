@@ -569,7 +569,7 @@ mod tests {
                 "hello.txt"
                     | "frontend/src/docker-preflight-fixture.ts"
                     | "crates/domain/src/bin/mixed_validation_rehearsal.rs"
-                    | "crates/storage/migrations/0099_mixed_validation_rehearsal.sql"
+                    | "crates/storage/migrations/0022_default_factory_ownership.sql"
             ) && self.0.load(Ordering::SeqCst)
         }
 

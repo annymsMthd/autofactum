@@ -1,6 +1,6 @@
 # Task 2.3 receipt binding evidence
 
-Status: legacy LightweightV1 scheduler evidence only; this did not execute RustSqlV1 or establish mixed receipt acceptance. Task 2.3 remains open pending isolated operator-backed mixed proof.
+The original evidence below covers legacy LightweightV1 only and did not establish mixed receipt acceptance. The separate mixed proof follows.
 
 This is sanitized acceptance evidence for task 2.3. It does not authorize a
 live Factory Run or publication.
@@ -93,3 +93,42 @@ the disposable `autofactum-rust-*` / `autofactum-sql-*` containers and socket
 volumes, identify the failed attempt before removing only its resources, and
 verify container/volume removal. A new approved Run and slot are required for
 another attempt. Never point a validator at a live database.
+
+### Disposable fixture notes
+
+The first mixed rehearsal added migration `0099`. Independent SQL fixtures
+passed, but the locked Rust suite rejected it: two existing storage tests
+require the embedded migration sequence to be exactly 1–22. The coordinator
+failed closed; this is not mixed acceptance evidence. The success fixture
+instead edits migration 22 only in the disposable candidate (adds a PostgreSQL
+function comment) and adds a Rust binary. This does not endorse rewriting
+previously deployed migrations. No production migration or test assertions were
+changed.
+
+### Verified mixed acceptance
+
+- `artifact_scheduler_rust_sql_v1_real_and_restart` passed using the built
+  worker binary, real coordinator and adapter, independently pinned checkout,
+  preloaded Docker validator/PostgreSQL images, and a separate disposable
+  PostgreSQL database for scheduler state. No live Run or provider was used.
+- Both validators reported synthetic commit
+  `3404176a57fef93ea225175a13f26c913a419d6a`, tree
+  `a86b94e20bb56f6f5974861e5d883a716636654e`, and matching history
+  bundle SHA-256 `164bc35913bda423aad8359dfd2383207be05da293414ab2404f934115263ed1`.
+  The result matched the two versioned profile, suite and command pins in
+  `rust-sql-handoff-v1.json`.
+- Rust fmt, offline locked Clippy, and locked workspace tests passed
+  (377.405s, 6,166,183,936 validator peak bytes, 15 peak validator PIDs,
+  zero OOM kills). SQL fresh, populated upgrade, same-database repeat and
+  rollback passed using the independently trusted fixtures (86.682s,
+  1,576,570,880 validator peak bytes, 15 peak validator PIDs, zero OOM kills).
+  The SQL validator observed only its disposable bootstrap database remaining
+  before teardown. No rehearsal containers or validator socket volumes remained.
+- A new coordinator/worker process recovered the same database receipt.
+  Wrong-profile reconciliation, cross-Run result replay, command drift and
+  source grant revocation were denied. A matching claim without a result
+  produced neither an automatic dispatch nor a successful test receipt.
+- Local regressions: 38 scheduler tests and 62 Python tests passed;
+  formatting, worker Clippy and whitespace checks passed. The mixed route
+  remains offline-only; production workflow/PR rehearsal and reviewed delivery
+  remain tasks 3.1 and 3.2.
