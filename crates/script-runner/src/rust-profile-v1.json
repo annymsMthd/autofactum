@@ -1,0 +1,62 @@
+{
+  "backend": "docker-offline-rust-v1",
+  "image_id": "sha256:4741e2c519579d44a174a5e64b4104dbd1ad73b7a9c53733131db4838ae3be3e",
+  "postgres_image_id": "sha256:14ade0acda6af2a51c3d6710bc2b8a16f12e58eb147907ec754ae7c332cb8178",
+  "rust": "1.92.0",
+  "cargo": "1.92.0",
+  "toolchain_tree_sha256": "a6e400a5f2c9e590c49235d219b7c947924356eef19ef7450667ab0817f1b231",
+  "rustc_sha256": "028fd60b0e0add5505c661cd3ccde91393d615c8729bd95d94ab1e91409b36a1",
+  "cargo_sha256": "310fa46c7903259368c0df3dbb3f4f52759563f3c9ce53b500404b7741fb6860",
+  "rustfmt_sha256": "2a1ae71b599f526001047200fa59ca0e0276d013cab9e75da6f8a2a150182575",
+  "clippy_driver_sha256": "d05a48eff04aaa0f43f86724e22bea07156a6f1291d93cc1d047114eaea3123a",
+  "cargo_lock_sha256": "148d0f9b2adadf7056530a72de4996d7ec97cce4aee7ef961f6f8a782fbdc042",
+  "rust_toolchain_sha256": "1d76a06616a42a984bad672eeb24ca39a0496e95a8b624e21df0d420d1557734",
+  "command": [
+    [
+      "cargo",
+      "fmt",
+      "--check"
+    ],
+    [
+      "cargo",
+      "clippy",
+      "--offline",
+      "--locked",
+      "--workspace",
+      "--all-targets",
+      "--all-features",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    [
+      "cargo",
+      "test",
+      "--offline",
+      "--locked",
+      "--workspace",
+      "--all-features"
+    ]
+  ],
+  "cpu_quota": 2,
+  "memory_bytes": 8589934592,
+  "swap_bytes": 0,
+  "pids": 384,
+  "work_tmpfs_bytes": 8589934592,
+  "shm_bytes": 67108864,
+  "postgres_cpu_quota": 0.5,
+  "postgres_memory_bytes": 1073741824,
+  "postgres_pids": 128,
+  "postgres_shm_bytes": 67108864,
+  "output_limit_bytes": 4194304,
+  "deadline_seconds": 900,
+  "kill_grace_seconds": 20,
+  "cleanup_seconds": 60,
+  "network": "none",
+  "source": "read-only exact Git archive plus credential-free complete history bundle",
+  "dependency_cache": "read-only Cargo registry without credentials",
+  "image_root": "read-only",
+  "user": "1000:1000",
+  "capabilities": "none",
+  "no_new_privileges": true
+}

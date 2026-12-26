@@ -3,7 +3,7 @@
 - [x] 1.2 Implement trusted capability preflight and artifact scope recheck with negative tests.
 
 ## 2. Validation
-- [ ] 2.1 Pin offline Rust formatting, Clippy and locked workspace tests with measured limits.
+- [x] 2.1 Pin offline Rust formatting, Clippy and locked workspace tests with measured limits.
 - [ ] 2.2 Exercise SQL against empty and populated disposable databases, verify reruns, failure rollback and cleanup.
 - [ ] 2.3 Bind results to the authorized Run and tested tree; test denied reuse and interrupted jobs.
 

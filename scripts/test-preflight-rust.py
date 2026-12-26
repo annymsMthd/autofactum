@@ -1,0 +1,148 @@
+from pathlib import Path
+import json, runpy, subprocess, sys, tempfile, time, unittest
+from unittest.mock import Mock, patch
+
+M=runpy.run_path(str(Path(__file__).with_name("preflight-rust.py")))
+METRICS=(b"AUTOFACUM_METRIC memory_peak_bytes=100\n"
+         b"AUTOFACUM_METRIC pids_peak=4\n"
+         b"AUTOFACUM_METRIC cpu_throttled=2\n"
+         b"AUTOFACUM_METRIC oom_kill=0\n")
+
+class RustPreflightTest(unittest.TestCase):
+    def test_policy_pins_offline_locked_commands_and_limits(self):
+        p=M["policy"](); self.assertEqual(p["network"],"none"); self.assertEqual(p["swap_bytes"],0)
+        self.assertEqual(p["source"],"read-only exact Git archive plus credential-free complete history bundle")
+        self.assertEqual(p["command"][1][1:3],["clippy","--offline"])
+        self.assertIn("--locked",p["command"][1]); self.assertIn("--locked",p["command"][2])
+        self.assertEqual(p["postgres_memory_bytes"],1073741824)
+        self.assertEqual(p["postgres_pids"],128)
+        self.assertEqual(p["toolchain_tree_sha256"],M["tree_digest"](M["TOOLCHAIN"]))
+        self.assertEqual(p["cleanup_seconds"],60)
+        self.assertGreater(p["output_limit_bytes"],0)
+
+    def test_complete_toolchain_digest_detects_file_mode_and_symlink_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); binary=root/"rustdoc"; binary.write_bytes(b"one"); binary.chmod(0o755)
+            link=root/"current"; link.symlink_to("rustdoc")
+            original=M["tree_digest"](root)
+            binary.write_bytes(b"two"); self.assertNotEqual(original,M["tree_digest"](root))
+            changed=M["tree_digest"](root); binary.chmod(0o644); self.assertNotEqual(changed,M["tree_digest"](root))
+            changed=M["tree_digest"](root); link.unlink(); link.symlink_to("missing"); self.assertNotEqual(changed,M["tree_digest"](root))
+
+    def test_policy_rejects_command_drift(self):
+        original=json.loads(M["POLICY_PATH"].read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"policy.json"; original["command"]=[["cargo","test"]]; path.write_text(json.dumps(original))
+            with patch.dict(M["policy"].__globals__,POLICY_PATH=path):
+                with self.assertRaisesRegex(M["Denied"],"command drift"): M["policy"]()
+
+    def test_snapshot_is_exact_tree_and_denies_other_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest=Path(tmp)/"snapshot"; dest.mkdir(); commit,tree=M["snapshot"](M["ROOT"],"HEAD",dest)
+            self.assertRegex(commit,"^[a-f0-9]{40}$")
+            self.assertEqual(tree,M["git"](M["ROOT"],"rev-parse","HEAD^{tree}").strip().decode())
+            self.assertFalse((dest/".git").exists())
+            with self.assertRaisesRegex(M["Denied"],"only this repository"): M["snapshot"](Path(tmp),"HEAD",dest)
+
+    def test_history_bundle_is_complete_and_has_no_remote_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle=Path(tmp)/"history.bundle"
+            sha=M["history_bundle"](M["ROOT"],"HEAD",bundle)
+            self.assertEqual(sha,M["digest"](bundle))
+            checkout=Path(tmp)/"checkout"; checkout.mkdir()
+            M["subprocess"].run(["git","-C",str(checkout),"init","--quiet"],check=True)
+            M["subprocess"].run(["git","-C",str(checkout),"fetch","--quiet",str(bundle),"HEAD"],check=True)
+            self.assertEqual(M["git"](checkout,"rev-parse","FETCH_HEAD").strip(),M["git"](M["ROOT"],"rev-parse","HEAD").strip())
+            self.assertEqual(M["git"](checkout,"remote"),b"")
+
+    def test_bounded_runner_stops_output_overflow_before_process_exit(self):
+        command=[sys.executable,"-c","import sys,time; sys.stdout.write('x'*1000000); sys.stdout.flush(); time.sleep(5)"]
+        started=time.monotonic()
+        with self.assertRaisesRegex(M["Denied"],"output cap exceeded"):
+            M["run_bounded"](command,None,4096,5,0.1)
+        self.assertLess(time.monotonic()-started,2)
+
+    def test_bounded_runner_enforces_deadline_then_grace(self):
+        started=time.monotonic()
+        with self.assertRaisesRegex(M["Denied"],"timed out"):
+            M["run_bounded"]([sys.executable,"-c","import time; time.sleep(5)"],None,4096,0.05,0.05)
+        elapsed=time.monotonic()-started
+        self.assertGreaterEqual(elapsed,0.05); self.assertLess(elapsed,1)
+
+    def test_bounded_runner_returns_command_failure_and_bounded_output(self):
+        result=M["run_bounded"]([sys.executable,"-c","import sys; print('failed'); sys.exit(7)"],None,4096,2,0.1)
+        self.assertEqual(result.returncode,7); self.assertIn(b"failed",result.stdout)
+        self.assertLessEqual(len(result.stdout),4096)
+
+    def test_metrics_fail_closed_when_missing_duplicate_or_invalid(self):
+        self.assertEqual(M["parse_metrics"](METRICS)["memory_peak_bytes"],100)
+        for output in (b"",METRICS+METRICS.splitlines(keepends=True)[0],METRICS.replace(b"pids_peak=4",b"pids_peak=bad")):
+            with self.assertRaises(M["Denied"]): M["parse_metrics"](output)
+
+    def test_resource_breaches_and_oom_are_denied(self):
+        metrics=M["parse_metrics"](METRICS)
+        M["validate_metrics"](metrics,100,4,"test")
+        for changed,message in ((dict(metrics,memory_peak_bytes=101),"memory"),
+                                (dict(metrics,pids_peak=5),"PID"),
+                                (dict(metrics,oom_kill=1),"OOM")):
+            with self.assertRaisesRegex(M["Denied"],message):
+                M["validate_metrics"](changed,100,4,"test")
+
+    def test_operation_timeout_reserves_cleanup_budget(self):
+        with patch.object(M["time"],"monotonic",return_value=100):
+            self.assertEqual(M["operation_timeout"](200,reserve=60,cap=900),40)
+            with self.assertRaisesRegex(M["Denied"],"deadline exceeded"):
+                M["operation_timeout"](150,reserve=60,cap=900)
+
+    def test_missing_pinned_image_is_denied(self):
+        missing=subprocess.CompletedProcess([],1,"","not found")
+        with patch.object(M["subprocess"],"run",return_value=missing):
+            with self.assertRaisesRegex(M["Denied"],"pinned image unavailable"):
+                M["inspect"]("sha256:"+"0"*64,time.monotonic()+5)
+
+    def test_cleanup_removes_and_verifies_validator_sidecar_and_volume(self):
+        calls=[]
+        def record(command,**kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(command,0,"","")
+        with patch.object(M["subprocess"],"run",side_effect=record):
+            M["cleanup_resources"]("validator","postgres","socket",time.monotonic()+10)
+        self.assertEqual(calls,[["docker","rm","-f","validator"],
+                                ["docker","ps","-a","--filter","name=^/validator$","--format","{{.Names}}"],
+                                ["docker","rm","-f","postgres"],
+                                ["docker","ps","-a","--filter","name=^/postgres$","--format","{{.Names}}"],
+                                ["docker","volume","rm","-f","socket"],
+                                ["docker","volume","ls","--filter","name=^socket$","--format","{{.Name}}"]])
+
+    def test_cleanup_denies_when_resource_remains(self):
+        def remains(command,**kwargs):
+            stdout="validator\n" if command[:3]==["docker","ps","-a"] and any("validator" in part for part in command) else ""
+            return subprocess.CompletedProcess(command,0,stdout,"")
+        with patch.object(M["subprocess"],"run",side_effect=remains):
+            with self.assertRaisesRegex(M["Denied"],"resource remains: validator"):
+                M["cleanup_resources"]("validator","postgres","socket",time.monotonic()+10)
+
+    def test_cleanup_denies_when_docker_verification_fails(self):
+        def daemon_error(command,**kwargs): return subprocess.CompletedProcess(command,1,"","daemon unavailable")
+        with patch.object(M["subprocess"],"run",side_effect=daemon_error):
+            with self.assertRaisesRegex(M["Denied"],"cleanup verification failed: validator"):
+                M["cleanup_resources"]("validator","postgres","socket",time.monotonic()+10)
+
+    def test_execute_cleans_resources_when_sidecar_setup_fails(self):
+        p=M["policy"](); cleanup=Mock()
+        def fake_snapshot(repo,commit,dest): return ("a"*40,"b"*40)
+        def fake_history(repo,commit,dest): dest.write_bytes(b"bundle"); return "c"*64
+        def fake_run(command,**kwargs):
+            if command[:3]==["docker","volume","create"]:
+                return subprocess.CompletedProcess(command,0)
+            if command[:3]==["docker","run","-d"]:
+                raise subprocess.CalledProcessError(1,command)
+            raise AssertionError(command)
+        replacements={"policy":lambda:p,"inspect":lambda image,deadline:None,"snapshot":fake_snapshot,
+                      "history_bundle":fake_history,"cleanup_resources":cleanup}
+        with patch.dict(M["execute"].__globals__,replacements), patch.object(M["subprocess"],"run",side_effect=fake_run):
+            with self.assertRaises(subprocess.CalledProcessError): M["execute"](M["ROOT"],"HEAD")
+        cleanup.assert_called_once()
+        self.assertEqual(len(cleanup.call_args.args),4)
+
+if __name__=="__main__": unittest.main()
