@@ -566,7 +566,10 @@ mod tests {
         fn allows_text_path(&self, _: &str, path: &str) -> bool {
             matches!(
                 path,
-                "hello.txt" | "frontend/src/docker-preflight-fixture.ts"
+                "hello.txt"
+                    | "frontend/src/docker-preflight-fixture.ts"
+                    | "crates/domain/src/bin/mixed_validation_rehearsal.rs"
+                    | "crates/storage/migrations/0099_mixed_validation_rehearsal.sql"
             ) && self.0.load(Ordering::SeqCst)
         }
 

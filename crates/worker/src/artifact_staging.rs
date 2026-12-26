@@ -98,7 +98,7 @@ impl VerifiedCandidate {
         Ok(hex(&Sha256::digest(encode(&self.receipt)?)))
     }
 
-    pub(crate) fn offline_frontend_tree(&self) -> Result<String, StagingError> {
+    pub(crate) fn verify_offline_receipt(&self) -> Result<(), StagingError> {
         verify_objects(&self.git_dir, &self.receipt)?;
         let receipt_path = self
             .git_dir
@@ -114,6 +114,32 @@ impl VerifiedCandidate {
         {
             return Err(StagingError::InvalidCandidate);
         }
+        Ok(())
+    }
+
+    /// Compute (without writing) the commit both mixed validators must test.
+    /// The publication tree is unchanged; the message binds the attempt.
+    pub(crate) fn offline_mixed_commit(
+        &self,
+        grant_id: uuid::Uuid,
+        receipt_sha256: &str,
+    ) -> Result<String, StagingError> {
+        self.verify_offline_receipt()?;
+        let body = format!(
+            "tree {}\nparent {}\n\
+             author Candidate <candidate@invalid> 946684800 +0000\n\
+             committer Candidate <candidate@invalid> 946684800 +0000\n\n\
+             Exact staged candidate {grant_id} {receipt_sha256}\n",
+            self.receipt.tree_sha(),
+            self.receipt.base_sha(),
+        );
+        let mut cmd = repo(&self.git_dir);
+        cmd.args(["hash-object", "-t", "commit", "--stdin"]);
+        parse_oid(run(cmd, Some(body.as_bytes()))?)
+    }
+
+    pub(crate) fn offline_frontend_tree(&self) -> Result<String, StagingError> {
+        self.verify_offline_receipt()?;
         oid(
             &self.git_dir,
             &format!("{}:frontend", self.receipt.tree_sha),

@@ -36,30 +36,53 @@ impl Trial {
             digest_json(&serde_json::to_value(&fixture.bundle).unwrap()).unwrap();
         fixture.grant.validation = super::super::validation_scope::Capability::FrontendV1;
         let source = &fixture.grant.local_repository;
-        let archive = Command::new("git")
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .args([
-                "archive",
-                "363cf792425939954cd24e9c0a50b1823045a430",
-                "frontend",
-            ])
-            .output()
-            .unwrap();
-        assert!(archive.status.success());
-        let mut tar = Command::new("/usr/bin/tar")
-            .current_dir(source)
-            .args(["-xf", "-"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        tar.stdin
-            .take()
-            .unwrap()
-            .write_all(&archive.stdout)
-            .unwrap();
-        assert!(tar.wait().unwrap().success());
-        git(source, &["add", "."]);
-        git(source, &["commit", "-m", "pinned frontend"]);
+        let mixed = profile == OfflineDockerProfile::RustSql;
+        if mixed {
+            fixture.bundle.workflow.metadata.annotations.insert(
+                "autofactum.dev/candidate-validation".into(),
+                "rust-sql-v1".into(),
+            );
+            fixture.grant.blueprint_sha256 =
+                digest_json(&serde_json::to_value(&fixture.bundle).unwrap()).unwrap();
+            fixture.grant.validation = validation_scope::Capability::RustSqlV1;
+            fixture.grant.profile = autofactum_script_runner::CandidateProfile::RustSql.identity();
+            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            git(
+                source,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    repo.to_str().unwrap(),
+                    "4910ca7c63a2e4b2ba7b5024140904d88e791a86",
+                ],
+            );
+            git(source, &["checkout", "--detach", "FETCH_HEAD"]);
+        } else {
+            let archive = Command::new("git")
+                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+                .args([
+                    "archive",
+                    "363cf792425939954cd24e9c0a50b1823045a430",
+                    "frontend",
+                ])
+                .output()
+                .unwrap();
+            assert!(archive.status.success());
+            let mut tar = Command::new("/usr/bin/tar")
+                .current_dir(source)
+                .args(["-xf", "-"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            tar.stdin
+                .take()
+                .unwrap()
+                .write_all(&archive.stdout)
+                .unwrap();
+            assert!(tar.wait().unwrap().success());
+            git(source, &["add", "."]);
+            git(source, &["commit", "-m", "pinned frontend"]);
+        }
         fixture.grant.inspected_base = git(source, &["rev-parse", "HEAD"]);
         fixture.init_pending().await;
         let evidence = (profile == OfflineDockerProfile::BrowserEvidence).then(|| {
@@ -86,8 +109,13 @@ impl Trial {
                 "apiVersion": "autofactum.dev/implementation-artifact/v1alpha1",
                 "repository": REPOSITORY,
                 "baseSha": fixture.grant.inspected_base,
-                "changes": [{"kind":"add", "path":"frontend/src/docker-preflight-fixture.ts",
-                             "content":"export const dockerPreflightFixture = true;\n"}]
+                "changes": if mixed { json!([
+                    {"kind":"add", "path": "crates/domain/src/bin/mixed_validation_rehearsal.rs",
+                     "content": "fn main() {}\n"},
+                    {"kind":"add", "path": "crates/storage/migrations/0099_mixed_validation_rehearsal.sql",
+                     "content": "SELECT 1;\n"}
+                ]) } else { json!([{"kind":"add", "path":"frontend/src/docker-preflight-fixture.ts",
+                             "content":"export const dockerPreflightFixture = true;\n"}]) }
             }))
             .await;
 
@@ -439,6 +467,14 @@ impl Trial {
             "textPaths": ["frontend/src/docker-preflight-fixture.ts"],
             "secretPatterns": ["FIXTURE_SECRET"]
         });
+        if fixture.grant.validation == validation_scope::Capability::RustSqlV1 {
+            grant["validation"] = json!("rust-sql-v1");
+            grant["profile"] = json!(fixture.grant.profile);
+            grant["textPaths"] = json!([
+                "crates/domain/src/bin/mixed_validation_rehearsal.rs",
+                "crates/storage/migrations/0099_mixed_validation_rehearsal.sql"
+            ]);
+        }
         let mut provision = CandidateProvision::open(root).unwrap();
         if let Some(dir) = evidence {
             grant["reviewArtifactNames"] = json!(["review.png"]);
@@ -502,14 +538,19 @@ impl Trial {
             .arg("--grant")
             .arg(self.grant_id.to_string())
             .arg("--profile")
-            .arg(profile)
-            .arg("--node-distribution")
-            .arg(path("AUTOFACTUM_PREFLIGHT_NODE"))
-            .arg("--cache-seed")
-            .arg(path("AUTOFACTUM_PREFLIGHT_CACHE"))
-            .output()
-            .await
-            .unwrap()
+            .arg(profile);
+        if profile == "rust-sql-v1" {
+            command
+                .arg("--trusted-checkout")
+                .arg(path("AUTOFACTUM_PREFLIGHT_TRUSTED"));
+        } else {
+            command
+                .arg("--node-distribution")
+                .arg(path("AUTOFACTUM_PREFLIGHT_NODE"))
+                .arg("--cache-seed")
+                .arg(path("AUTOFACTUM_PREFLIGHT_CACHE"));
+        }
+        command.output().await.unwrap()
     }
 
     fn evidence_env(&self, command: &mut tokio::process::Command) {
@@ -522,6 +563,11 @@ impl Trial {
     }
 
     async fn binary(&self, pool: &PgPool, profile: &str) -> std::process::Output {
+        self.binary_mode(pool, profile, "--reconcile-isolated-docker")
+            .await
+    }
+
+    async fn binary_mode(&self, pool: &PgPool, profile: &str, mode: &str) -> std::process::Output {
         use sqlx::ConnectOptions;
         let binary = std::env::var_os("AUTOFACTUM_TEST_WORKER_BINARY").unwrap();
         let mut command = tokio::process::Command::new(binary);
@@ -534,7 +580,7 @@ impl Trial {
             .env("AUTOFACUM_CANDIDATE_ROOT", self.fixture.root.path())
             .env_remove("AUTOFACUM_CANDIDATE_RUNNER_URL")
             .env_remove("DOCKER_HOST")
-            .arg("--reconcile-isolated-docker")
+            .arg(mode)
             .arg(self.fixture.grant.run_id.into_uuid().to_string())
             .arg(&self.slot)
             .arg(self.grant_id.to_string())
@@ -1001,4 +1047,82 @@ impl Trial {
         }
         Ok(bytes)
     }
+}
+
+#[sqlx::test(migrations = "../storage/migrations")]
+#[ignore = "requires pinned local Docker validators, worker binary and disposable PostgreSQL"]
+async fn artifact_scheduler_rust_sql_v1_real_and_restart(pool: PgPool) {
+    let trial = Trial::prepare(pool.clone(), OfflineDockerProfile::RustSql, true).await;
+    let profile = "rust-sql-v1";
+    let proposed = trial
+        .binary_mode(&pool, profile, "--describe-mixed-validation")
+        .await;
+    assert!(
+        proposed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&proposed.stderr)
+    );
+    let grant: OfflineDockerGrant = serde_json::from_slice(&proposed.stdout).unwrap();
+    assert_eq!(grant, trial.grant);
+    trial.record("grant.json", &grant);
+    assert!(!trial.binary(&pool, "build").await.status.success());
+    let passed = trial.coordinate(&pool, profile, true).await;
+    assert!(
+        passed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&passed.stderr)
+    );
+    let proof = trial.receipt().await.unwrap();
+    let result_raw = fs::read(trial.slot.join("result.json")).unwrap();
+    let result: Value = serde_json::from_slice(&result_raw).unwrap();
+    assert_eq!(result["evidence"]["rust"]["version"], "rust-validation-v1");
+    assert_eq!(
+        result["evidence"]["sql"]["fixtureChecks"],
+        json!([
+            "fresh",
+            "populated-upgrade",
+            "same-database-repeat",
+            "rollback"
+        ])
+    );
+    eprintln!("verified mixed evidence: {}", result["evidence"]);
+    assert!(
+        trial
+            .coordinate(&pool, profile, true)
+            .await
+            .status
+            .success()
+    );
+    assert_eq!(trial.receipt().await.unwrap(), proof);
+    assert_eq!(trial.fixture.status().await, NodeExecutionStatus::Succeeded);
+
+    // Result replay into a different authorized Run cannot pass or change SQL state.
+    let other = Trial::prepare(pool.clone(), OfflineDockerProfile::RustSql, true).await;
+    other.record("grant.json", &other.grant);
+    assert!(other.binary(&pool, profile).await.status.success());
+    other.record("claimed.json", &other.grant);
+    assert!(
+        !other
+            .coordinate(&pool, profile, false)
+            .await
+            .status
+            .success()
+    );
+    assert!(!other.slot.join("coordinator-dispatch.json").exists());
+    other.assert_pending().await;
+    other.record("result.json", &result);
+    assert!(!other.binary(&pool, profile).await.status.success());
+    other.assert_pending().await;
+
+    let result_path = trial.slot.join("result.json");
+    fs::remove_file(&result_path).unwrap();
+    let mut drift = result;
+    drift["evidence"]["sql"]["commandSha256"] = json!("0".repeat(64));
+    trial.record("result.json", &drift);
+    assert!(!trial.binary(&pool, profile).await.status.success());
+    fs::remove_file(result_path).unwrap();
+    fs::remove_file(trial.source_grant.as_ref().unwrap()).unwrap();
+    assert!(!trial.binary(&pool, profile).await.status.success());
+    assert_eq!(trial.receipt().await.unwrap(), proof);
+    assert_eq!(trial.fixture.requests.load(Ordering::SeqCst), 0);
 }

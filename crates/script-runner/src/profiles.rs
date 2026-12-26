@@ -7,6 +7,8 @@ pub enum CandidateProfile {
     Lightweight,
     Build,
     Browser,
+    #[serde(rename = "rust-sql-v1")]
+    RustSql,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +49,8 @@ impl CandidateProfile {
             }),
             Self::Build => serde_json::from_str(include_str!("build-profile-v1.json"))
                 .expect("checked-in Build trial policy"),
+            Self::RustSql => serde_json::from_str(include_str!("rust-sql-handoff-v1.json"))
+                .expect("checked-in Rust/SQL handoff policy"),
             Self::Browser => json!({"status": "disabled", "backend": "none"}),
         };
         let descriptor = json!({"name": self, "version": 1, "policy": policy});
