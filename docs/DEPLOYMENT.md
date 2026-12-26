@@ -114,9 +114,11 @@ intake or Run advancement.
 
 Migration 0023 is additive and does not copy existing target or merge
 credentials. For rollback, keep intake stopped and restore both the pre-migration
-database backup and the previous immutable image; the previous binary enforces
-its exact migration set and must not be started against a database whose ledger
-contains migration 0023. Preserve the protected source key for a later forward
+database backup and the previous immutable image; replace the database before
+`pg_restore` rather than using an in-place `--clean` restore, because migration
+0023 adds foreign-key dependencies absent from the older dump. The previous
+binary enforces its exact migration set and must not be started against a database
+whose ledger contains migration 0023. Preserve the protected source key for a later forward
 recovery. Do not resume an older image if it would reuse the target App for
 workflow reads; restore the newer image or keep the worker stopped. A lost state
 volume requires **Rotate / reconnect** because PostgreSQL cannot reconstruct the
