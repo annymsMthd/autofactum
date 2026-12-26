@@ -1,5 +1,5 @@
 from pathlib import Path
-import json, runpy, subprocess, sys, tempfile, time, unittest
+import hashlib, json, runpy, subprocess, sys, tempfile, time, unittest
 from unittest.mock import Mock, patch
 
 M=runpy.run_path(str(Path(__file__).with_name("preflight-rust.py")))
@@ -35,6 +35,79 @@ class RustPreflightTest(unittest.TestCase):
             path=Path(tmp)/"policy.json"; original["command"]=[["cargo","test"]]; path.write_text(json.dumps(original))
             with patch.dict(M["policy"].__globals__,POLICY_PATH=path):
                 with self.assertRaisesRegex(M["Denied"],"command drift"): M["policy"]()
+
+    def test_policy_denies_suite_drift_and_mismatched_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy=Path(tmp)/"policy.json"; policy.write_bytes(M["POLICY_PATH"].read_bytes())
+            suite=Path(tmp)/"suite.sh"
+            suite.write_bytes(M["SUITE"].read_bytes().replace(b" test --offline",b" test --online"))
+            with patch.dict(M["policy"].__globals__,POLICY_PATH=policy,SUITE=suite):
+                with self.assertRaisesRegex(M["Denied"],"Rust suite drift"): M["policy"]()
+                p=json.loads(policy.read_bytes()); p["suite_sha256"]=M["digest"](suite)
+                policy.write_text(json.dumps(p))
+                with self.assertRaisesRegex(M["Denied"],"Rust suite command drift"): M["policy"]()
+
+    def init_repo(self, repo):
+        M["git"](repo,"init","--quiet")
+        for file in ("Cargo.lock","rust-toolchain.toml"):
+            (repo/file).write_bytes((M["ROOT"]/file).read_bytes())
+        self.commit_repo(repo)
+
+    def commit_repo(self, repo):
+        M["git"](repo,"add","--all")
+        M["git"](repo,"-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
+                 "-c","commit.gpgsign=false","commit","--quiet","-m","fixture")
+
+    def test_execute_denies_drift_in_archived_inputs_even_with_matching_checkout(self):
+        for file in ("Cargo.lock","rust-toolchain.toml"):
+            with self.subTest(file=file), tempfile.TemporaryDirectory() as tmp:
+                repo=Path(tmp); self.init_repo(repo)
+                path=repo/file; original=path.read_bytes()
+                path.write_bytes(b"drift"); self.commit_repo(repo); path.write_bytes(original)
+                inspect=Mock()
+                with patch.dict(M["execute"].__globals__,ROOT=repo,inspect=inspect):
+                    with self.assertRaisesRegex(M["Denied"],f"archived {file} drift"):
+                        M["execute"](repo,"HEAD")
+                inspect.assert_not_called()
+
+    def test_execute_mounts_verified_snapshot_and_suite_and_binds_loaded_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); repo=root/"repo"; repo.mkdir(); self.init_repo(repo)
+            commit=M["git"](repo,"rev-parse","HEAD").strip().decode()
+            tree=M["git"](repo,"rev-parse","HEAD^{tree}").strip().decode()
+            archived={file:(repo/file).read_bytes() for file in ("Cargo.lock","rust-toolchain.toml")}
+            for file in archived: (repo/file).write_bytes(b"dirty checkout")
+            policy=repo/"profile.json"; policy_bytes=M["POLICY_PATH"].read_bytes(); policy.write_bytes(policy_bytes)
+            suite=repo/"suite.sh"; suite_bytes=M["SUITE"].read_bytes(); suite.write_bytes(suite_bytes)
+            def change_checkout(image,deadline):
+                policy.write_bytes(b"changed policy"); suite.write_bytes(b"changed suite")
+            def check_mounts(cmd,*args):
+                mounts={spec.split(",")[2][4:]:Path(spec.split(",")[1][4:])
+                        for spec in cmd if spec.startswith("type=bind,")}
+                for file,contents in archived.items():
+                    self.assertEqual((mounts["/source"]/file).read_bytes(),contents)
+                staged=mounts["/suite.sh"]
+                self.assertNotEqual(staged,suite)
+                self.assertEqual(staged.read_bytes(),suite_bytes)
+                self.assertEqual(staged.stat().st_mode & 0o777,0o444)
+                self.assertIn(f"type=bind,src={staged},dst=/suite.sh,readonly",cmd)
+                self.assertEqual(cmd[-1],"/suite.sh")
+                return subprocess.CompletedProcess(cmd,0,METRICS)
+            run=subprocess.run
+            def fixture_run(cmd,**kwargs):
+                if cmd[0]=="docker": return subprocess.CompletedProcess(cmd,0,"","")
+                return run(cmd,**kwargs)
+            cleanup=Mock()
+            with patch.dict(M["execute"].__globals__,ROOT=repo,POLICY_PATH=policy,SUITE=suite,
+                            inspect=change_checkout,run_bounded=check_mounts,cleanup_resources=cleanup,
+                            container_metrics=lambda *args:M["parse_metrics"](METRICS)), \
+                    patch.object(subprocess,"run",side_effect=fixture_run):
+                receipt=M["execute"](repo,commit)
+            self.assertEqual((receipt["commit"],receipt["treeSha"]),(commit,tree))
+            self.assertEqual(receipt["profileSha256"],hashlib.sha256(policy_bytes).hexdigest())
+            self.assertEqual(receipt["suiteSha256"],hashlib.sha256(suite_bytes).hexdigest())
+            self.assertEqual(receipt["status"],"passed")
+            cleanup.assert_called_once()
 
     def test_snapshot_is_exact_tree_and_denies_other_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -129,7 +202,7 @@ class RustPreflightTest(unittest.TestCase):
                 M["cleanup_resources"]("validator","postgres","socket",time.monotonic()+10)
 
     def test_execute_cleans_resources_when_sidecar_setup_fails(self):
-        p=M["policy"](); cleanup=Mock()
+        loaded=M["load_policy"](); cleanup=Mock()
         def fake_snapshot(repo,commit,dest): return ("a"*40,"b"*40)
         def fake_history(repo,commit,dest): dest.write_bytes(b"bundle"); return "c"*64
         def fake_run(command,**kwargs):
@@ -138,7 +211,8 @@ class RustPreflightTest(unittest.TestCase):
             if command[:3]==["docker","run","-d"]:
                 raise subprocess.CalledProcessError(1,command)
             raise AssertionError(command)
-        replacements={"policy":lambda:p,"inspect":lambda image,deadline:None,"snapshot":fake_snapshot,
+        replacements={"load_policy":lambda:loaded,"inspect":lambda image,deadline:None,"snapshot":fake_snapshot,
+                      "validate_snapshot":lambda source,p:None,
                       "history_bundle":fake_history,"cleanup_resources":cleanup}
         with patch.dict(M["execute"].__globals__,replacements), patch.object(M["subprocess"],"run",side_effect=fake_run):
             with self.assertRaises(subprocess.CalledProcessError): M["execute"](M["ROOT"],"HEAD")

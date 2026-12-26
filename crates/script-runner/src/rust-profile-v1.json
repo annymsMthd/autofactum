@@ -11,6 +11,7 @@
   "clippy_driver_sha256": "d05a48eff04aaa0f43f86724e22bea07156a6f1291d93cc1d047114eaea3123a",
   "cargo_lock_sha256": "148d0f9b2adadf7056530a72de4996d7ec97cce4aee7ef961f6f8a782fbdc042",
   "rust_toolchain_sha256": "1d76a06616a42a984bad672eeb24ca39a0496e95a8b624e21df0d420d1557734",
+  "suite_sha256": "209da7c526a3b4165169ad59ff7ff353b0d286efdcfde2d99fb1f4b3590be79b",
   "command": [
     [
       "cargo",
