@@ -5,7 +5,7 @@
 ## 2. Validation
 - [x] 2.1 Pin offline Rust formatting, Clippy and locked workspace tests with measured limits.
 - [x] 2.2 Exercise SQL against empty and populated disposable databases, verify reruns, failure rollback and cleanup.
-  - Exact-head operator proof runs both storage migration suites twice against a pinned disposable PostgreSQL 17 sidecar; rollback fixtures, resource telemetry, database cleanup and container/volume removal fail closed.
+  - Exact-head operator proof uses independently trusted storage fixtures against a pinned disposable PostgreSQL 17 sidecar. It requires fresh, populated upgrade, same-database repeat and rollback execution evidence, resource telemetry and verified database/container/volume cleanup.
 - [ ] 2.3 Bind results to the authorized Run and tested tree; test denied reuse and interrupted jobs.
 
 ## 3. Delivery proof

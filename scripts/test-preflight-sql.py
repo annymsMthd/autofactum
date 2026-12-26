@@ -1,5 +1,5 @@
 from pathlib import Path
-import hashlib, json, runpy, subprocess, sys, tempfile, time, unittest
+import contextlib, hashlib, io, shutil, json, runpy, subprocess, sys, tempfile, time, unittest
 from unittest.mock import Mock, patch
 
 M=runpy.run_path(str(Path(__file__).with_name("preflight-sql.py")))
@@ -8,12 +8,20 @@ METRICS=(b"AUTOFACUM_METRIC memory_peak_bytes=100\n"
          b"AUTOFACUM_METRIC cpu_throttled=2\n"
          b"AUTOFACUM_METRIC oom_kill=0\n")
 
+def proof(groups=None):
+    if groups is None:
+        groups=[[M["FRESH"],*[f"fresh_{i}" for i in range(13)]],
+                [M["UPGRADE_REPEAT"],*sorted(M["ROLLBACKS"]),"legacy_a","legacy_b"]]
+    return "".join("".join(f"test {name} ... ok\n" for name in cases)+
+                   f"test result: ok. {expected} passed; 0 failed; 0 ignored; 0 measured; "
+                   "0 filtered out; finished in 0.01s\n"
+                   for expected,cases in zip((14,9),groups)).encode()
+
 class SqlPreflightTest(unittest.TestCase):
     def test_policy_pins_offline_locked_sql_commands_and_limits(self):
         p=M["policy"](); self.assertEqual(p["network"],"none"); self.assertEqual(p["swap_bytes"],0)
-        self.assertEqual(p["source"],"read-only exact Git archive plus credential-free complete history bundle")
-        self.assertEqual(len(p["command"]),4)
-        self.assertEqual(p["command"][:2],p["command"][2:])
+        self.assertIn("independently trusted",p["source"])
+        self.assertEqual(len(p["command"]),2)
         self.assertEqual({command[7] for command in p["command"]},{"default_factory_ownership","ownership_migration_failures"})
         self.assertTrue(all(command[1:4]==["test","--offline","--locked"] for command in p["command"]))
         self.assertEqual(p["postgres_memory_bytes"],1073741824)
@@ -53,7 +61,20 @@ class SqlPreflightTest(unittest.TestCase):
         M["git"](repo,"init","--quiet")
         for file in ("Cargo.lock","rust-toolchain.toml"):
             (repo/file).write_bytes((M["ROOT"]/file).read_bytes())
+        migrations=repo/"crates/storage/migrations"; migrations.mkdir(parents=True)
+        (migrations/"0001_fixture.sql").write_text("SELECT 1;")
         self.commit_repo(repo)
+
+    def trusted_repo(self, root):
+        trusted=root/"trusted"; trusted.mkdir(); self.init_repo(trusted)
+        for path in (M["POLICY_PATH"],M["SUITE"],Path(M["__file__"])):
+            copied=trusted/path.relative_to(M["ROOT"])
+            copied.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(path,copied)
+        fixture=trusted/"crates/storage/tests/default_factory_ownership.rs"
+        fixture.parent.mkdir(parents=True); fixture.write_bytes(b"trusted fixture")
+        self.commit_repo(trusted)
+        return trusted,M["git"](trusted,"rev-parse","HEAD").strip().decode()
 
     def commit_repo(self, repo):
         M["git"](repo,"add","--all")
@@ -63,55 +84,66 @@ class SqlPreflightTest(unittest.TestCase):
     def test_execute_denies_drift_in_archived_inputs_even_with_matching_checkout(self):
         for file in ("Cargo.lock","rust-toolchain.toml"):
             with self.subTest(file=file), tempfile.TemporaryDirectory() as tmp:
-                repo=Path(tmp); self.init_repo(repo)
+                root=Path(tmp); repo=root/"candidate"; repo.mkdir(); self.init_repo(repo)
+                trusted,pin=self.trusted_repo(root)
                 path=repo/file; original=path.read_bytes()
                 path.write_bytes(b"drift"); self.commit_repo(repo); path.write_bytes(original)
                 inspect=Mock()
-                with patch.dict(M["execute"].__globals__,ROOT=repo,inspect=inspect):
+                with patch.dict(M["execute"].__globals__,ROOT=trusted,inspect=inspect):
                     with self.assertRaisesRegex(M["Denied"],f"archived {file} drift"):
-                        M["execute"](repo,"HEAD")
+                        M["execute"](repo,"HEAD",pin)
                 inspect.assert_not_called()
 
     def test_execute_mounts_verified_snapshot_and_suite_and_binds_loaded_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); repo=root/"repo"; repo.mkdir(); self.init_repo(repo)
+            trusted,pin=self.trusted_repo(root)
+            policy=trusted/M["POLICY_PATH"].relative_to(M["ROOT"]); policy_bytes=policy.read_bytes()
+            suite=trusted/M["SUITE"].relative_to(M["ROOT"]); suite_bytes=suite.read_bytes()
+            candidate_only=repo/"scripts"; candidate_only.mkdir()
+            (candidate_only/"preflight-sql-suite.sh").write_bytes(b"candidate suite")
+            candidate_policy=repo/policy.relative_to(trusted)
+            candidate_policy.parent.mkdir(parents=True); candidate_policy.write_bytes(b"candidate policy")
+            candidate_fixture=repo/"crates/storage/tests"; candidate_fixture.mkdir()
+            (candidate_fixture/"default_factory_ownership.rs").write_bytes(b"candidate fixture")
+            self.commit_repo(repo)
             commit=M["git"](repo,"rev-parse","HEAD").strip().decode()
             tree=M["git"](repo,"rev-parse","HEAD^{tree}").strip().decode()
-            archived={file:(repo/file).read_bytes() for file in ("Cargo.lock","rust-toolchain.toml")}
-            for file in archived: (repo/file).write_bytes(b"dirty checkout")
-            policy=repo/"profile.json"; policy_bytes=M["POLICY_PATH"].read_bytes(); policy.write_bytes(policy_bytes)
-            suite=repo/"suite.sh"; suite_bytes=M["SUITE"].read_bytes(); suite.write_bytes(suite_bytes)
+            (repo/"crates/storage/migrations/0001_fixture.sql").write_text("dirty checkout")
             def change_checkout(image,deadline):
                 policy.write_bytes(b"changed policy"); suite.write_bytes(b"changed suite")
             def check_mounts(cmd,*args):
                 mounts={spec.split(",")[2][4:]:Path(spec.split(",")[1][4:])
                         for spec in cmd if spec.startswith("type=bind,")}
-                for file,contents in archived.items():
-                    self.assertEqual((mounts["/source"]/file).read_bytes(),contents)
+                self.assertNotIn("/source",mounts)
+                self.assertEqual((mounts["/migrations"]/"0001_fixture.sql").read_text(),"SELECT 1;")
+                self.assertEqual((mounts["/trusted"]/policy.relative_to(trusted)).read_bytes(),policy_bytes)
+                self.assertEqual((mounts["/trusted"]/"crates/storage/tests/default_factory_ownership.rs").read_bytes(),
+                                 b"trusted fixture")
                 staged=mounts["/suite.sh"]
                 self.assertNotEqual(staged,suite)
                 self.assertEqual(staged.read_bytes(),suite_bytes)
                 self.assertEqual(staged.stat().st_mode & 0o777,0o444)
                 self.assertIn(f"type=bind,src={staged},dst=/suite.sh,readonly",cmd)
                 self.assertEqual(cmd[-1],"/suite.sh")
-                return subprocess.CompletedProcess(cmd,0,METRICS)
+                return subprocess.CompletedProcess(cmd,0,proof()+METRICS)
             run=subprocess.run
             def fixture_run(cmd,**kwargs):
                 if cmd[0]=="docker": return subprocess.CompletedProcess(cmd,0,"","")
                 return run(cmd,**kwargs)
             cleanup=Mock()
-            with patch.dict(M["execute"].__globals__,ROOT=repo,POLICY_PATH=policy,SUITE=suite,
+            with patch.dict(M["execute"].__globals__,ROOT=trusted,POLICY_PATH=policy,SUITE=suite,
                             inspect=change_checkout,run_bounded=check_mounts,cleanup_resources=cleanup,
                             container_metrics=lambda *args:M["parse_metrics"](METRICS),
                             disposable_database_count=lambda *args:1), \
                     patch.object(subprocess,"run",side_effect=fixture_run):
-                receipt=M["execute"](repo,commit)
+                receipt=M["execute"](repo,commit,pin)
             self.assertEqual((receipt["commit"],receipt["treeSha"]),(commit,tree))
             self.assertEqual(receipt["profileSha256"],hashlib.sha256(policy_bytes).hexdigest())
             self.assertEqual(receipt["suiteSha256"],hashlib.sha256(suite_bytes).hexdigest())
             self.assertEqual(receipt["status"],"passed")
             self.assertEqual(receipt["version"],"sql-validation-v1")
-            self.assertEqual(receipt["databasePasses"],2)
+            self.assertEqual(receipt["fixtureChecks"],["fresh","populated-upgrade","same-database-repeat","rollback"])
             self.assertEqual(receipt["disposableDatabasesRemaining"],1)
             cleanup.assert_called_once()
 
@@ -121,7 +153,12 @@ class SqlPreflightTest(unittest.TestCase):
             self.assertRegex(commit,"^[a-f0-9]{40}$")
             self.assertEqual(tree,M["git"](M["ROOT"],"rev-parse","HEAD^{tree}").strip().decode())
             self.assertFalse((dest/".git").exists())
-            with self.assertRaisesRegex(M["Denied"],"only this repository"): M["snapshot"](Path(tmp),"HEAD",dest)
+            path=dest/"Cargo.lock"; path.write_bytes(b"modified")
+            with self.assertRaisesRegex(M["Denied"],"content drift"):
+                M["verify_extracted_tree"](M["ROOT"],tree,dest)
+            path.unlink()
+            with self.assertRaisesRegex(M["Denied"],"paths do not match"):
+                M["verify_extracted_tree"](M["ROOT"],tree,dest)
 
     def test_history_bundle_is_complete_and_has_no_remote_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -158,6 +195,19 @@ class SqlPreflightTest(unittest.TestCase):
         for output in (b"",METRICS+METRICS.splitlines(keepends=True)[0],METRICS.replace(b"pids_peak=4",b"pids_peak=bad")):
             with self.assertRaises(M["Denied"]): M["parse_metrics"](output)
 
+    def test_suite_emits_complete_line_delimited_metrics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for path,value in {"memory.peak":"100", "pids.peak":"4", "cpu.stat":"nr_throttled 2",
+                               "memory.events":"oom_kill 0"}.items():
+                (root/path).write_text(value+"\n")
+            suite=M["SUITE"].read_text()
+            function=suite[suite.index("report_metrics() {"):suite.index("trap report_metrics")]
+            function=function.replace("/sys/fs/cgroup/",str(root)+"/")
+            emitted=subprocess.check_output(["/bin/bash","-c",function+"report_metrics"])
+            self.assertEqual(emitted,METRICS)
+            self.assertEqual(M["parse_metrics"](emitted)["oom_kill"],0)
+
     def test_resource_breaches_and_oom_are_denied(self):
         metrics=M["parse_metrics"](METRICS)
         M["validate_metrics"](metrics,100,4,"test")
@@ -183,7 +233,7 @@ class SqlPreflightTest(unittest.TestCase):
         with patch.object(M["subprocess"],"run",return_value=subprocess.CompletedProcess([],0,"1\n","")) as run:
             self.assertEqual(M["disposable_database_count"]("postgres",time.monotonic()+10,1),1)
         command=run.call_args.args[0]
-        self.assertEqual(command[:3],["docker","exec","postgres"])
+        self.assertEqual(command[:5],["docker","exec","-e","PGPASSWORD=postgres","postgres"])
         self.assertIn("datistemplate",command[-1])
 
     def test_disposable_database_count_denies_query_failure(self):
@@ -220,22 +270,53 @@ class SqlPreflightTest(unittest.TestCase):
             with self.assertRaisesRegex(M["Denied"],"cleanup verification failed: validator"):
                 M["cleanup_resources"]("validator","postgres","socket",time.monotonic()+10)
 
-    def test_execute_cleans_resources_when_sidecar_setup_fails(self):
-        loaded=M["load_policy"](); cleanup=Mock()
-        def fake_snapshot(repo,commit,dest): return ("a"*40,"b"*40)
-        def fake_history(repo,commit,dest): dest.write_bytes(b"bundle"); return "c"*64
-        def fake_run(command,**kwargs):
-            if command[:3]==["docker","volume","create"]:
-                return subprocess.CompletedProcess(command,0)
-            if command[:3]==["docker","run","-d"]:
-                raise subprocess.CalledProcessError(1,command)
-            raise AssertionError(command)
-        replacements={"load_policy":lambda:loaded,"inspect":lambda image,deadline:None,"snapshot":fake_snapshot,
-                      "validate_snapshot":lambda source,p:None,
-                      "history_bundle":fake_history,"cleanup_resources":cleanup}
-        with patch.dict(M["execute"].__globals__,replacements), patch.object(M["subprocess"],"run",side_effect=fake_run):
-            with self.assertRaises(subprocess.CalledProcessError): M["execute"](M["ROOT"],"HEAD")
-        cleanup.assert_called_once()
-        self.assertEqual(len(cleanup.call_args.args),4)
+    def test_snapshot_rejects_archive_export_ignore_before_docker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); repo=root/"candidate"; repo.mkdir(); self.init_repo(repo)
+            (repo/".gitattributes").write_text("Cargo.lock export-ignore\n"); self.commit_repo(repo)
+            dest=root/"snapshot"; dest.mkdir()
+            with self.assertRaisesRegex(M["Denied"],"paths do not match"):
+                M["snapshot"](repo,"HEAD",dest)
+
+    def test_candidate_cannot_select_its_own_trusted_checkout(self):
+        with self.assertRaisesRegex(M["Denied"],"separate operator-trusted checkout"):
+            M["execute"](M["ROOT"],"HEAD","0"*40)
+
+    def test_positive_proof_requires_fresh_upgrade_repeat_and_rollback(self):
+        self.assertEqual(len(M["parse_fixture_proof"](proof())),4)
+        for output in [METRICS,proof().replace(M["FRESH"].encode(),b"unrelated"),
+                       proof().replace(M["UPGRADE_REPEAT"].encode(),b"populated_upgrade_only"),
+                       proof().replace(next(iter(M["ROLLBACKS"])).encode(),b"unrelated"),
+                       proof().replace(b"0 ignored",b"1 ignored"),
+                       proof().replace(b"test "+M["FRESH"].encode(),b"spoof test "+M["FRESH"].encode())]:
+            with self.assertRaises(M["Denied"]):
+                M["parse_fixture_proof"](output)
+
+    def test_execute_failure_paths_never_relay_candidate_output_and_cleanup(self):
+        for mode in ("setup","test","no-proof"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp); repo=root/"candidate"; repo.mkdir(); self.init_repo(repo)
+                trusted,pin=self.trusted_repo(root)
+                cleanup=Mock(); real_run=subprocess.run
+                def fake_run(command,**kwargs):
+                    if command[:3]==["docker","run","-d"] and mode=="setup":
+                        raise subprocess.CalledProcessError(1,command,stderr=b"UNSAFE")
+                    if command[0]=="docker":
+                        self.assertIs(kwargs.get("stderr"),subprocess.DEVNULL)
+                        return subprocess.CompletedProcess(command,0)
+                    return real_run(command,**kwargs)
+                unsafe=METRICS+b"\x1b[2JUNSAFE candidate SQL message\n"
+                with patch.dict(M["execute"].__globals__,ROOT=trusted,
+                               POLICY_PATH=trusted/M["POLICY_PATH"].relative_to(M["ROOT"]),
+                               SUITE=trusted/M["SUITE"].relative_to(M["ROOT"]),
+                               inspect=lambda *args:None,cleanup_resources=cleanup,
+                               run_bounded=lambda *args:subprocess.CompletedProcess([],mode=="test",unsafe)), \
+                     patch.object(subprocess,"run",side_effect=fake_run), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    expected=subprocess.CalledProcessError if mode=="setup" else M["Denied"]
+                    with self.assertRaises(expected) as denied: M["execute"](repo,"HEAD",pin)
+                self.assertNotIn("UNSAFE",str(denied.exception))
+                self.assertEqual(stderr.getvalue(),"")
+                cleanup.assert_called_once()
+                self.assertEqual(len(cleanup.call_args.args),4)
 
 if __name__=="__main__": unittest.main()

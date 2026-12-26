@@ -53,8 +53,36 @@ async fn assert_version_not_advanced(pool: &PgPool) {
     assert!(owner_column_absent);
 }
 
+// Capture every seeded table plus the full SQLx history (including timestamps
+// and execution times), not just the number of versions or remaining rows.
+async fn populated_snapshot(pool: &PgPool) -> Vec<Vec<String>> {
+    let mut snapshot = Vec::new();
+    for table in [
+        "_sqlx_migrations",
+        "factories",
+        "blueprint_versions",
+        "workflow_runs",
+        "node_executions",
+        "human_identities",
+        "human_approval_gates",
+        "approval_attestations",
+        "production_lines",
+        "production_line_versions",
+    ] {
+        snapshot.push(
+            sqlx::query_scalar(&format!(
+                "SELECT to_jsonb(t)::text FROM {table} t ORDER BY to_jsonb(t)::text"
+            ))
+            .fetch_all(pool)
+            .await
+            .unwrap(),
+        );
+    }
+    snapshot
+}
+
 #[sqlx::test(migrations = false)]
-async fn populated_immutable_history_migrates_without_content_changes(pool: PgPool) {
+async fn populated_immutable_history_migrates_and_repeats_without_content_changes(pool: PgPool) {
     pre_ownership_migrator().run(&pool).await.unwrap();
     let blueprint = Uuid::now_v7();
     let run = Uuid::now_v7();
@@ -177,6 +205,25 @@ async fn populated_immutable_history_migrates_without_content_changes(pool: PgPo
             .await
             .is_err()
     );
+
+    let applied: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as("SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        applied,
+        ALL_MIGRATIONS
+            .iter()
+            .filter(|migration| !migration.migration_type.is_down_migration())
+            .map(|migration| (migration.version, true, migration.checksum.to_vec()))
+            .collect::<Vec<_>>(),
+    );
+
+    let upgraded = populated_snapshot(&pool).await;
+    assert!(upgraded.iter().all(|rows| !rows.is_empty()));
+    ALL_MIGRATIONS.run(&pool).await.unwrap();
+    assert_eq!(populated_snapshot(&pool).await, upgraded);
 }
 
 #[sqlx::test(migrations = false)]
