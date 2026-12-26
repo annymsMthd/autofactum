@@ -351,6 +351,9 @@ impl CandidateProvision {
                 (false, _) => {
                     check_source(&local_repository, &file.inspected_base).map_err(denied)?;
                 }
+                (true, true) if validation_mismatch => {
+                    check_source(&local_repository, &file.inspected_base).map_err(denied)?;
+                }
                 (true, true) => {}
             }
             if validation_mismatch {
