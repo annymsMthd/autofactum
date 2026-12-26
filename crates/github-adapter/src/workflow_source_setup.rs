@@ -33,17 +33,17 @@ pub(crate) fn workflow_source_secret_path(base: &Path, digest: &[u8; 32]) -> Pat
     base.with_file_name(format!("{file_name}.{suffix}"))
 }
 
-pub(crate) fn selected_workflow_source_secret_path(
+fn read_selected_workflow_source_secret(
     base: &Path,
     connection: &GithubWorkflowSourceAppConnectionRecord,
-) -> Result<PathBuf, GithubSetupError> {
+) -> Result<Vec<u8>, GithubSetupError> {
     let selected = workflow_source_secret_path(base, &connection.pem_sha256);
-    let key = std::fs::read(&selected).map_err(|_| GithubSetupError::SecretStorage)?;
+    let key = std::fs::read(selected).map_err(|_| GithubSetupError::SecretStorage)?;
     let fingerprint: [u8; 32] = Sha256::digest(&key).into();
     if fingerprint != connection.pem_sha256 {
         return Err(GithubSetupError::InvalidStoredConfig);
     }
-    Ok(selected)
+    Ok(key)
 }
 
 #[derive(Clone)]
@@ -199,11 +199,7 @@ impl GithubWorkflowSourceSetupService {
             .load_github_workflow_source_app_connection()
             .await?
             .ok_or(GithubSetupError::NotConfigured)?;
-        let private_key = std::fs::read(selected_workflow_source_secret_path(
-            &self.secret_path,
-            &connection,
-        )?)
-        .map_err(|_| GithubSetupError::SecretStorage)?;
+        let private_key = read_selected_workflow_source_secret(&self.secret_path, &connection)?;
         let app_id =
             u64::try_from(connection.app_id).map_err(|_| GithubSetupError::InvalidStoredConfig)?;
         let jwt = sign_app_jwt(app_id, &private_key, unix_timestamp()?)?;
@@ -386,11 +382,7 @@ impl GithubWorkflowSourceSetupService {
         let installation_id = connection
             .installation_id
             .ok_or(GithubSetupError::InstallationRequired)?;
-        let private_key = std::fs::read(selected_workflow_source_secret_path(
-            &self.secret_path,
-            &connection,
-        )?)
-        .map_err(|_| GithubSetupError::SecretStorage)?;
+        let private_key = read_selected_workflow_source_secret(&self.secret_path, &connection)?;
         let app_id =
             u64::try_from(connection.app_id).map_err(|_| GithubSetupError::InvalidStoredConfig)?;
         let jwt = sign_app_jwt(app_id, &private_key, unix_timestamp()?)?;

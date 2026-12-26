@@ -5,7 +5,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     GithubAppConfig, GithubAppCredentialProvider, GithubCredentialHealth, GithubCredentialProvider,
-    GithubOutputError, GithubToken, workflow_source_setup::selected_workflow_source_secret_path,
+    GithubOutputError, GithubToken, workflow_source_setup::workflow_source_secret_path,
 };
 
 fn workflow_source_permissions() -> BTreeMap<String, String> {
@@ -88,11 +88,11 @@ impl StoredGithubWorkflowSourceCredentialProvider {
                 .map_err(|_| GithubOutputError::CredentialResolution)?,
             u64::try_from(installation_id).map_err(|_| GithubOutputError::CredentialResolution)?,
             connection.repositories.clone(),
-            selected_workflow_source_secret_path(&self.secret_path, &connection)
-                .map_err(|_| GithubOutputError::CredentialResolution)?,
+            workflow_source_secret_path(&self.secret_path, &connection.pem_sha256),
         )
         .with_permissions(workflow_source_permissions())
-        .requiring_exact_permissions();
+        .requiring_exact_permissions()
+        .requiring_private_key_sha256(connection.pem_sha256);
         config.api_base_url = self.api_base_url.clone();
         let provider = GithubAppCredentialProvider::new(config)
             .map_err(|_| GithubOutputError::CredentialResolution)?;
@@ -237,7 +237,8 @@ mod tests {
             .path()
             .join("secrets/github-workflow-source-app.pem");
         std::fs::create_dir_all(secret_path.parent().unwrap()).unwrap();
-        let first_digest = write_selected_key(&secret_path, &private_key());
+        let first_key = private_key();
+        let first_digest = write_selected_key(&secret_path, &first_key);
         let repository = PgRunRepository::new(pool);
         repository
             .save_github_app_connection(999, "target-only", &[9_u8; 32])
@@ -286,6 +287,18 @@ mod tests {
         assert!(provider.resolve("annymsMthd/uncovered").await.is_err());
         assert!(provider.resolve("annymsMthd/autofactum").await.is_err());
         assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+
+        let selected = workflow_source_secret_path(&secret_path, &first_digest);
+        std::fs::write(&selected, private_key()).unwrap();
+        assert!(
+            provider
+                .resolve("annymsMthd/autofactum-workflows")
+                .await
+                .is_err(),
+            "a warm cached provider must reject replaced selected-key bytes"
+        );
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+        std::fs::write(&selected, &first_key).unwrap();
 
         *mock.permissions.write().await = BTreeMap::from([
             ("contents".into(), "write".into()),

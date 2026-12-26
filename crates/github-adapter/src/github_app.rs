@@ -8,6 +8,7 @@ use std::{
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Mutex;
@@ -23,6 +24,7 @@ pub struct GithubAppConfig {
     pub installation_id: u64,
     pub repositories: BTreeSet<String>,
     pub private_key_path: PathBuf,
+    pub private_key_sha256: Option<[u8; 32]>,
     pub api_base_url: String,
     pub requested_permissions: Option<BTreeMap<String, String>>,
     pub require_exact_permissions: bool,
@@ -40,6 +42,7 @@ impl GithubAppConfig {
             installation_id,
             repositories: repositories.into_iter().collect(),
             private_key_path,
+            private_key_sha256: None,
             api_base_url: "https://api.github.com".into(),
             requested_permissions: None,
             require_exact_permissions: false,
@@ -55,6 +58,12 @@ impl GithubAppConfig {
     #[must_use]
     pub fn requiring_exact_permissions(mut self) -> Self {
         self.require_exact_permissions = true;
+        self
+    }
+
+    #[must_use]
+    pub fn requiring_private_key_sha256(mut self, digest: [u8; 32]) -> Self {
+        self.private_key_sha256 = Some(digest);
         self
     }
 
@@ -173,9 +182,20 @@ impl GithubAppCredentialProvider {
             .expect("validated GitHub App configuration has a repository")
     }
 
-    async fn verify_installation_grant(&self, now: i64) -> Result<(), GithubAppCredentialError> {
+    fn private_key(&self) -> Result<Vec<u8>, GithubAppCredentialError> {
         let private_key = std::fs::read(&self.config.private_key_path)
             .map_err(|_| GithubAppCredentialError::PrivateKey)?;
+        if let Some(expected) = self.config.private_key_sha256 {
+            let actual: [u8; 32] = Sha256::digest(&private_key).into();
+            if actual != expected {
+                return Err(GithubAppCredentialError::PrivateKey);
+            }
+        }
+        Ok(private_key)
+    }
+
+    async fn verify_installation_grant(&self, now: i64) -> Result<(), GithubAppCredentialError> {
+        let private_key = self.private_key()?;
         let jwt = sign_app_jwt(self.config.app_id, &private_key, now)?;
         let response = self
             .client
@@ -219,8 +239,7 @@ impl GithubAppCredentialProvider {
         repository: &str,
         now: i64,
     ) -> Result<CachedToken, GithubAppCredentialError> {
-        let private_key = std::fs::read(&self.config.private_key_path)
-            .map_err(|_| GithubAppCredentialError::PrivateKey)?;
+        let private_key = self.private_key()?;
         let jwt = sign_app_jwt(self.config.app_id, &private_key, now)?;
 
         let repository_name = repository

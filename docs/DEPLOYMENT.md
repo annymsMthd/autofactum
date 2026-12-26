@@ -97,8 +97,11 @@ do not add workflow repositories to that write-capable installation.
 The service `/ready` probe reports API/process availability separately from the
 nested automation credential-role status. This permits restore and private App
 onboarding to complete while credentials are absent. A nested automation status
-of `not_ready` still stops the worker before issue intake, comments, Run creation,
-or Run advancement; it is not permission to process work.
+of `not_ready` still keeps the worker in its guarded retry loop before issue
+intake, comments, Run creation, or Run advancement; it is not permission to
+process work. Saving automation settings never widens either App installation's
+repository selection: choose target and workflow-source repositories explicitly
+in their separate Factory Floor cards first.
 
 Roll out migration 0023 and the matching image while intake is idle. Before
 resuming polling, verify the workflow-source card is `ready`, covers the exact

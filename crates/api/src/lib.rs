@@ -625,24 +625,21 @@ async fn save_automation_settings(
             "Discord approval destination is not ready or allowlisted".into(),
         ));
     }
-    let github = state.github_setup.settings().await?;
-    let mut target_repositories = github.repositories;
-    if !target_repositories.contains(&request.target_repository) {
-        target_repositories.push(request.target_repository.clone());
+    let github = state.github_setup.local_settings().await?;
+    if !github.repositories.contains(&request.target_repository) {
+        return Err(ApiError::BadRequest(
+            "target repository must already be selected for publication".into(),
+        ));
     }
-    state
-        .github_setup
-        .set_repositories(target_repositories)
-        .await?;
-    let workflow_source = state.github_workflow_source_setup.settings().await?;
-    let mut workflow_repositories = workflow_source.repositories;
-    if !workflow_repositories.contains(&request.workflow_repository) {
-        workflow_repositories.push(request.workflow_repository.clone());
+    let workflow_source = state.github_workflow_source_setup.local_settings().await?;
+    if !workflow_source
+        .repositories
+        .contains(&request.workflow_repository)
+    {
+        return Err(ApiError::BadRequest(
+            "workflow repository must already be selected for read-only source access".into(),
+        ));
     }
-    state
-        .github_workflow_source_setup
-        .set_repositories(workflow_repositories)
-        .await?;
     state
         .repository
         .save_automation_settings(&AutomationSettingsRecord {
@@ -812,7 +809,13 @@ async fn disconnect_github(State(state): State<ApiState>) -> Result<Json<Value>,
 async fn github_workflow_source_settings(
     State(state): State<ApiState>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut settings = state.github_workflow_source_setup.settings().await?;
+    let mut settings = state.github_workflow_source_setup.local_settings().await?;
+    if settings.installation_id.is_some() {
+        match state.github_workflow_source_setup.settings().await {
+            Ok(remote) => settings = remote,
+            Err(_) => settings.status = "invalid",
+        }
+    }
     if settings.status == "ready"
         && state
             .github_workflow_source_credentials
@@ -1473,11 +1476,64 @@ mod tests {
         assert!(ready);
         assert_eq!(coverage["workflow_source"]["status"], "ready");
 
+        let app = router(ApiState::new(pool));
+        let rejected = app
+            .clone()
+            .oneshot(
+                Request::put("/v1/automation/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "target_repository": "example/new-target",
+                            "workflow_repository": "example/unselected-workflows",
+                            "workflow_path": "workflow.yaml",
+                            "workflow_ref": "main"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let target = repository
+            .load_github_app_connection()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            target.repositories,
+            vec![settings.target_repository.clone()]
+        );
+        let persisted_source = repository
+            .load_github_workflow_source_app_connection()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted_source.repositories,
+            vec![settings.workflow_repository.clone()]
+        );
+
+        let source_response = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/github/workflow-source/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(source_response.status(), StatusCode::OK);
+        let source_response = response_json(source_response).await;
+        assert_eq!(source_response["status"], "invalid");
+        assert!(!source_response.to_string().contains("pem"));
+
         repository
             .save_automation_settings(&settings)
             .await
             .unwrap();
-        let response = router(ApiState::new(pool))
+        let response = app
             .oneshot(
                 Request::get("/v1/automation/settings")
                     .body(Body::empty())
