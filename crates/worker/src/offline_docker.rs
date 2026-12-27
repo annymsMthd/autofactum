@@ -18,6 +18,7 @@ pub(crate) fn rust_sql_validator_assets_sha256() -> String {
     for asset in [
         include_bytes!("../../script-runner/src/rust-sql-handoff-v1.json").as_slice(),
         include_bytes!("../../../scripts/preflight-mixed-candidate.py").as_slice(),
+        include_bytes!("../../../scripts/run-offline-candidate-docker.py").as_slice(),
         include_bytes!("../../../scripts/preflight-rust.py").as_slice(),
         include_bytes!("../../../scripts/preflight-sql.py").as_slice(),
         include_bytes!("../../../scripts/preflight-sql-suite.sh").as_slice(),

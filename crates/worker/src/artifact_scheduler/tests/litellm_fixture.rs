@@ -545,12 +545,26 @@ async fn exercise_create_pair(pool: PgPool, case: PairCase) {
             .mode(0o700)
             .create(root.join("validations"))
             .unwrap();
+        let grant_id = Uuid::now_v7();
         let assets = if matches!(case, PairCase::StaleValidatorAssets) {
             "0".repeat(64)
         } else {
             crate::offline_docker::rust_sql_validator_assets_sha256()
         };
-        let validation = json!({"slot": slot, "grantId": Uuid::now_v7(), "assetsSha256": assets});
+        let readiness_root = tempfile::tempdir_in("/tmp").unwrap().keep();
+        fs::set_permissions(&readiness_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let readiness = readiness_root.join("ready.json");
+        fs::write(
+            &readiness,
+            serde_json::to_vec(&json!({
+                "version": 1, "runId": fixture.grant.run_id, "grantId": grant_id,
+                "assetsSha256": assets
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&readiness, fs::Permissions::from_mode(0o600)).unwrap();
+        let validation = json!({"slot": slot, "grantId": grant_id, "readiness": readiness});
         let validation_path = root
             .join("validations")
             .join(format!("{}.json", fixture.grant.run_id.into_uuid()));
