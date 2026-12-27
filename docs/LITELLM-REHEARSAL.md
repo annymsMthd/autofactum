@@ -60,7 +60,7 @@ Do not use production sources, real issues or real GitHub credentials.
 The reviewed synthetic issue asks for a short description starting with
 `LiteLLM Canary` on the Automation page of `fixture/repo`. The only
 source sent is `frontend/src/components/AppShell.tsx` from fixture archive
-`363cf792425939954cd24e9c0a50b1823045a430` (blob SHA-256
+`98d2d994caba880f1405b0e05a02039a0061e45c` (blob SHA-256
 `07e38fff41d323ab39fecbc9d69ad4ec45a6c0fbf28fc945817fd1c70957e874`).
 The relay authenticates with the existing private file
 `~/.config/autofactum/litellm-canary/master` only after matching the
