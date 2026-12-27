@@ -1,6 +1,6 @@
 {
-  "trustedCommit": "4910ca7c63a2e4b2ba7b5024140904d88e791a86",
-  "trustedTree": "6c98262d8fc1df3f6f601609f58470136e0a8a5d",
+  "trustedCommit": "9824bb5da9035bba5b63fc0d095890caf55f685f",
+  "trustedTree": "1eb83e301f144fa9a051e49b49946aa919d6b39b",
   "rust": {
     "profile": "74a5f28d9149f00ed7293b055f19951b480dafb9c00ca1b49075a4cc04aa9f07",
     "suite": "209da7c526a3b4165169ad59ff7ff353b0d286efdcfde2d99fb1f4b3590be79b",
@@ -11,6 +11,6 @@
     "profile": "e87460ba6ca59c321fa0e12116febd5168f3d0de6957608102b2816eb262655a",
     "suite": "c3beaa3499c09eeb7db0602ce0da24a236cf7c7adf7a8c54beb98a0d7af21b3e",
     "command": "3700be5c1393c8fb446ba5a60a2ab3b77429ddaf2790fe367fccf7cc2ba05ff4",
-    "driver": "17edc9096b335ced004cbd517b23bc886379e2c490b734917a01b796d75b4e09"
+    "driver": "b35e4243ddda41836b4d808589a68f64c00823ae46b0c33e8623a344533b78de"
   }
 }

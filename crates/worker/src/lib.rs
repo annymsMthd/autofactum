@@ -736,7 +736,7 @@ impl<
                     let available = if isolated_docker_workflow(bundle) {
                         provision
                             .isolated_validation(run.id, &grant.local_repository)?
-                            .is_some_and(|validation| validation.ready_for_producer())
+                            .is_some_and(|validation| validation.ready_for_producer(run.id))
                     } else {
                         self.runner.candidate_identity(&grant.profile).await.is_ok()
                     };

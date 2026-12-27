@@ -92,7 +92,7 @@ impl Trial {
                 .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
                 .args([
                     "archive",
-                    "363cf792425939954cd24e9c0a50b1823045a430",
+                    "98d2d994caba880f1405b0e05a02039a0061e45c",
                     "frontend",
                 ])
                 .output()

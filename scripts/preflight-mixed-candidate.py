@@ -7,10 +7,22 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY = ROOT / "crates/script-runner/src/rust-sql-handoff-v1.json"
+ASSETS = [POLICY, Path(__file__), ROOT / "scripts/run-offline-candidate-docker.py",
+          ROOT / "scripts/preflight-rust.py", ROOT / "scripts/preflight-sql.py",
+          ROOT / "scripts/preflight-sql-suite.sh"]
 
 
 def digest(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def assets_sha256():
+    value = hashlib.sha256()
+    for path in ASSETS:
+        raw = path.read_bytes()
+        value.update(len(raw).to_bytes(8, "big"))
+        value.update(raw)
+    return value.hexdigest()
 
 
 def profile():

@@ -266,6 +266,10 @@ def execute(repo,commit,trusted_commit):
         commit_sha,tree_sha=snapshot(repo,commit,source)
         validate_snapshot(source,p)
         migrations=migration_dir(source)
+        generated_fixture=source/"crates/storage/tests/fixtures/receipt_shape.sql"
+        require(generated_fixture.is_file() and not generated_fixture.is_symlink(),
+                "generated SQL fixture missing")
+        generated_fixture_sha256=digest(generated_fixture)
         history=Path(tmp)/"history.bundle"; history_sha=history_bundle(repo,commit_sha,history)
         trusted=Path(tmp)/"trusted"; trusted.mkdir()
         _,trusted_tree=snapshot(ROOT,trusted_commit,trusted)
@@ -314,6 +318,11 @@ def execute(repo,commit,trusted_commit):
                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                                  timeout=operation_timeout(deadline,reserve))
             require(setup.returncode==0,"SQL test role setup failed")
+            fixture=subprocess.run(["docker","exec","-i","-e","PGPASSWORD=sql_validator",pg,"psql","-X","-w","-h",
+                                    "/run/postgresql","-U","sql_validator","-d","autofactum_test","-v","ON_ERROR_STOP=1"],
+                                   input=generated_fixture.read_bytes(),stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL,timeout=operation_timeout(deadline,reserve))
+            require(fixture.returncode==0,"generated SQL fixture validation failed")
             mounts=[(trusted,"/trusted"),(migrations,"/migrations"),(trusted_history,"/trusted-history.bundle"),
                     (TOOLCHAIN,"/toolchain"),(REGISTRY,"/registry"),(suite,"/suite.sh")]
             cmd=["docker","run","--rm","--name",name,"--network","none","--log-driver","none","--read-only","--user",p["user"],
@@ -345,6 +354,7 @@ def execute(repo,commit,trusted_commit):
               "cpuThrottled":metrics["cpu_throttled"]+postgres_metrics["cpu_throttled"],
               "oomKills":metrics["oom_kill"]+postgres_metrics["oom_kill"],
               "fixtureChecks":fixtures,"disposableDatabasesRemaining":database_count,
+              "generatedFixtureSha256":generated_fixture_sha256,
               "seconds":round(time.monotonic()-started,3)}
         finally:
             cleanup_resources(name,pg,volume,deadline)

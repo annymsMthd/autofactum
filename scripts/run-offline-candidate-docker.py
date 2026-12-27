@@ -127,12 +127,38 @@ def dispatch(args, execute=A["execute"]):
     install(root, "result.json", {"status": "passed", "request": request, "evidence": evidence})
 
 
+def write_readiness(args):
+    require(args.readiness is not None and args.trusted_checkout is not None
+            and args.run_id is not None and args.grant_id is not None,
+            "incomplete readiness request")
+    run_id, grant_id = UUID(args.run_id), UUID(args.grant_id)
+    require(run_id.int != 0 and grant_id.int != 0, "invalid readiness identity")
+    parent = args.readiness.parent
+    private_slot(parent)
+    require(args.readiness.is_absolute() and args.readiness.parent == parent
+            and not os.path.lexists(args.readiness), "unsafe readiness path")
+    # This performs the real pinned image, toolchain, registry, driver and
+    # trusted-checkout inspection before any provider call is admissible.
+    MIXED["preflight"](args.trusted_checkout, require)
+    install(parent, args.readiness.name, {
+        "version": 1, "runId": str(run_id), "grantId": str(grant_id),
+        "assetsSha256": MIXED["assets_sha256"](),
+    })
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    for name in ("slot", "receipt", "node-distribution", "cache-seed", "trusted-checkout"):
-        parser.add_argument("--" + name, type=Path, required=name in ("slot", "receipt"))
+    for name in ("slot", "receipt", "node-distribution", "cache-seed", "trusted-checkout", "readiness"):
+        parser.add_argument("--" + name, type=Path)
+    parser.add_argument("--run-id")
+    parser.add_argument("--grant-id")
     try:
-        dispatch(parser.parse_args())
+        args = parser.parse_args()
+        if args.readiness is not None:
+            write_readiness(args)
+        else:
+            require(args.slot is not None and args.receipt is not None, "missing handoff inputs")
+            dispatch(args)
     except Exception:
         print("offline Docker handoff denied or failed; inspect private attempt and cleanup", file=sys.stderr)
         sys.exit(1)

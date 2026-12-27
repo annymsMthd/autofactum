@@ -72,17 +72,55 @@ pub(super) struct DockerReviewGrant {
 pub(crate) struct IsolatedValidationGrant {
     pub(super) slot: PathBuf,
     pub(super) grant_id: Uuid,
+    pub(super) readiness: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct IsolatedValidationReadiness {
+    version: u32,
+    run_id: RunId,
+    grant_id: Uuid,
+    assets_sha256: String,
 }
 
 impl IsolatedValidationGrant {
-    pub(crate) fn ready_for_producer(&self) -> bool {
-        // The tree-bound grant is described only after generation, in an
-        // empty slot. Use the same private canonical slot check as reconcile.
-        crate::offline_docker::OfflineDockerScheduler::open(&self.slot).is_ok()
+    pub(crate) fn ready_for_producer(&self, run_id: RunId) -> bool {
+        let readiness = read_private_path::<IsolatedValidationReadiness>(&self.readiness);
+        // The receipt is written by the trusted coordinator only after its real
+        // mixed preflight has inspected every pinned runtime asset.
+        readiness.is_ok_and(|receipt| {
+            receipt.version == 1
+                && receipt.run_id == run_id
+                && receipt.grant_id == self.grant_id
+                && receipt.assets_sha256
+                    == crate::offline_docker::rust_sql_validator_assets_sha256()
+        }) && crate::offline_docker::OfflineDockerScheduler::open(&self.slot).is_ok()
             && fs::symlink_metadata(&self.slot)
                 .is_ok_and(|meta| meta.permissions().mode() & 0o700 == 0o700)
             && fs::read_dir(&self.slot).is_ok_and(|mut entries| entries.next().is_none())
     }
+}
+
+fn read_private_path<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, HarnessError> {
+    let parent = path.parent().ok_or(HarnessError::ArtifactIntakeDenied)?;
+    if private_directory(parent)? != parent || path.parent() != Some(parent) {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    let metadata = fs::symlink_metadata(path).map_err(denied)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    let mut body = Vec::new();
+    File::open(path)
+        .map_err(denied)?
+        .take((MAX_GRANT_BYTES + 1) as u64)
+        .read_to_end(&mut body)
+        .map_err(denied)?;
+    if body.len() > MAX_GRANT_BYTES {
+        return Err(HarnessError::ArtifactIntakeDenied);
+    }
+    serde_json::from_slice(&body).map_err(denied)
 }
 
 struct Guard {
@@ -236,6 +274,10 @@ impl CandidateProvision {
                 || !offline.slot.is_absolute()
                 || self.overlaps_root(&offline.slot)
                 || overlaps(&offline.slot, local_repository)
+                || !offline.readiness.is_absolute()
+                || self.overlaps_root(&offline.readiness)
+                || overlaps(&offline.readiness, local_repository)
+                || overlaps(&offline.readiness, &offline.slot)
         }) {
             return Err(HarnessError::ArtifactIntakeDenied);
         }

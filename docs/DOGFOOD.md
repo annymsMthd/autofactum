@@ -900,7 +900,7 @@ python3 scripts/preflight-build.py "$d" --cache-seed /path/to/local/content-v2-p
 
 This runs only the frontend tree
 `ae85b944310098ebf7fc47397926c491c1ebe3d6` from commit
-`363cf792425939954cd24e9c0a50b1823045a430`. It reads Git objects, not the
+`98d2d994caba880f1405b0e05a02039a0061e45c`. It reads Git objects, not the
 worktree or index, and mounts a private read-only copy without Git metadata.
 The probe rejects lockfile drift and copies only SHA-512-verified objects
 named by that lockfile into a fresh read-only cache. Missing required objects
