@@ -1,6 +1,6 @@
 {
-  "trustedCommit": "4910ca7c63a2e4b2ba7b5024140904d88e791a86",
-  "trustedTree": "6c98262d8fc1df3f6f601609f58470136e0a8a5d",
+  "trustedCommit": "9824bb5da9035bba5b63fc0d095890caf55f685f",
+  "trustedTree": "1eb83e301f144fa9a051e49b49946aa919d6b39b",
   "rust": {
     "profile": "74a5f28d9149f00ed7293b055f19951b480dafb9c00ca1b49075a4cc04aa9f07",
     "suite": "209da7c526a3b4165169ad59ff7ff353b0d286efdcfde2d99fb1f4b3590be79b",
