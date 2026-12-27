@@ -34,7 +34,7 @@ pub(super) struct ArtifactTestGrant {
     pub inspected_base: String,
     pub local_repository: PathBuf,
     validation: validation_scope::Capability,
-    pub litellm_path: Option<String>,
+    pub litellm_paths: Vec<String>,
     pub guard: Arc<dyn ArtifactGuard + Send + Sync>,
     evidence: Option<Arc<provision::EvidenceGrant>>,
     docker_review: Option<provision::DockerReviewGrant>,
@@ -93,7 +93,11 @@ pub(super) fn route(
         .metadata
         .annotations
         .get(LITELLM_PRODUCER_ANNOTATION);
-    if lite.is_some_and(|value| value != "v1" || !docker_review_workflow(bundle)) {
+    if lite.is_some_and(|value| match value.as_str() {
+        "v1" => !docker_review_workflow(bundle),
+        "create-pair-v1" => docker_review_workflow(bundle) || !isolated_docker_workflow(bundle),
+        _ => true,
+    }) {
         return Err(HarnessError::ArtifactIntakeDenied);
     }
     let nodes = &bundle.workflow.spec.nodes;
@@ -219,7 +223,7 @@ impl<A, S, T> Harness<A, S, T> {
         } else {
             (vec![], None)
         };
-        let prepared = prepare_candidate(grant, manifest, images).await?;
+        let prepared = prepare_candidate(grant, &bundle, manifest, images).await?;
         let mut intake = json!({
             "version": 2,
             "runner": runner_identity,
@@ -447,6 +451,7 @@ async fn inspect_artifact_test_in_state(
 
 async fn prepare_candidate(
     grant: &ArtifactTestGrant,
+    bundle: &WorkflowBundle,
     manifest: Manifest,
     images: Vec<autofactum_workflow_schema::ReviewArtifact>,
 ) -> Result<Arc<PreparedImplementationArtifact>, HarnessError> {
@@ -456,6 +461,8 @@ async fn prepare_candidate(
     let guard = grant.guard.clone();
     let evidence = grant.evidence.clone();
     let validation = grant.validation;
+    let grant_paths = grant.litellm_paths.clone();
+    let bundle = bundle.clone();
     tokio::task::spawn_blocking(move || -> Result<_, HarnessError> {
         let entries = inspect_source(&local_repository, &base_sha).map_err(HandoffError::from)?;
         let base = InspectedArtifactBase {
@@ -468,6 +475,11 @@ async fn prepare_candidate(
             Manifest::Structured(artifact) => artifact,
             Manifest::Legacy(files) => ImplementationArtifact::from_legacy(&base, files),
         };
+        if validation.is_create_pair(&bundle)
+            && !litellm::artifact_shape_matches(&grant_paths, &artifact.changes)
+        {
+            return Err(HarnessError::ArtifactIntakeDenied);
+        }
         struct Guard(Arc<dyn ArtifactGuard + Send + Sync>);
         impl ArtifactGuard for Guard {
             fn allows_repository(&self, repository: &str) -> bool {
@@ -490,7 +502,7 @@ async fn prepare_candidate(
                 &Guard(guard),
             )?
         };
-        if !validation.covers(prepared.changed_files().keys().map(String::as_str)) {
+        if !validation.covers_pinned(&bundle, prepared.changed_files().keys().map(String::as_str)) {
             return Err(HarnessError::ArtifactIntakeDenied);
         }
         Ok(prepared)
@@ -764,7 +776,7 @@ spec:
             let grant = ArtifactTestGrant {
                 evidence: None,
                 docker_review: None,
-                litellm_path: None,
+                litellm_paths: vec![],
                 profile: CandidateProfileIdentity::default(),
                 run_id: RunId::new(),
                 blueprint_sha256: digest_json(&serde_json::to_value(&bundle).unwrap()).unwrap(),

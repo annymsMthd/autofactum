@@ -471,21 +471,30 @@ impl<
             return Ok(false);
             #[cfg(unix)]
             {
-                let Some((_, test)) = artifact_route else {
+                let Some((producer, test)) = artifact_route else {
                     return Ok(false);
                 };
+                let executions = self.repository.load_node_executions(run.id).await?;
+                let test_succeeded = executions.iter().any(|entry| {
+                    entry.node_id == test.id && entry.status == NodeExecutionStatus::Succeeded
+                });
+                let direct_producer_ready = bundle
+                    .workflow
+                    .metadata
+                    .annotations
+                    .get(LITELLM_PRODUCER_ANNOTATION)
+                    .is_some_and(|value| value == "create-pair-v1")
+                    && executions.iter().any(|entry| {
+                        entry.node_id == producer.id
+                            && matches!(
+                                entry.status,
+                                NodeExecutionStatus::Pending | NodeExecutionStatus::Running
+                            )
+                    });
                 if run.status != RunStatus::Running
                     || bundle.workflow.spec.nodes.len() != 3
                     || artifact_scheduler::candidate_pr_node(bundle, test).is_none()
-                    || !self
-                        .repository
-                        .load_node_executions(run.id)
-                        .await?
-                        .iter()
-                        .any(|entry| {
-                            entry.node_id == test.id
-                                && entry.status == NodeExecutionStatus::Succeeded
-                        })
+                    || !(test_succeeded || direct_producer_ready)
                 {
                     return Ok(false);
                 }
@@ -711,17 +720,27 @@ impl<
                 }
                 Err(error) => return Err(error),
             };
+            if node.id == producer.id
+                && !grant.litellm_paths.is_empty()
+                && existing.status != NodeExecutionStatus::Pending
+            {
+                // Never re-admit or retry an interrupted submission.
+                return Ok(false);
+            }
             if !docker_review_workflow(bundle) {
                 if node.id == producer.id {
                     // A configured endpoint is not proof that the granted
-                    // profile is installed. Reauthenticate before generation;
-                    // testing and recovery still obtain their own identity.
-                    if self
-                        .runner
-                        .candidate_identity(&grant.profile)
-                        .await
-                        .is_err()
-                    {
+                    // validator is installed. Isolated profiles require their
+                    // private one-shot coordinator grant; ordinary profiles
+                    // reauthenticate the candidate runner before generation.
+                    let available = if isolated_docker_workflow(bundle) {
+                        provision
+                            .isolated_validation(run.id, &grant.local_repository)?
+                            .is_some_and(|validation| validation.ready_for_producer())
+                    } else {
+                        self.runner.candidate_identity(&grant.profile).await.is_ok()
+                    };
+                    if !available {
                         let error = HarnessError::ValidationCapabilityMismatch;
                         self.repository
                             .fail_node(run.id, &node.id, &error.safe_message())
@@ -736,9 +755,9 @@ impl<
                 self.repository
                     .verify_candidate_test_intake(run.id, &producer.id, &binding)
                     .await?;
-                // Only the one-shot, socket-denied coordinator can advance the
-                // Docker test. A missing/failed result never falls back.
-                if docker_review_workflow(bundle) {
+                // Only the one-shot, socket-denied coordinator can advance an
+                // isolated or Docker test. A missing/failed result never falls back.
+                if docker_review_workflow(bundle) || isolated_docker_workflow(bundle) {
                     return Ok(false);
                 }
                 self.run_or_recover_artifact_test(
@@ -750,11 +769,7 @@ impl<
                 .await?;
                 return Ok(true);
             }
-            if node.id == producer.id && grant.litellm_path.is_some() {
-                if existing.status != NodeExecutionStatus::Pending {
-                    // Leave an interrupted submission for operator investigation.
-                    return Ok(false);
-                }
+            if node.id == producer.id && !grant.litellm_paths.is_empty() {
                 self.repository
                     .reserve_candidate_test_intake(run.id, &producer.id, &binding)
                     .await?;

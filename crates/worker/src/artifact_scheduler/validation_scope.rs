@@ -1,6 +1,6 @@
 //! Admission uses operator-granted paths and a pinned workflow capability,
 //! never a producer's claimed file types or commands.
-use super::*;
+use super::{provision::CREATE_PAIR_PATHS, *};
 use autofactum_script_runner::CandidateProfile;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -84,14 +84,43 @@ impl Capability {
         docker_review: bool,
         paths: impl IntoIterator<Item = &'a str>,
     ) -> bool {
-        Self::workflow(bundle, docker_review) == Some(self) && self.covers(paths)
+        Self::workflow(bundle, docker_review) == Some(self) && self.covers_pinned(bundle, paths)
     }
 
     pub(super) fn profile_matches(self, profile: &CandidateProfileIdentity) -> bool {
         self.required_profile() == *profile
     }
 
-    /// Re-run on the prepared artifact after the producer has returned.
+    pub(super) fn is_create_pair(self, bundle: &WorkflowBundle) -> bool {
+        self == Self::RustSqlV1
+            && Self::workflow(bundle, true) == Some(self)
+            && bundle
+                .workflow
+                .metadata
+                .annotations
+                .get(LITELLM_PRODUCER_ANNOTATION)
+                .is_some_and(|value| value == "create-pair-v1")
+            && matches!(route(bundle), Ok(Some((_, test)))
+                if bundle.workflow.spec.nodes.len() == 3 && candidate_pr_node(bundle, test).is_some())
+    }
+
+    /// Apply the exact exception to both intake and the prepared changed files.
+    pub(super) fn covers_pinned<'a>(
+        self,
+        bundle: &WorkflowBundle,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        if self.is_create_pair(bundle) {
+            let mut paths = paths.into_iter();
+            matches!((paths.next(), paths.next(), paths.next()),
+                (Some(first), Some(second), None)
+                    if [first, second] == CREATE_PAIR_PATHS || [second, first] == CREATE_PAIR_PATHS)
+        } else {
+            self.covers(paths)
+        }
+    }
+
+    /// Ordinary capability scope, with no create-pair exception.
     pub(super) fn covers<'a>(self, paths: impl IntoIterator<Item = &'a str>) -> bool {
         let mut paths = paths.into_iter().peekable();
         paths.peek().is_some()
@@ -238,6 +267,12 @@ mod tests {
             paths
         ));
         assert!(!Capability::RustSqlV1.covers(["elsewhere/schema.sql"]));
+        assert!(!Capability::RustSqlV1.preflight(&pinned, true, &profile, CREATE_PAIR_PATHS));
+        assert!(!Capability::RustSqlV1.covers_pinned(&pinned, CREATE_PAIR_PATHS));
+        assert!(!Capability::RustSqlV1.covers([
+            "crates/storage/tests/receipt_shape.rs",
+            "crates/storage/tests/fixtures/other.sql",
+        ]));
     }
 
     #[test]

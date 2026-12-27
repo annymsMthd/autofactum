@@ -551,7 +551,14 @@ fn tree_entry(
 }
 
 fn tree_header(git: &Path, tree: &str, path: &str) -> Result<Option<String>, StagingError> {
-    let mut cmd = repo(git);
+    read_tree_header(repo(git), tree, path)
+}
+
+fn read_tree_header(
+    mut cmd: Command,
+    tree: &str,
+    path: &str,
+) -> Result<Option<String>, StagingError> {
     cmd.args(["ls-tree", "-z", "--full-tree", tree, "--", path]);
     let output = run(cmd, None)?;
     if output.is_empty() {
@@ -627,6 +634,22 @@ pub(crate) fn check_source(source: &Path, expected: &str) -> Result<(), StagingE
     ]);
     if parse_oid(run(cmd, None)?)? != expected {
         return Err(StagingError::BaseMismatch);
+    }
+    Ok(())
+}
+
+pub(crate) fn require_source_targets_absent(
+    source: &Path,
+    base: &str,
+    paths: &[String],
+) -> Result<(), StagingError> {
+    for path in paths {
+        let mut cmd = git_command();
+        cmd.arg("-C").arg(source);
+        // A non-recursive exact-path lookup reports trees as well as leaf entries.
+        if read_tree_header(cmd, base, path)?.is_some() {
+            return Err(StagingError::TargetMismatch);
+        }
     }
     Ok(())
 }

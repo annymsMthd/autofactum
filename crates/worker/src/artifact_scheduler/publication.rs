@@ -344,7 +344,7 @@ impl<C: GithubTargetPublicationCredential> AuthorizedProvider<'_, C> {
                 )
                 .await
                 .map_err(|_| HandoffError::ApprovalMismatch)?;
-            let fresh = prepare_candidate(&grant, pinned.manifest, images)
+            let fresh = prepare_candidate(&grant, &pinned.bundle, pinned.manifest, images)
                 .await
                 .map_err(|_| HandoffError::ApprovalMismatch)?;
             if linked.is_some() || fresh.manifest_sha256() != self.prepared.manifest_sha256() {

@@ -18,6 +18,22 @@ use std::{
 };
 
 const MAX_GRANT_BYTES: usize = 64 * 1024;
+pub(super) const CREATE_PAIR_PATHS: [&str; 2] = [
+    "crates/storage/tests/fixtures/receipt_shape.sql",
+    "crates/storage/tests/receipt_shape.rs",
+];
+
+fn valid_litellm_paths(producer: Option<&str>, paths: &BTreeSet<String>) -> bool {
+    match producer {
+        None => true,
+        Some("v1") => paths.len() == 1,
+        Some("create-pair-v1") => {
+            paths.len() == CREATE_PAIR_PATHS.len()
+                && CREATE_PAIR_PATHS.iter().all(|path| paths.contains(*path))
+        }
+        Some(_) => false,
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -53,9 +69,20 @@ pub(super) struct DockerReviewGrant {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct IsolatedValidationGrant {
+pub(crate) struct IsolatedValidationGrant {
     pub(super) slot: PathBuf,
     pub(super) grant_id: Uuid,
+}
+
+impl IsolatedValidationGrant {
+    pub(crate) fn ready_for_producer(&self) -> bool {
+        // The tree-bound grant is described only after generation, in an
+        // empty slot. Use the same private canonical slot check as reconcile.
+        crate::offline_docker::OfflineDockerScheduler::open(&self.slot).is_ok()
+            && fs::symlink_metadata(&self.slot)
+                .is_ok_and(|meta| meta.permissions().mode() & 0o700 == 0o700)
+            && fs::read_dir(&self.slot).is_ok_and(|mut entries| entries.next().is_none())
+    }
 }
 
 struct Guard {
@@ -192,7 +219,7 @@ impl CandidateProvision {
         }
     }
 
-    pub(super) fn isolated_validation(
+    pub(crate) fn isolated_validation(
         &self,
         run_id: RunId,
         local_repository: &Path,
@@ -260,11 +287,14 @@ impl CandidateProvision {
         else {
             return Ok(None);
         };
-        let marked = bundle
+        let producer = bundle
             .workflow
             .metadata
             .annotations
-            .contains_key(LITELLM_PRODUCER_ANNOTATION);
+            .get(LITELLM_PRODUCER_ANNOTATION)
+            .map(String::as_str);
+        let marked = producer.is_some();
+        let valid_paths = valid_litellm_paths(producer, &file.text_paths);
         let docker_validation = file.docker_review.is_some() || isolated_docker_workflow(bundle);
         let validation = file.validation.unwrap_or_else(|| {
             super::validation_scope::Capability::default_grant(bundle, docker_validation)
@@ -276,7 +306,7 @@ impl CandidateProvision {
             file.text_paths.iter().map(String::as_str),
         );
         if file.allow_litellm != marked
-            || (marked && file.text_paths.len() != 1)
+            || !valid_paths
             || docker_review_workflow(bundle) != file.docker_review.is_some()
             || file.docker_review.as_ref().is_some_and(|docker| {
                 docker.grant_id.is_nil()
@@ -340,8 +370,11 @@ impl CandidateProvision {
                 .collect::<Vec<_>>();
             let scanner = SecretRules::compile(&rules).map_err(denied)?;
             let scanner = Arc::new(scanner);
-            let litellm_path =
-                marked.then(|| file.text_paths.first().expect("checked nonempty").clone());
+            let litellm_paths = if marked {
+                file.text_paths.iter().cloned().collect()
+            } else {
+                Vec::new()
+            };
             let guard = Arc::new(Guard {
                 repository: file.repository.clone(),
                 paths: file.text_paths,
@@ -397,7 +430,7 @@ impl CandidateProvision {
                     guard,
                     evidence,
                     docker_review: file.docker_review,
-                    litellm_path,
+                    litellm_paths,
                     validation,
                 },
                 binding,
@@ -655,5 +688,47 @@ impl EvidenceGrant {
             &ArtifactPolicy::default(),
             &guard,
         )?)
+    }
+}
+
+#[cfg(test)]
+mod create_pair_tests {
+    use super::*;
+
+    fn paths(values: &[&str]) -> BTreeSet<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn create_pair_requires_the_exact_new_rust_sql_paths() {
+        assert!(valid_litellm_paths(
+            Some("create-pair-v1"),
+            &paths(&CREATE_PAIR_PATHS)
+        ));
+        assert!(!valid_litellm_paths(
+            Some("create-pair-v1"),
+            &paths(&CREATE_PAIR_PATHS[..1])
+        ));
+        assert!(!valid_litellm_paths(
+            Some("create-pair-v1"),
+            &paths(&[CREATE_PAIR_PATHS[0], "crates/storage/tests/other.rs"]),
+        ));
+        assert!(!valid_litellm_paths(
+            Some("create-pair-v1"),
+            &paths(&[CREATE_PAIR_PATHS[0], CREATE_PAIR_PATHS[1], "extra.rs"]),
+        ));
+    }
+
+    #[test]
+    fn v1_remains_single_path_and_unknown_modes_fail_closed() {
+        assert!(valid_litellm_paths(
+            Some("v1"),
+            &paths(&["frontend/fixture.txt"])
+        ));
+        assert!(!valid_litellm_paths(Some("v1"), &paths(&CREATE_PAIR_PATHS)));
+        assert!(!valid_litellm_paths(
+            Some("create-pair-v2"),
+            &paths(&CREATE_PAIR_PATHS)
+        ));
     }
 }
