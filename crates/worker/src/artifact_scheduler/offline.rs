@@ -196,7 +196,7 @@ pub async fn describe_docker_review_run(
         evidence: None,
         ..grant.clone()
     };
-    let prepared = prepare_candidate(&text, pinned.manifest, vec![]).await?;
+    let prepared = prepare_candidate(&text, &pinned.bundle, pinned.manifest, vec![]).await?;
     let candidate = stage_candidate(
         provision.staging.clone(),
         run_id,
@@ -417,7 +417,7 @@ pub(super) async fn recover_docker_review(
             base64::engine::general_purpose::STANDARD.encode(capture.bytes)
         },
     };
-    let prepared = prepare_candidate(grant, pinned.manifest, vec![image]).await?;
+    let prepared = prepare_candidate(grant, &pinned.bundle, pinned.manifest, vec![image]).await?;
     Ok((candidate, test, prepared))
 }
 
@@ -461,7 +461,7 @@ pub(super) async fn recover_isolated_validation(
         .ok_or(HarnessError::ArtifactIntakeDenied)?;
     let pinned =
         inspect_artifact_test_in_state(repository, grant.run_id, grant, required_status).await?;
-    let prepared = prepare_candidate(grant, pinned.manifest, vec![]).await?;
+    let prepared = prepare_candidate(grant, &pinned.bundle, pinned.manifest, vec![]).await?;
     Ok((candidate, test, prepared))
 }
 
@@ -638,7 +638,7 @@ async fn reconcile_isolated_docker_test_in_state(
     {
         return Err(HarnessError::ArtifactIntakeDenied);
     }
-    let prepared = prepare_candidate(&text_grant, manifest, vec![]).await?;
+    let prepared = prepare_candidate(&text_grant, &bundle, manifest, vec![]).await?;
     let candidate =
         stage_candidate(staging, run_id, grant, &producer_id, prepared, recovering).await?;
 

@@ -152,13 +152,14 @@ impl Trial {
 
         let run_id = fixture.grant.run_id;
         let PinnedTest {
+            bundle,
             producer_id,
             manifest,
             ..
         } = inspect_artifact_test(&fixture.database, run_id, &fixture.grant)
             .await
             .unwrap();
-        let prepared = prepare_candidate(&fixture.grant, manifest, vec![])
+        let prepared = prepare_candidate(&fixture.grant, &bundle, manifest, vec![])
             .await
             .unwrap();
         let candidate = stage_candidate(
