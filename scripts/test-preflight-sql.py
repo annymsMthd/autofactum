@@ -59,10 +59,16 @@ class SqlPreflightTest(unittest.TestCase):
 
     def init_repo(self, repo):
         M["git"](repo,"init","--quiet")
+        trusted_commit=json.loads(M["POLICY_PATH"].read_text()).get("trustedCommit")
         for file in ("Cargo.lock","rust-toolchain.toml"):
-            (repo/file).write_bytes((M["ROOT"]/file).read_bytes())
+            source_commit="05a5e51f9a16e4e0b09377e7631c6096d2574cdf" if file=="Cargo.lock" else trusted_commit
+            raw=M["git"](M["ROOT"],"show",f"{source_commit}:{file}") if source_commit else (M["ROOT"]/file).read_bytes()
+            (repo/file).write_bytes(raw)
         migrations=repo/"crates/storage/migrations"; migrations.mkdir(parents=True)
         (migrations/"0001_fixture.sql").write_text("SELECT 1;")
+        generated=repo/"crates/storage/tests/fixtures/receipt_shape.sql"
+        generated.parent.mkdir(parents=True)
+        generated.write_text("SELECT 1;\n")
         self.commit_repo(repo)
 
     def trusted_repo(self, root):
@@ -72,7 +78,7 @@ class SqlPreflightTest(unittest.TestCase):
             copied.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(path,copied)
         fixture=trusted/"crates/storage/tests/default_factory_ownership.rs"
-        fixture.parent.mkdir(parents=True); fixture.write_bytes(b"trusted fixture")
+        fixture.parent.mkdir(parents=True,exist_ok=True); fixture.write_bytes(b"trusted fixture")
         self.commit_repo(trusted)
         return trusted,M["git"](trusted,"rev-parse","HEAD").strip().decode()
 
@@ -104,7 +110,7 @@ class SqlPreflightTest(unittest.TestCase):
             (candidate_only/"preflight-sql-suite.sh").write_bytes(b"candidate suite")
             candidate_policy=repo/policy.relative_to(trusted)
             candidate_policy.parent.mkdir(parents=True); candidate_policy.write_bytes(b"candidate policy")
-            candidate_fixture=repo/"crates/storage/tests"; candidate_fixture.mkdir()
+            candidate_fixture=repo/"crates/storage/tests"; candidate_fixture.mkdir(exist_ok=True)
             (candidate_fixture/"default_factory_ownership.rs").write_bytes(b"candidate fixture")
             self.commit_repo(repo)
             commit=M["git"](repo,"rev-parse","HEAD").strip().decode()
@@ -145,6 +151,8 @@ class SqlPreflightTest(unittest.TestCase):
             self.assertEqual(receipt["version"],"sql-validation-v1")
             self.assertEqual(receipt["fixtureChecks"],["fresh","populated-upgrade","same-database-repeat","rollback"])
             self.assertEqual(receipt["disposableDatabasesRemaining"],1)
+            self.assertEqual(receipt["generatedFixtureSha256"],
+                             hashlib.sha256(b"SELECT 1;\n").hexdigest())
             cleanup.assert_called_once()
 
     def test_snapshot_is_exact_tree_and_denies_other_repository(self):

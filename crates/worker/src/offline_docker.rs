@@ -13,6 +13,21 @@ use uuid::Uuid;
 
 mod mixed;
 
+pub(crate) fn rust_sql_validator_assets_sha256() -> String {
+    let mut digest = Sha256::new();
+    for asset in [
+        include_bytes!("../../script-runner/src/rust-sql-handoff-v1.json").as_slice(),
+        include_bytes!("../../../scripts/preflight-mixed-candidate.py").as_slice(),
+        include_bytes!("../../../scripts/preflight-rust.py").as_slice(),
+        include_bytes!("../../../scripts/preflight-sql.py").as_slice(),
+        include_bytes!("../../../scripts/preflight-sql-suite.sh").as_slice(),
+    ] {
+        digest.update((asset.len() as u64).to_be_bytes());
+        digest.update(asset);
+    }
+    format!("{:x}", digest.finalize())
+}
+
 const LIMIT: usize = 8192;
 const BACKEND: &str = "docker-only-preflight-v1";
 const COMMAND: &str = "41002893da97dcc9e3dafa7877908227e6eb06216d7bf1d80af9739a0f149bb0";

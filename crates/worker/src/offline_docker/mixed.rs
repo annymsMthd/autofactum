@@ -38,6 +38,7 @@ struct Validation {
     trusted_tree_sha: Option<String>,
     fixture_checks: Option<Vec<String>>,
     disposable_databases_remaining: Option<u64>,
+    generated_fixture_sha256: Option<String>,
 }
 
 impl Validation {
@@ -89,5 +90,11 @@ impl Evidence {
                     ]
             })
             && self.sql.disposable_databases_remaining == Some(1)
+            && self
+                .sql
+                .generated_fixture_sha256
+                .as_deref()
+                .is_some_and(|digest| hex(digest, 64))
+            && self.rust.generated_fixture_sha256.is_none()
     }
 }

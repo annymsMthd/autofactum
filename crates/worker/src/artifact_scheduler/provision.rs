@@ -72,13 +72,15 @@ pub(super) struct DockerReviewGrant {
 pub(crate) struct IsolatedValidationGrant {
     pub(super) slot: PathBuf,
     pub(super) grant_id: Uuid,
+    pub(super) assets_sha256: String,
 }
 
 impl IsolatedValidationGrant {
     pub(crate) fn ready_for_producer(&self) -> bool {
         // The tree-bound grant is described only after generation, in an
         // empty slot. Use the same private canonical slot check as reconcile.
-        crate::offline_docker::OfflineDockerScheduler::open(&self.slot).is_ok()
+        self.assets_sha256 == crate::offline_docker::rust_sql_validator_assets_sha256()
+            && crate::offline_docker::OfflineDockerScheduler::open(&self.slot).is_ok()
             && fs::symlink_metadata(&self.slot)
                 .is_ok_and(|meta| meta.permissions().mode() & 0o700 == 0o700)
             && fs::read_dir(&self.slot).is_ok_and(|mut entries| entries.next().is_none())
